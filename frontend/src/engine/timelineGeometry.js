@@ -32,6 +32,29 @@ export function contentXToTime(x, pixelsPerSecond) {
 /**
  * Snaps a target time to nearby magnetic snap points (playhead, neighbor edges, frame grid).
  */
+const _snapEdgeCache = new WeakMap();
+
+function getSortedEdges(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+  const cached = _snapEdgeCache.get(segments);
+  const first = segments[0];
+  const last = segments[segments.length - 1];
+  const sig = `${segments.length}:${first?.id}:${first?.start}:${last?.id}:${last?.end}`;
+  if (cached && cached.sig === sig) {
+    return cached.edges;
+  }
+  const edges = new Array(segments.length * 2);
+  let k = 0;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    edges[k++] = { time: seg.start, id: seg.id };
+    edges[k++] = { time: seg.end, id: seg.id };
+  }
+  edges.sort((a, b) => a.time - b.time);
+  _snapEdgeCache.set(segments, { sig, edges });
+  return edges;
+}
+
 export function snapTime({
   targetTime,
   currentTime = 0,
@@ -53,20 +76,31 @@ export function snapTime({
     bestSnap = currentTime;
   }
 
-  // 2. Snap to neighbor segment boundaries (start and end edges)
-  for (const seg of segments) {
-    if (seg.id === ignoreSegmentId) continue;
-    
-    const diffStart = Math.abs(targetTime - seg.start);
-    if (diffStart < minDiff) {
-      minDiff = diffStart;
-      bestSnap = seg.start;
+  // 2. Binary search neighbor segment boundaries within [targetTime - minDiff, targetTime + minDiff]
+  const edges = getSortedEdges(segments);
+  if (edges.length > 0) {
+    const lowBound = targetTime - minDiff;
+    let lo = 0;
+    let hi = edges.length - 1;
+    let startIdx = edges.length;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (edges[mid].time >= lowBound) {
+        startIdx = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
     }
-
-    const diffEnd = Math.abs(targetTime - seg.end);
-    if (diffEnd < minDiff) {
-      minDiff = diffEnd;
-      bestSnap = seg.end;
+    for (let i = startIdx; i < edges.length; i++) {
+      const edge = edges[i];
+      if (edge.time > targetTime + minDiff) break;
+      if (edge.id === ignoreSegmentId) continue;
+      const diff = Math.abs(targetTime - edge.time);
+      if (diff < minDiff) {
+        minDiff = diff;
+        bestSnap = edge.time;
+      }
     }
   }
 

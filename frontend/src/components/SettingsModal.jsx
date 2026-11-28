@@ -24,6 +24,7 @@ import {
   ChevronDown,
   ChevronUp
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 
 export const SettingsModal = () => {
@@ -54,7 +55,33 @@ export const SettingsModal = () => {
     fetchVocalModelsStatus,
     downloadVocalModel,
     deleteVocalModel
-  } = useEditorStore();
+  } = useEditorStore(useShallow((s) => ({
+    isSettingsModalOpen: s.isSettingsModalOpen,
+    setSettingsModalOpen: s.setSettingsModalOpen,
+    modelsData: s.modelsData,
+    modelsLoading: s.modelsLoading,
+    fetchModelsStatus: s.fetchModelsStatus,
+    downloadModel: s.downloadModel,
+    deleteModel: s.deleteModel,
+    modelDownloadStates: s.modelDownloadStates,
+    selectedModel: s.selectedModel,
+    setSelectedModel: s.setSelectedModel,
+    dependenciesData: s.dependenciesData,
+    dependenciesLoading: s.dependenciesLoading,
+    vocalModelsData: s.vocalModelsData,
+    vocalModelsLoading: s.vocalModelsLoading,
+    activeInstallTask: s.activeInstallTask,
+    dismissDependencyTask: s.dismissDependencyTask,
+    fetchCacheInfo: s.fetchCacheInfo,
+    cleanDependenciesCache: s.cleanDependenciesCache,
+    fetchDependenciesStatus: s.fetchDependenciesStatus,
+    installDependency: s.installDependency,
+    uninstallDependency: s.uninstallDependency,
+    cancelDependencyTask: s.cancelDependencyTask,
+    fetchVocalModelsStatus: s.fetchVocalModelsStatus,
+    downloadVocalModel: s.downloadVocalModel,
+    deleteVocalModel: s.deleteVocalModel
+  })));
 
   const [copied, setCopied] = useState(false);
   const [activeTab, setActiveTab] = useState('dependencies'); // 'dependencies' | 'whisper' | 'vocal' | 'hardware'

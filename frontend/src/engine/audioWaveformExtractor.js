@@ -5,6 +5,18 @@
  */
 
 const waveformCache = new Map();
+const MAX_WAVEFORM_CACHE_ENTRIES = 10;
+
+function setBoundedWaveformCache(key, value) {
+  if (waveformCache.has(key)) {
+    waveformCache.delete(key);
+  }
+  waveformCache.set(key, value);
+  while (waveformCache.size > MAX_WAVEFORM_CACHE_ENTRIES) {
+    const oldestKey = waveformCache.keys().next().value;
+    waveformCache.delete(oldestKey);
+  }
+}
 
 /**
  * Generate synthetic vocal waveform peaks based on caption segments
@@ -63,23 +75,43 @@ export async function extractAudioPeaks({
   url = '',
   duration = 10,
   segments = [],
-  samplesPerSecond = 80
+  samplesPerSecond = 80,
+  signal = null
 }) {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
   const cacheKey = file ? `${file.name}_${file.size}_${file.lastModified}` : (url || 'default');
 
   if (waveformCache.has(cacheKey)) {
-    return waveformCache.get(cacheKey);
+    const hit = waveformCache.get(cacheKey);
+    // Move to end for LRU
+    waveformCache.delete(cacheKey);
+    waveformCache.set(cacheKey, hit);
+    return hit;
   }
 
+  let audioCtx = null;
   try {
     let arrayBuffer = null;
 
     if (file && file instanceof Blob) {
       arrayBuffer = await file.arrayBuffer();
     } else if (url && (url.startsWith('http') || url.startsWith('blob:'))) {
-      const response = await fetch(url);
+      let fetchUrl = url;
+      if (url.startsWith('http')) {
+        const sep = url.includes('?') ? '&' : '?';
+        fetchUrl = `${url}${sep}_wf=1`;
+      }
+      const fetchOpts = { cache: 'no-store' };
+      if (signal) fetchOpts.signal = signal;
+      const response = await fetch(fetchUrl, fetchOpts);
       if (!response.ok) throw new Error(`HTTP fetch error: ${response.status}`);
       arrayBuffer = await response.arrayBuffer();
+    }
+
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
     }
 
     if (!arrayBuffer || arrayBuffer.byteLength === 0) {
@@ -92,15 +124,12 @@ export async function extractAudioPeaks({
       throw new Error('AudioContext not supported in this browser');
     }
 
-    const audioCtx = new AudioContextClass();
+    audioCtx = new AudioContextClass();
     let audioBuffer = null;
 
-    try {
-      audioBuffer = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
-    } finally {
-      if (audioCtx.state !== 'closed') {
-        audioCtx.close().catch(() => {});
-      }
+    audioBuffer = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
     }
 
     if (!audioBuffer || audioBuffer.length === 0) {
@@ -158,12 +187,15 @@ export async function extractAudioPeaks({
       isSynthetic: false
     };
 
-    waveformCache.set(cacheKey, result);
+    setBoundedWaveformCache(cacheKey, result);
     return result;
   } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      throw err;
+    }
     console.warn('[AudioWaveform] Could not extract raw audio PCM, generating vocal envelope fallback:', err.message);
     const synthetic = generateSyntheticPeaks(duration, segments, samplesPerSecond);
-    const result = {
+    return {
       peaks: synthetic,
       duration: duration || 10,
       samplesPerSecond,
@@ -171,7 +203,9 @@ export async function extractAudioPeaks({
       channels: 2,
       isSynthetic: true
     };
-    waveformCache.set(cacheKey, result);
-    return result;
+  } finally {
+    if (audioCtx && audioCtx.state !== 'closed') {
+      audioCtx.close().catch(() => {});
+    }
   }
 }

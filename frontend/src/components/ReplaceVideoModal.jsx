@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   Film
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 
 export const ReplaceVideoModal = () => {
@@ -17,7 +18,14 @@ export const ReplaceVideoModal = () => {
     segments,
     videoFilename,
     videoFile
-  } = useEditorStore();
+  } = useEditorStore(useShallow((s) => ({
+    pendingImportFile: s.pendingImportFile,
+    setPendingImportFile: s.setPendingImportFile,
+    importVideoFile: s.importVideoFile,
+    segments: s.segments,
+    videoFilename: s.videoFilename,
+    videoFile: s.videoFile
+  })));
 
   const backdropMouseDownRef = React.useRef(null);
 

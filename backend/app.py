@@ -5,6 +5,8 @@ os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 import shutil
 import uuid
 import subprocess
+import threading
+import tempfile
 import psutil
 import mimetypes
 import re
@@ -16,15 +18,42 @@ import hashlib
 import zipfile
 from typing import Optional, List, Dict, Any, Union
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Request, Body
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import StreamingResponse, FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import imageio_ffmpeg
 from transcriber import transcribe_media, scan_model_cache, trigger_model_download, get_model_download_status, delete_cached_model, get_models_cache_dir, setup_cuda_dlls, log_msg, LOG_HISTORY
-from renderer import render_captioned_video, render_hybrid_overlay_video
+from renderer import (
+    render_captioned_video,
+    render_hybrid_overlay_video,
+    render_trimmed_clean_video,
+    normalize_export_clips,
+    get_video_stream_info,
+    _prune_debug_dir,
+)
 from dom_renderer import render_captioned_video_dom
+from font_library import get_font_catalog, get_font_face_file, resolve_and_stage_font_for_render
+from presets_store import (
+    get_all_presets,
+    get_preset_by_id,
+    create_custom_preset,
+    update_custom_preset,
+    duplicate_preset,
+    delete_custom_preset,
+    import_custom_presets,
+    export_custom_presets,
+)
+from cleanup_rules import (
+    load_cleanup_rules,
+    save_cleanup_rules,
+    add_cleanup_rule,
+    update_cleanup_rule,
+    delete_cleanup_rule,
+    apply_cleanup_rules,
+)
+from subtitle_exporter import generate_srt, generate_vtt
 from audio_separator import process_audio_separation, VOCALS_DIR
 from upscaler import is_upscaler_installed, ensure_upscaler_ready, upscale_video, AVAILABLE_MODELS, get_video_stream_info as get_upscaler_video_info
 
@@ -56,6 +85,7 @@ app.mount("/static/exports", StaticFiles(directory=EXPORTS_DIR), name="exports")
 app.mount("/static/vocals", StaticFiles(directory=VOCALS_DIR), name="vocals")
 app.mount("/static/demo", StaticFiles(directory=DEMO_DIR), name="demo")
 app.mount("/static/thumbnails", StaticFiles(directory=THUMBNAILS_DIR), name="thumbnails")
+app.mount("/static/fonts", StaticFiles(directory=FONTS_DIR), name="fonts")
 
 RENDER_JOBS: Dict[str, Dict[str, Any]] = {}
 ACTIVE_RENDER_PROCESSES: Dict[str, subprocess.Popen] = {}
@@ -63,24 +93,85 @@ SEPARATION_JOBS: Dict[str, Dict[str, Any]] = {}
 ACTIVE_SEPARATION_PROCESSES: Dict[str, subprocess.Popen] = {}
 UPSCALE_JOBS: Dict[str, Dict[str, Any]] = {}
 ACTIVE_UPSCALE_PROCESSES: Dict[str, subprocess.Popen] = {}
+_JOBS_LOCK = threading.Lock()
+_GPU_STATS_CACHE: Dict[str, Any] = {"ts": 0.0, "info": None}
+
+VALID_MEDIA_EXTS = {
+    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".m4v",
+    ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wma",
+    ".jpg", ".jpeg", ".png", ".webp",
+}
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+_ACTIVE_JOB_STATES = {"queued", "starting", "rendering", "upscaling", "processing", "preparing"}
+
+
+def _is_valid_media_file(p: str) -> bool:
+    if not p or not os.path.isfile(p):
+        return False
+    _, ext = os.path.splitext(p.lower())
+    return ext in VALID_MEDIA_EXTS
+
+
+def sanitize_filename(raw_name: Optional[str], fallback_stem: str, ext: str = ".mp4") -> str:
+    """Sanitize a filename against traversal, control chars, and Windows reserved device names."""
+    base = os.path.basename(str(raw_name or "").strip())
+    clean = re.sub(r'[\x00-\x1f/\\?%*:|"<>]+', "", base).strip().rstrip(". ")
+    if ext and clean.lower().endswith(ext.lower()):
+        stem = clean[:-len(ext)].strip().rstrip(". ")
+    else:
+        stem = clean
+    if not stem or stem.upper() in _WINDOWS_RESERVED_NAMES:
+        stem = fallback_stem
+    return f"{stem}{ext}" if ext else stem
+
+
+def _kill_proc_tree(proc: Optional[subprocess.Popen]) -> None:
+    if not proc:
+        return
+    try:
+        parent = psutil.Process(proc.pid)
+        for child in parent.children(recursive=True):
+            try:
+                child.kill()
+            except Exception:
+                pass
+        parent.kill()
+        proc.wait(timeout=1.5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _evict_terminal_jobs(job_dict: Dict[str, Dict[str, Any]], max_entries: int = 80, keep_count: int = 40) -> None:
+    if len(job_dict) <= max_entries:
+        return
+    terminal_keys = [
+        k for k, v in list(job_dict.items())
+        if v.get("status") not in _ACTIVE_JOB_STATES
+    ]
+    excess = len(job_dict) - keep_count
+    for k in terminal_keys[: max(0, excess)]:
+        job_dict.pop(k, None)
+
 
 def _prune_old_jobs():
-    global RENDER_JOBS, SEPARATION_JOBS, UPSCALE_JOBS
-    if len(RENDER_JOBS) > 80:
-        for k in list(RENDER_JOBS.keys())[:-40]:
-            RENDER_JOBS.pop(k, None)
-    if len(SEPARATION_JOBS) > 80:
-        for k in list(SEPARATION_JOBS.keys())[:-40]:
-            SEPARATION_JOBS.pop(k, None)
-    if len(UPSCALE_JOBS) > 80:
-        for k in list(UPSCALE_JOBS.keys())[:-40]:
-            UPSCALE_JOBS.pop(k, None)
+    with _JOBS_LOCK:
+        _evict_terminal_jobs(RENDER_JOBS)
+        _evict_terminal_jobs(SEPARATION_JOBS)
+        _evict_terminal_jobs(UPSCALE_JOBS)
 
-    # Clean up temporary export and debug files older than 24 hours
+    # Clean up temporary export, debug, thumbnail, and vocal separation files older than 24 hours
     try:
         now = time.time()
         cutoff = now - (24 * 3600)
-        for folder in [EXPORTS_DIR, os.path.join(STORAGE_DIR, "debug"), THUMBNAILS_DIR]:
+        debug_dir = os.path.join(STORAGE_DIR, "debug")
+        for folder in [EXPORTS_DIR, debug_dir, THUMBNAILS_DIR]:
             if os.path.exists(folder):
                 for fname in os.listdir(folder):
                     if fname.startswith(".gitkeep"):
@@ -91,12 +182,21 @@ def _prune_old_jobs():
                             os.remove(fpath)
                         except Exception:
                             pass
+        _prune_debug_dir(debug_dir, max_files=20)
+        if os.path.exists(VOCALS_DIR):
+            for entry in os.listdir(VOCALS_DIR):
+                if entry.startswith(".gitkeep"):
+                    continue
+                vpath = os.path.join(VOCALS_DIR, entry)
+                if os.path.isdir(vpath) and os.path.getmtime(vpath) < cutoff:
+                    shutil.rmtree(vpath, ignore_errors=True)
     except Exception:
         pass
 
+
 class RenderRequest(BaseModel):
     video_filename: str
-    segments: List[Dict[str, Any]]
+    segments: Optional[List[Dict[str, Any]]] = []
     style: Dict[str, Any]
     width: Optional[int] = 1080
     height: Optional[int] = 1920
@@ -112,6 +212,7 @@ class RenderRequest(BaseModel):
     video_quality: Optional[str] = None
     brightness: Optional[float] = 1.0
     contrast: Optional[float] = 1.0
+    video_clips: Optional[List[Dict[str, Any]]] = None
 
 class UpscaleRequest(BaseModel):
     video_filename: Optional[str] = None
@@ -122,6 +223,7 @@ class UpscaleRequest(BaseModel):
     target_height: Optional[int] = None
     encoder_mode: Optional[str] = "gpu_nvenc"
     output_filename: Optional[str] = None
+    video_clips: Optional[List[Dict[str, Any]]] = None
 
 class TranscribeSavedRequest(BaseModel):
     video_filename: str
@@ -169,34 +271,44 @@ def get_system_hardware_stats() -> dict:
     total_gb = round(mem.total / (1024 ** 3), 1)
     used_gb = round(mem.used / (1024 ** 3), 1)
     avail_gb = round(mem.available / (1024 ** 3), 1)
-    
-    # GPU detection via nvidia-smi
-    gpu_info = {
-        "available": False,
-        "name": "CPU Mode",
-        "util_percent": 0,
-        "used_mb": 0,
-        "total_mb": 0
-    }
-    try:
-        res = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=1
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            parts = [p.strip() for p in res.stdout.strip().split(",")]
-            if len(parts) >= 4:
-                gpu_info = {
-                    "available": True,
-                    "name": parts[0],
-                    "util_percent": int(parts[1]),
-                    "used_mb": int(parts[2]),
-                    "total_mb": int(parts[3])
-                }
-    except Exception:
-        pass
+
+    now = time.time()
+    cached_gpu = _GPU_STATS_CACHE.get("info")
+    if cached_gpu is not None and (now - _GPU_STATS_CACHE.get("ts", 0.0) < 3.0):
+        gpu_info = cached_gpu
+    else:
+        gpu_info = {
+            "available": False,
+            "name": "CPU Mode",
+            "util_percent": 0,
+            "used_mb": 0,
+            "total_mb": 0
+        }
+        try:
+            res = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                parts = [p.strip() for p in res.stdout.strip().split(",")]
+                if len(parts) >= 4:
+                    gpu_info = {
+                        "available": True,
+                        "name": parts[0],
+                        "util_percent": int(parts[1]),
+                        "used_mb": int(parts[2]),
+                        "total_mb": int(parts[3])
+                    }
+        except Exception:
+            pass
+        _GPU_STATS_CACHE["ts"] = now
+        _GPU_STATS_CACHE["info"] = gpu_info
 
     return {
         "cpu_percent": cpu_percent,
@@ -301,6 +413,8 @@ def install_dependency_endpoint(req: DependencyActionRequest):
     try:
         task_id = install_package_task(req.package_id)
         return {"status": "started", "task_id": task_id}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -310,6 +424,8 @@ def uninstall_dependency_endpoint(req: DependencyActionRequest):
     try:
         task_id = uninstall_package_task(req.package_id)
         return {"status": "started", "task_id": task_id}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -371,51 +487,66 @@ def delete_vocal_model_endpoint(model_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/upload-preview")
-async def upload_for_preview(file: UploadFile = File(...)):
+def upload_for_preview(file: UploadFile = File(...)):
     file_id = uuid.uuid4().hex[:12]
-    ext = os.path.splitext(file.filename)[1] or ".mp4"
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in VALID_MEDIA_EXTS:
+        ext = ".mp4"
     saved_filename = f"{file_id}{ext}"
     saved_path = os.path.join(UPLOADS_DIR, saved_filename)
-    
+
     log_msg("UPLOAD", f"Ingesting video '{file.filename}' -> {saved_filename}")
     with open(saved_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
-        
+
     return {
         "video_filename": saved_filename,
         "video_url": f"/static/uploads/{saved_filename}",
         "original_name": file.filename
     }
 
-# ---------------------------------------------------------------------------
-# Premiere Pro Zero-Copy Media Linking & Streaming Subsystem
-# ---------------------------------------------------------------------------
-
 def probe_media_file(file_path: str) -> dict:
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    cmd = [ffmpeg_exe, "-hide_banner", "-i", file_path]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    out = res.stderr
     dur = 0.0
     w = 1080
     h = 1920
     fps = 30.0
+    is_color_tagged = False
+    try:
+        cmd = [ffmpeg_exe, "-hide_banner", "-i", file_path]
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        out = res.stderr or ""
 
-    dur_m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.?\d*)", out)
-    if dur_m:
-        h_val, m_val, s_val = dur_m.groups()
-        dur = int(h_val) * 3600 + int(m_val) * 60 + float(s_val)
+        dur_m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.?\d*)", out)
+        if dur_m:
+            h_val, m_val, s_val = dur_m.groups()
+            dur = int(h_val) * 3600 + int(m_val) * 60 + float(s_val)
 
-    res_m = re.search(r"Video:.*?,\s*(\d{3,5})x(\d{3,5})", out)
-    if res_m:
-        w = int(res_m.group(1))
-        h = int(res_m.group(2))
+        res_m = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})", out)
+        if res_m:
+            w = int(res_m.group(1))
+            h = int(res_m.group(2))
 
-    fps_m = re.search(r"(\d+(?:\.\d+)?)\s*fps", out)
-    if fps_m:
-        fps = float(fps_m.group(1))
+        fps_m = re.search(r"(\d+(?:\.\d+)?)\s*fps", out)
+        if fps_m:
+            fps = float(fps_m.group(1))
+        else:
+            tbr_m = re.search(r"(\d+(?:\.\d+)?)\s*tbr", out)
+            if tbr_m:
+                fps = float(tbr_m.group(1))
 
-    is_color_tagged = bool(re.search(r"(bt709|rec709|smpte170m|bt2020)", out, re.IGNORECASE))
+        is_color_tagged = bool(re.search(r"(bt709|rec709|smpte170m|bt2020)", out, re.IGNORECASE))
+    except Exception:
+        pass
 
     return {
         "duration": round(dur, 2),
@@ -427,59 +558,40 @@ def probe_media_file(file_path: str) -> dict:
 
 def resolve_media_path(filename: Optional[str] = None, linked_path: Optional[str] = None) -> Optional[str]:
     """
-    Robustly resolves a video or audio file across all storage locations and project registries:
-    1. Explicit linked_path (direct disk location)
-    2. Absolute path in filename
-    3. Storage uploads directory (UPLOADS_DIR)
-    4. Storage demo directory (DEMO_DIR)
-    5. Storage exports directory (EXPORTS_DIR)
-    6. Relative or normalized path on disk
-    7. Storage uploads directory using base filename or unquoted filename
-    8. Saved projects directory (PROJECTS_DIR) matching filename, title, or project ID
-    9. Fuzzy match in uploads directory
+    Robustly resolves a video or audio file across all storage locations and project registries while blocking directory traversal and non-media extensions.
     """
     if linked_path and isinstance(linked_path, str) and linked_path.strip():
         unquoted_l = urllib.parse.unquote(linked_path.strip())
         norm_l = os.path.normpath(unquoted_l)
-        if os.path.isfile(norm_l):
+        if _is_valid_media_file(norm_l):
             return norm_l
         norm_raw = os.path.normpath(linked_path.strip())
-        if os.path.isfile(norm_raw):
+        if _is_valid_media_file(norm_raw):
             return norm_raw
 
     if filename and isinstance(filename, str) and filename.strip():
         fn_raw = filename.strip()
         fn_unquoted = urllib.parse.unquote(fn_raw)
+        base_candidates = list(dict.fromkeys([
+            os.path.basename(fn_raw),
+            os.path.basename(fn_unquoted),
+        ]))
+        direct_candidates = list(dict.fromkeys([fn_raw, fn_unquoted]))
 
-        candidate_names = list(dict.fromkeys([fn_raw, fn_unquoted, os.path.basename(fn_raw), os.path.basename(fn_unquoted)]))
-
-        for fn in candidate_names:
-            # 1. Direct path check
+        for fn in direct_candidates:
             norm_fn = os.path.normpath(fn)
-            if os.path.isfile(norm_fn):
+            if os.path.isabs(norm_fn) and _is_valid_media_file(norm_fn):
                 return norm_fn
 
-            # 2. Check uploads directory
-            up_path = os.path.join(UPLOADS_DIR, fn)
-            if os.path.isfile(up_path):
-                return up_path
+        for bname in base_candidates:
+            if not bname:
+                continue
+            for folder in [UPLOADS_DIR, DEMO_DIR, EXPORTS_DIR, os.path.join(STORAGE_DIR, "debug")]:
+                cand = os.path.join(folder, bname)
+                if _is_valid_media_file(cand):
+                    return cand
 
-            # 3. Check demo directory
-            dm_path = os.path.join(DEMO_DIR, fn)
-            if os.path.isfile(dm_path):
-                return dm_path
-
-            # 4. Check exports directory
-            exp_path = os.path.join(EXPORTS_DIR, fn)
-            if os.path.isfile(exp_path):
-                return exp_path
-
-            # 4b. Check debug directory
-            dbg_path = os.path.join(STORAGE_DIR, "debug", fn)
-            if os.path.isfile(dbg_path):
-                return dbg_path
-
-        # 6. Check saved projects in PROJECTS_DIR
+        candidate_names = list(dict.fromkeys([*direct_candidates, *base_candidates]))
         if os.path.isdir(PROJECTS_DIR):
             try:
                 for pf in os.listdir(PROJECTS_DIR):
@@ -494,32 +606,30 @@ def resolve_media_path(filename: Optional[str] = None, linked_path: Optional[str
                                     (os.path.basename(pdata.get("videoFilename") or "") in candidate_names)
                                 )
                                 if matches:
-                                    # Check linkedSourcePath
                                     lsp = pdata.get("linkedSourcePath")
                                     if lsp:
                                         lsp_norm = os.path.normpath(urllib.parse.unquote(lsp))
-                                        if os.path.isfile(lsp_norm):
+                                        if _is_valid_media_file(lsp_norm):
                                             return lsp_norm
-                                    # Check videoFilename in uploads
                                     pvf = pdata.get("videoFilename")
                                     if pvf:
-                                        for cand_pvf in [pvf, urllib.parse.unquote(pvf), os.path.basename(pvf)]:
+                                        for cand_pvf in [os.path.basename(pvf), os.path.basename(urllib.parse.unquote(pvf))]:
                                             cand_path = os.path.join(UPLOADS_DIR, cand_pvf)
-                                            if os.path.isfile(cand_path):
+                                            if _is_valid_media_file(cand_path):
                                                 return cand_path
                         except Exception:
                             continue
             except Exception:
                 pass
 
-        # 7. Fuzzy match in uploads directory if filename contains words
         if os.path.isdir(UPLOADS_DIR):
-            clean_needle = re.sub(r'[^a-zA-Z0-9]', '', fn_unquoted.lower())
+            clean_needle = re.sub(r'[^a-zA-Z0-9]', '', os.path.basename(fn_unquoted).lower())
             if len(clean_needle) > 3:
                 for uf in os.listdir(UPLOADS_DIR):
                     clean_uf = re.sub(r'[^a-zA-Z0-9]', '', uf.lower())
-                    if (clean_needle in clean_uf or clean_uf in clean_needle) and os.path.isfile(os.path.join(UPLOADS_DIR, uf)):
-                        return os.path.join(UPLOADS_DIR, uf)
+                    cand = os.path.join(UPLOADS_DIR, uf)
+                    if (clean_needle in clean_uf or clean_uf in clean_needle) and _is_valid_media_file(cand):
+                        return cand
 
     return None
 
@@ -530,8 +640,11 @@ def browse_file_endpoint():
         picker_script = os.path.join(BASE_DIR, "file_picker.py")
         res = subprocess.run(
             [sys.executable, picker_script],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=180
         )
         output = res.stdout.strip()
@@ -580,6 +693,8 @@ def link_path_endpoint(req: LinkPathRequest):
     p = os.path.normpath(req.file_path)
     if not os.path.isfile(p):
         raise HTTPException(status_code=404, detail="Specified media file does not exist on disk")
+    if not _is_valid_media_file(p):
+        raise HTTPException(status_code=403, detail="Unsupported media file extension")
 
     file_size_mb = round(os.path.getsize(p) / (1024 * 1024), 2)
     probe = probe_media_file(p)
@@ -637,19 +752,37 @@ def tag_media_rec709_endpoint(req: TagRec709Request):
             }
 
     full_range_flag = 1 if req.full_range else 0
+    same_target = os.path.abspath(tagged_path) == os.path.abspath(target_path)
+    write_path = os.path.join(dir_name, f"{base_name}_tmp_{uuid.uuid4().hex[:6]}{ext}") if same_target else tagged_path
+
     cmd = [
-        ffmpeg_exe, "-y",
+        ffmpeg_exe, "-nostdin", "-y",
         "-i", target_path,
         "-c", "copy",
         "-bsf:v", f"h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag={full_range_flag}",
         "-color_range", "pc" if req.full_range else "tv",
         "-movflags", "+faststart",
-        tagged_path
+        write_path
     ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0 or not os.path.isfile(tagged_path):
+    res = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    if res.returncode != 0 or not os.path.isfile(write_path):
+        if os.path.isfile(write_path) and write_path != tagged_path:
+            try:
+                os.remove(write_path)
+            except Exception:
+                pass
         raise HTTPException(status_code=500, detail=f"Rec.709 color tagging failed: {res.stderr}")
+    if same_target:
+        os.replace(write_path, tagged_path)
 
     probe = probe_media_file(tagged_path)
     quoted = urllib.parse.quote(tagged_path)
@@ -669,69 +802,48 @@ def tag_media_rec709_endpoint(req: TagRec709Request):
         "stream_url": f"/api/media/stream?path={quoted}"
     }
 
-@app.get("/api/media/stream")
+@app.api_route("/api/media/stream", methods=["GET", "HEAD"])
 def stream_media_endpoint(path: str, request: Request):
     """HTTP 206 Partial Content Range streaming of local video files directly from disk."""
     norm_path = os.path.normpath(urllib.parse.unquote(path))
     if not os.path.isfile(norm_path):
         raise HTTPException(status_code=404, detail="Media file not found on disk")
 
-    valid_media_exts = {
-        ".mp4", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".m4v",
-        ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wma",
-        ".jpg", ".jpeg", ".png", ".webp"
-    }
-    _, ext = os.path.splitext(norm_path.lower())
-    if ext not in valid_media_exts:
+    if not _is_valid_media_file(norm_path):
         raise HTTPException(status_code=403, detail="Forbidden media file type")
 
-    file_size = os.path.getsize(norm_path)
+    stat_res = os.stat(norm_path)
+    file_size = stat_res.st_size
     mime_type, _ = mimetypes.guess_type(norm_path)
     if not mime_type:
         mime_type = "video/mp4"
 
-    range_header = request.headers.get("range")
-    if range_header:
-        range_match = re.match(r"bytes=(\d+)-(\d+)?", range_header)
-        if range_match:
-            start = int(range_match.group(1))
-            end = int(range_match.group(2)) if range_match.group(2) else file_size - 1
-            start = max(0, start)
-            end = min(file_size - 1, end)
-            content_length = (end - start) + 1
-
-            def iter_chunk():
-                with open(norm_path, "rb") as f:
-                    f.seek(start)
-                    remaining = content_length
-                    chunk_sz = 256 * 1024
-                    while remaining > 0:
-                        read_bytes = min(remaining, chunk_sz)
-                        buf = f.read(read_bytes)
-                        if not buf:
-                            break
-                        remaining -= len(buf)
-                        yield buf
-
-            headers = {
-                "Content-Range": f"bytes {start}-{end}/{file_size}",
+    if file_size == 0:
+        return Response(
+            content=b"",
+            status_code=200,
+            headers={
                 "Accept-Ranges": "bytes",
-                "Content-Length": str(content_length),
+                "Content-Length": "0",
                 "Content-Type": mime_type,
-            }
-            return StreamingResponse(iter_chunk(), status_code=206, headers=headers)
+                "Cache-Control": "no-store",
+            },
+        )
 
-    def iter_full():
-        with open(norm_path, "rb") as f:
-            while chunk := f.read(256 * 1024):
-                yield chunk
+    range_header = request.headers.get("range")
+    if range_header and range_header.strip().lower() == "bytes=-0":
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
 
-    headers = {
-        "Accept-Ranges": "bytes",
-        "Content-Length": str(file_size),
-        "Content-Type": mime_type,
-    }
-    return StreamingResponse(iter_full(), status_code=200, headers=headers)
+    return FileResponse(
+        path=norm_path,
+        media_type=mime_type,
+        stat_result=stat_res,
+        content_disposition_type="inline",
+        headers={
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+        },
+    )
 
 @app.get("/api/media/thumbnail")
 def get_media_thumbnail_endpoint(
@@ -765,7 +877,7 @@ def get_media_thumbnail_endpoint(
 
         # Extract first frame at specified offset (default 0.0s)
         cmd = [
-            ffmpeg_exe, "-y",
+            ffmpeg_exe, "-nostdin", "-y",
             "-ss", f"{offset:.2f}",
             "-i", source_path,
             "-vframes", "1",
@@ -773,19 +885,37 @@ def get_media_thumbnail_endpoint(
             "-q:v", "3",
             thumb_path
         ]
-        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)
+        subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=12,
+        )
 
         # Fallback to direct first frame extraction if first attempt failed
         if not os.path.isfile(thumb_path) or os.path.getsize(thumb_path) == 0:
             cmd_fallback = [
-                ffmpeg_exe, "-y",
+                ffmpeg_exe, "-nostdin", "-y",
                 "-i", source_path,
                 "-vframes", "1",
                 "-vf", "scale=480:-2",
                 "-q:v", "3",
                 thumb_path
             ]
-            subprocess.run(cmd_fallback, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)
+            subprocess.run(
+                cmd_fallback,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12,
+            )
 
         if os.path.isfile(thumb_path) and os.path.getsize(thumb_path) > 100:
             return FileResponse(thumb_path, media_type="image/jpeg")
@@ -832,6 +962,8 @@ def transcribe_linked_endpoint(req: TranscribeLinkedRequest):
     p = os.path.normpath(req.file_path)
     if not os.path.isfile(p):
         raise HTTPException(status_code=404, detail="Linked video file not found on disk")
+    if not _is_valid_media_file(p):
+        raise HTTPException(status_code=403, detail="Unsupported media file extension")
 
     try:
         log_msg("TRANSCRIBE", f"Direct linked transcription: '{os.path.basename(p)}' (Model: {req.model_name})")
@@ -839,7 +971,7 @@ def transcribe_linked_endpoint(req: TranscribeLinkedRequest):
             file_path=p,
             model_name=req.model_name or "base",
             language=req.language,
-            max_words_per_segment=req.max_words_per_segment or 3,
+            max_words_per_segment=max(1, int(req.max_words_per_segment or 3)),
             remove_punctuation=bool(req.remove_punctuation)
         )
         return {
@@ -858,11 +990,26 @@ def transcribe_linked_endpoint(req: TranscribeLinkedRequest):
 
 @app.post("/api/media/prune-storage")
 def prune_storage_endpoint():
-    """Cleans up stale duplicates in backend/storage/uploads to reclaim disk space."""
+    """Cleans up stale unreferenced uploads in backend/storage/uploads while preserving project media and .gitkeep."""
+    protected_names = {".gitkeep"}
+    if os.path.isdir(PROJECTS_DIR):
+        for pf in os.listdir(PROJECTS_DIR):
+            if pf.endswith(".json"):
+                try:
+                    with open(os.path.join(PROJECTS_DIR, pf), "r", encoding="utf-8") as f:
+                        pdata = json.load(f)
+                        vf = pdata.get("videoFilename")
+                        if vf:
+                            protected_names.add(os.path.basename(vf))
+                except Exception:
+                    pass
+
     cleaned_bytes = 0
     removed_files = 0
     if os.path.exists(UPLOADS_DIR):
         for fname in os.listdir(UPLOADS_DIR):
+            if fname in protected_names or fname.startswith(".gitkeep"):
+                continue
             fpath = os.path.join(UPLOADS_DIR, fname)
             try:
                 if os.path.isfile(fpath):
@@ -910,8 +1057,17 @@ def save_project_endpoint(project_data: Dict[str, Any]):
     clean_pid = re.sub(r'[^a-zA-Z0-9_-]', '', pid) or f"proj_{uuid.uuid4().hex[:10]}"
     project_data["id"] = clean_pid
     fpath = os.path.join(PROJECTS_DIR, f"{clean_pid}.json")
-    with open(fpath, "w", encoding="utf-8") as f:
-        json.dump(project_data, f, indent=2)
+    tmp_path = f"{fpath}.{uuid.uuid4().hex[:6]}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(project_data, f, indent=2)
+        os.replace(tmp_path, fpath)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
     log_msg("PROJECTS", f"Saved project '{project_data.get('title', clean_pid)}' -> {clean_pid}.json")
     return {"status": "saved", "project": project_data}
 
@@ -954,7 +1110,7 @@ def transcribe_saved_endpoint(req: TranscribeSavedRequest):
             file_path=source_path,
             model_name=req.model_name or "base",
             language=req.language,
-            max_words_per_segment=req.max_words_per_segment or 3,
+            max_words_per_segment=max(1, int(req.max_words_per_segment or 3)),
             remove_punctuation=bool(req.remove_punctuation)
         )
         return {
@@ -991,7 +1147,7 @@ def transcribe_endpoint(
             file_path=saved_path,
             model_name=model_name,
             language=language,
-            max_words_per_segment=max_words_per_segment,
+            max_words_per_segment=max(1, int(max_words_per_segment or 3)),
             remove_punctuation=bool(remove_punctuation)
         )
         
@@ -1009,9 +1165,11 @@ def transcribe_endpoint(
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/upload-video")
-async def upload_video_endpoint(file: UploadFile = File(...)):
+def upload_video_endpoint(file: UploadFile = File(...)):
     file_id = uuid.uuid4().hex[:12]
-    ext = os.path.splitext(file.filename)[1] or ".mp4"
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in VALID_MEDIA_EXTS:
+        ext = ".mp4"
     saved_filename = f"{file_id}{ext}"
     saved_path = os.path.join(UPLOADS_DIR, saved_filename)
     
@@ -1052,6 +1210,9 @@ def _do_render_task(job_id: str, req: RenderRequest, source_path: str, output_pa
                 spd_v = str(pct_val.get("speed", "1x"))
                 msg_v = str(pct_val.get("message", ""))
                 
+                RENDER_JOBS[job_id]["current_frame"] = cur_f
+                RENDER_JOBS[job_id]["total_frames"] = tot_f
+                RENDER_JOBS[job_id]["fps"] = fps_v
                 RENDER_JOBS[job_id]["render_details"] = {
                     "current_frame": cur_f,
                     "total_frames": tot_f,
@@ -1077,6 +1238,7 @@ def _do_render_task(job_id: str, req: RenderRequest, source_path: str, output_pa
             pass
             
     actual_source_path = source_path
+    temp_upscale_trim_path = None
     try:
         RENDER_JOBS[job_id]["percent"] = 5
         RENDER_JOBS[job_id]["status"] = "rendering"
@@ -1105,9 +1267,27 @@ def _do_render_task(job_id: str, req: RenderRequest, source_path: str, output_pa
                 RENDER_JOBS[job_id]["upscale_details"] = p_data
             
             try:
+                upscale_input_path = source_path
+                active_clips = normalize_export_clips(req.video_clips, src_info["duration"])
+                if active_clips:
+                    RENDER_JOBS[job_id]["message"] = "Phase 1/2: Pre-trimming kept clips before AI super-resolution..."
+                    temp_upscale_trim_path = os.path.join(EXPORTS_DIR, f"tmp_pretrim_{job_id}.mp4")
+                    render_trimmed_clean_video(
+                        source_video_path=source_path,
+                        output_video_path=temp_upscale_trim_path,
+                        video_clips=req.video_clips,
+                        encoder_mode=req.encoder_mode or "gpu_nvenc",
+                        on_proc_ready=on_proc,
+                        is_cancelled=is_cancelled
+                    )
+                    if is_cancelled():
+                        return
+                    upscale_input_path = temp_upscale_trim_path
+                    src_info = get_upscaler_video_info(upscale_input_path)
+
                 upscale_scale = 2 if target_w <= src_info["width"] * 2.2 else 4
                 upscale_video(
-                    source_video_path=source_path,
+                    source_video_path=upscale_input_path,
                     output_video_path=clean_path,
                     scale=upscale_scale,
                     model_name=model_to_use,
@@ -1115,7 +1295,8 @@ def _do_render_task(job_id: str, req: RenderRequest, source_path: str, output_pa
                     target_height=target_h,
                     encoder_mode=req.encoder_mode or "gpu_nvenc",
                     progress_callback=on_up_prog,
-                    on_proc_ready=on_proc
+                    on_proc_ready=on_proc,
+                    is_cancelled=is_cancelled
                 )
                 if os.path.isfile(clean_path) and os.path.getsize(clean_path) > 1000:
                     actual_source_path = clean_path
@@ -1130,22 +1311,35 @@ def _do_render_task(job_id: str, req: RenderRequest, source_path: str, output_pa
                     log_msg("RENDER", f"Job {job_id} cancelled during upscaling, stopping pipeline.")
                     return
                 log_msg("WARN", f"AI Super-Resolution pre-pass encountered issue ({up_err}), falling back to native source scaling.")
-        
+            finally:
+                if temp_upscale_trim_path and os.path.exists(temp_upscale_trim_path):
+                    try:
+                        os.remove(temp_upscale_trim_path)
+                    except Exception:
+                        pass
+
         if is_cancelled():
             return
+
+        effective_brightness = req.brightness if req.brightness is not None else 1.0
+        effective_contrast = req.contrast if req.contrast is not None else 1.0
+        phase2_clips = None if has_upscaled else req.video_clips
 
         if req.engine_type == "dom":
             render_captioned_video_dom(
                 source_video_path=actual_source_path,
                 output_video_path=output_path,
-                segments=req.segments,
+                segments=req.segments or [],
                 style=req.style,
                 video_width=req.width or 1080,
                 video_height=req.height or 1920,
                 video_duration=req.video_duration,
                 encoder_mode=req.encoder_mode or "gpu_nvenc",
-                brightness=req.brightness or 1.0,
-                contrast=req.contrast or 1.0,
+                brightness=effective_brightness,
+                contrast=effective_contrast,
+                target_fps=req.fps,
+                video_quality=req.video_quality or "crf18",
+                video_clips=phase2_clips,
                 on_proc_ready=on_proc,
                 progress_callback=on_progress,
                 is_cancelled=is_cancelled
@@ -1154,15 +1348,18 @@ def _do_render_task(job_id: str, req: RenderRequest, source_path: str, output_pa
             render_captioned_video(
                 source_video_path=actual_source_path,
                 output_video_path=output_path,
-                segments=req.segments,
+                segments=req.segments or [],
                 style=req.style,
                 video_width=req.width or 1080,
                 video_height=req.height or 1920,
                 video_duration=req.video_duration,
                 encoder_mode=req.encoder_mode or "gpu_nvenc",
                 preview_metrics=req.preview_metrics,
-                brightness=req.brightness or 1.0,
-                contrast=req.contrast or 1.0,
+                brightness=effective_brightness,
+                contrast=effective_contrast,
+                target_fps=req.fps,
+                video_quality=req.video_quality or "crf18",
+                video_clips=phase2_clips,
                 on_proc_ready=on_proc,
                 progress_callback=on_progress,
                 is_cancelled=is_cancelled
@@ -1173,6 +1370,7 @@ def _do_render_task(job_id: str, req: RenderRequest, source_path: str, output_pa
             RENDER_JOBS[job_id]["status"] = "done"
             RENDER_JOBS[job_id]["stage"] = "completed"
             RENDER_JOBS[job_id]["message"] = "Export successfully completed!"
+            RENDER_JOBS[job_id]["export_filename"] = export_filename
             RENDER_JOBS[job_id]["download_url"] = f"/static/exports/{export_filename}"
             if clean_filename and os.path.isfile(os.path.join(EXPORTS_DIR, clean_filename)):
                 RENDER_JOBS[job_id]["clean_download_url"] = f"/static/exports/{clean_filename}"
@@ -1188,9 +1386,9 @@ def _do_render_task(job_id: str, req: RenderRequest, source_path: str, output_pa
             del ACTIVE_RENDER_PROCESSES[job_id]
 
 @app.post("/api/render")
-async def render_endpoint(req: RenderRequest, background_tasks: BackgroundTasks):
-    if not req.segments:
-        raise HTTPException(status_code=400, detail="No caption segments provided")
+def render_endpoint(req: RenderRequest, background_tasks: BackgroundTasks):
+    if req.segments is None:
+        req.segments = []
     if (req.width or 0) <= 0 or (req.height or 0) <= 0:
         raise HTTPException(status_code=400, detail="Invalid export dimensions")
 
@@ -1198,21 +1396,18 @@ async def render_endpoint(req: RenderRequest, background_tasks: BackgroundTasks)
     if not source_path:
         log_msg("RENDER", f"Source file not found: video_filename='{req.video_filename}', linked_path='{req.linked_path}'")
         raise HTTPException(status_code=404, detail="Source video file not found")
-            
+
     _prune_old_jobs()
     job_id = uuid.uuid4().hex[:12]
-    if req.output_filename and isinstance(req.output_filename, str) and req.output_filename.strip():
-        safe_name = re.sub(r'[/\\?%*:|"<>]+', '', req.output_filename).strip()
-        if safe_name.lower().endswith('.mp4'):
-            safe_name = safe_name[:-4]
-        export_filename = f"{safe_name}.mp4" if safe_name else f"export_{job_id}.mp4"
-    else:
-        export_filename = f"export_{job_id}.mp4"
+    export_filename = sanitize_filename(req.output_filename, f"export_{job_id}", ".mp4")
     output_path = os.path.join(EXPORTS_DIR, export_filename)
-    
-    # Save debug payload snapshot
+    if os.path.abspath(output_path) == os.path.abspath(source_path):
+        export_filename = f"{os.path.splitext(export_filename)[0]}_{job_id[:6]}.mp4"
+        output_path = os.path.join(EXPORTS_DIR, export_filename)
+
     debug_dir = os.path.join(BASE_DIR, "storage", "debug")
     os.makedirs(debug_dir, exist_ok=True)
+    _prune_debug_dir(debug_dir, max_files=20)
     try:
         with open(os.path.join(debug_dir, f"render_{job_id}_payload.json"), "w", encoding="utf-8") as f:
             f.write(req.model_dump_json(indent=2))
@@ -1223,6 +1418,7 @@ async def render_endpoint(req: RenderRequest, background_tasks: BackgroundTasks)
         "job_id": job_id,
         "percent": 0,
         "status": "queued",
+        "export_filename": export_filename,
         "download_url": f"/static/exports/{export_filename}",
         "error": None
     }
@@ -1232,6 +1428,7 @@ async def render_endpoint(req: RenderRequest, background_tasks: BackgroundTasks)
     return {
         "status": "queued",
         "job_id": job_id,
+        "export_filename": export_filename,
         "download_url": f"/static/exports/{export_filename}"
     }
 
@@ -1248,7 +1445,8 @@ def _do_hybrid_render_task(
     video_quality: str,
     brightness: float,
     contrast: float,
-    video_duration: Optional[float] = None
+    video_duration: Optional[float] = None,
+    video_clips: Optional[List[Dict[str, Any]]] = None,
 ):
     def is_cancelled():
         return RENDER_JOBS.get(job_id, {}).get("status") == "cancelled"
@@ -1284,6 +1482,8 @@ def _do_hybrid_render_task(
             video_quality=video_quality,
             brightness=brightness,
             contrast=contrast,
+            target_fps=fps,
+            video_clips=video_clips,
             on_proc_ready=on_proc,
             progress_callback=on_progress,
             is_cancelled=is_cancelled
@@ -1294,6 +1494,7 @@ def _do_hybrid_render_task(
             RENDER_JOBS[job_id]["status"] = "done"
             RENDER_JOBS[job_id]["stage"] = "completed"
             RENDER_JOBS[job_id]["message"] = "Hybrid Studio export successfully completed!"
+            RENDER_JOBS[job_id]["export_filename"] = export_filename
             RENDER_JOBS[job_id]["download_url"] = f"/static/exports/{export_filename}"
             log_msg("SUCCESS", f"[Hybrid Studio Overlay] Export complete: {export_filename}")
     except Exception as e:
@@ -1312,7 +1513,7 @@ def _do_hybrid_render_task(
                 pass
 
 @app.post("/api/render-hybrid")
-async def render_hybrid_endpoint(
+def render_hybrid_endpoint(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     video_filename: str = Form(""),
@@ -1325,8 +1526,17 @@ async def render_hybrid_endpoint(
     video_quality: str = Form("crf18"),
     brightness: float = Form(1.0),
     contrast: float = Form(1.0),
-    video_duration: Optional[float] = Form(None)
+    video_duration: Optional[float] = Form(None),
+    video_clips: Optional[str] = Form(None),
 ):
+    parsed_clips = None
+    if video_clips and isinstance(video_clips, str) and video_clips.strip():
+        try:
+            loaded = json.loads(video_clips)
+            if isinstance(loaded, list):
+                parsed_clips = loaded
+        except Exception:
+            parsed_clips = None
     source_path = resolve_media_path(video_filename, linked_path)
     if not source_path:
         log_msg("RENDER", f"Source file not found: video_filename='{video_filename}', linked_path='{linked_path}'")
@@ -1335,24 +1545,19 @@ async def render_hybrid_endpoint(
     _prune_old_jobs()
     job_id = uuid.uuid4().hex[:12]
 
-    # Save the incoming transparent WebM overlay file
     overlay_filename = f"overlay_{job_id}.webm"
     overlay_path = os.path.join(UPLOADS_DIR, overlay_filename)
     try:
         with open(overlay_path, "wb") as f_out:
-            content = await file.read()
-            f_out.write(content)
+            shutil.copyfileobj(file.file, f_out)
     except Exception as save_err:
         raise HTTPException(status_code=500, detail=f"Failed to save overlay track: {save_err}")
 
-    if output_filename and isinstance(output_filename, str) and output_filename.strip():
-        safe_name = re.sub(r'[/\\?%*:|"<>]+', '', output_filename).strip()
-        if safe_name.lower().endswith('.mp4'):
-            safe_name = safe_name[:-4]
-        export_filename = f"{safe_name}.mp4" if safe_name else f"export_{job_id}.mp4"
-    else:
-        export_filename = f"export_{job_id}.mp4"
+    export_filename = sanitize_filename(output_filename, f"export_{job_id}", ".mp4")
     output_path = os.path.join(EXPORTS_DIR, export_filename)
+    if os.path.abspath(output_path) == os.path.abspath(source_path):
+        export_filename = f"{os.path.splitext(export_filename)[0]}_{job_id[:6]}.mp4"
+        output_path = os.path.join(EXPORTS_DIR, export_filename)
 
     RENDER_JOBS[job_id] = {
         "job_id": job_id,
@@ -1360,10 +1565,11 @@ async def render_hybrid_endpoint(
         "status": "queued",
         "stage": "starting",
         "message": "Initializing Hybrid Studio pipeline...",
+        "export_filename": export_filename,
         "download_url": f"/static/exports/{export_filename}",
         "error": None
     }
-
+    
     background_tasks.add_task(
         _do_hybrid_render_task,
         job_id,
@@ -1378,12 +1584,14 @@ async def render_hybrid_endpoint(
         video_quality,
         brightness,
         contrast,
-        video_duration
+        video_duration,
+        parsed_clips,
     )
 
     return {
         "status": "queued",
         "job_id": job_id,
+        "export_filename": export_filename,
         "download_url": f"/static/exports/{export_filename}"
     }
 
@@ -1393,26 +1601,10 @@ def cancel_render_endpoint(job_id: str):
         RENDER_JOBS[job_id]["status"] = "cancelled"
         RENDER_JOBS[job_id]["error"] = "Cancelled by user"
         log_msg("RENDER", f"Job {job_id} cancelled by user")
-        
-    proc = ACTIVE_RENDER_PROCESSES.get(job_id)
-    if proc:
-        try:
-            parent = psutil.Process(proc.pid)
-            for child in parent.children(recursive=True):
-                try:
-                    child.kill()
-                except Exception:
-                    pass
-            parent.kill()
-            proc.wait(timeout=1.0)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        if job_id in ACTIVE_RENDER_PROCESSES:
-            del ACTIVE_RENDER_PROCESSES[job_id]
-            
+
+    proc = ACTIVE_RENDER_PROCESSES.pop(job_id, None)
+    _kill_proc_tree(proc)
+
     return {"status": "cancelled", "job_id": job_id}
 
 @app.get("/api/render-progress/{job_id}")
@@ -1445,7 +1637,7 @@ def download_file_endpoint(filename: str):
     )
 
 @app.post("/api/batch/save-export")
-async def save_batch_export_endpoint(
+def save_batch_export_endpoint(
     file: UploadFile = File(...),
     filename: Optional[str] = Form(None)
 ):
@@ -1453,11 +1645,8 @@ async def save_batch_export_endpoint(
     Saves a finished client-rendered video export directly into EXPORTS_DIR
     with its real target filename for batch download and ZIP packaging.
     """
-    target_name = filename or file.filename or "export.mp4"
-    clean_name = re.sub(r'[/\\?%*:|"<>]+', '', target_name).strip()
-    if not clean_name.lower().endswith(".mp4"):
-        clean_name += ".mp4"
-
+    os.makedirs(EXPORTS_DIR, exist_ok=True)
+    clean_name = sanitize_filename(filename or file.filename, f"export_{uuid.uuid4().hex[:8]}", ".mp4")
     out_path = os.path.join(EXPORTS_DIR, clean_name)
     with open(out_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
@@ -1479,34 +1668,42 @@ def create_batch_zip_endpoint(req: BatchZipRequest):
     if not req.filenames:
         raise HTTPException(status_code=400, detail="No filenames provided for batch ZIP archive")
 
-    clean_zip_name = re.sub(r'[/\\?%*:|"<>]+', '', req.zip_name or "AutoCaption_Batch_Export.zip").strip()
-    if not clean_zip_name.lower().endswith(".zip"):
-        clean_zip_name += ".zip"
-
+    os.makedirs(EXPORTS_DIR, exist_ok=True)
+    clean_zip_name = sanitize_filename(req.zip_name, "AutoCaption_Batch_Export", ".zip")
     zip_id = uuid.uuid4().hex[:8]
     zip_output_filename = f"batch_{zip_id}_{clean_zip_name}"
     zip_path = os.path.join(EXPORTS_DIR, zip_output_filename)
 
     added_count = 0
+    seen_arcnames = set()
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for fname in req.filenames:
-            clean_fname = os.path.basename(urllib.parse.unquote(fname))
+            clean_fname = os.path.basename(urllib.parse.unquote(str(fname)))
+            if not clean_fname:
+                continue
             fpath = os.path.join(EXPORTS_DIR, clean_fname)
-            if not os.path.isfile(fpath):
+            if not _is_valid_media_file(fpath):
                 if not clean_fname.lower().endswith(".mp4"):
                     alt_path = os.path.join(EXPORTS_DIR, f"{clean_fname}.mp4")
-                    if os.path.isfile(alt_path):
+                    if _is_valid_media_file(alt_path):
                         fpath = alt_path
-            if not os.path.isfile(fpath):
+            if not _is_valid_media_file(fpath):
                 up_path = os.path.join(UPLOADS_DIR, clean_fname)
-                if os.path.isfile(up_path):
+                if _is_valid_media_file(up_path):
                     fpath = up_path
-            if not os.path.isfile(fpath):
+            if not _is_valid_media_file(fpath):
                 resolved = resolve_media_path(clean_fname)
-                if resolved and os.path.isfile(resolved):
+                if resolved and _is_valid_media_file(resolved):
                     fpath = resolved
-            if os.path.isfile(fpath):
+            if _is_valid_media_file(fpath):
                 arcname = clean_fname if clean_fname.lower().endswith(".mp4") else f"{clean_fname}.mp4"
+                if arcname in seen_arcnames:
+                    stem, ext = os.path.splitext(arcname)
+                    idx = 2
+                    while f"{stem}_{idx}{ext}" in seen_arcnames:
+                        idx += 1
+                    arcname = f"{stem}_{idx}{ext}"
+                seen_arcnames.add(arcname)
                 zf.write(fpath, arcname=arcname)
                 added_count += 1
 
@@ -1534,18 +1731,39 @@ def _do_upscale_task(job_id: str, req: UpscaleRequest, source_path: str, output_
     def on_proc(proc):
         ACTIVE_UPSCALE_PROCESSES[job_id] = proc
 
+    def is_cancelled():
+        return UPSCALE_JOBS.get(job_id, {}).get("status") == "cancelled"
+
     def on_progress(p_data: dict):
-        if job_id in UPSCALE_JOBS:
+        if job_id in UPSCALE_JOBS and not is_cancelled():
             UPSCALE_JOBS[job_id].update(p_data)
 
+    temp_trim_path = None
     try:
         UPSCALE_JOBS[job_id]["status"] = "processing"
         UPSCALE_JOBS[job_id]["stage"] = "preparing"
         UPSCALE_JOBS[job_id]["percent"] = 5
         UPSCALE_JOBS[job_id]["message"] = "Initializing Real-ESRGAN Vulkan engine..."
 
+        actual_source = source_path
+        probed_dur, _, _ = get_video_stream_info(source_path)
+        if normalize_export_clips(req.video_clips, probed_dur):
+            UPSCALE_JOBS[job_id]["message"] = "Pre-trimming kept video clips before AI super-resolution..."
+            temp_trim_path = os.path.join(tempfile.gettempdir(), f"autocaption_upscale_trim_{job_id}.mp4")
+            render_trimmed_clean_video(
+                source_video_path=source_path,
+                output_video_path=temp_trim_path,
+                video_clips=req.video_clips,
+                encoder_mode=req.encoder_mode or "gpu_nvenc",
+                on_proc_ready=on_proc,
+                is_cancelled=is_cancelled
+            )
+            if is_cancelled():
+                return
+            actual_source = temp_trim_path
+
         res = upscale_video(
-            source_video_path=source_path,
+            source_video_path=actual_source,
             output_video_path=output_path,
             scale=req.scale or 2,
             model_name=req.model_name or "realesr-animevideov3",
@@ -1553,7 +1771,8 @@ def _do_upscale_task(job_id: str, req: UpscaleRequest, source_path: str, output_
             target_height=req.target_height,
             encoder_mode=req.encoder_mode or "gpu_nvenc",
             progress_callback=on_progress,
-            on_proc_ready=on_proc
+            on_proc_ready=on_proc,
+            is_cancelled=is_cancelled
         )
 
         if UPSCALE_JOBS[job_id].get("status") != "cancelled":
@@ -1579,9 +1798,14 @@ def _do_upscale_task(job_id: str, req: UpscaleRequest, source_path: str, output_
     finally:
         if job_id in ACTIVE_UPSCALE_PROCESSES:
             del ACTIVE_UPSCALE_PROCESSES[job_id]
+        if temp_trim_path and os.path.exists(temp_trim_path):
+            try:
+                os.remove(temp_trim_path)
+            except Exception:
+                pass
 
 @app.post("/api/upscale")
-async def upscale_endpoint(req: UpscaleRequest, background_tasks: BackgroundTasks):
+def upscale_endpoint(req: UpscaleRequest, background_tasks: BackgroundTasks):
     source_path = resolve_media_path(req.video_filename, req.linked_path)
     if not source_path:
         log_msg("UPSCALER", f"Source file not found: video_filename='{req.video_filename}', linked_path='{req.linked_path}'")
@@ -1590,17 +1814,16 @@ async def upscale_endpoint(req: UpscaleRequest, background_tasks: BackgroundTask
     _prune_old_jobs()
     job_id = f"up_{uuid.uuid4().hex[:10]}"
 
-    if req.output_filename and isinstance(req.output_filename, str) and req.output_filename.strip():
-        safe_name = re.sub(r'[/\\?%*:|"<>]+', '', req.output_filename).strip()
-        if safe_name.lower().endswith('.mp4'):
-            safe_name = safe_name[:-4]
-        output_filename = f"{safe_name}.mp4" if safe_name else f"upscaled_{job_id}.mp4"
-    else:
-        src_stem = os.path.splitext(os.path.basename(source_path))[0]
-        output_filename = f"{src_stem}_upscaled_{req.scale}x_{job_id[:4]}.mp4"
-
+    src_stem = os.path.splitext(os.path.basename(source_path))[0]
+    fallback_stem = f"{src_stem}_upscaled_{req.scale}x_{job_id[:4]}"
+    output_filename = sanitize_filename(req.output_filename, fallback_stem, ".mp4")
     output_path = os.path.join(EXPORTS_DIR, output_filename)
+    if os.path.abspath(output_path) == os.path.abspath(source_path):
+        output_filename = f"{os.path.splitext(output_filename)[0]}_{job_id[:6]}.mp4"
+        output_path = os.path.join(EXPORTS_DIR, output_filename)
     src_info = get_upscaler_video_info(source_path)
+    active_clips = normalize_export_clips(req.video_clips, src_info["duration"])
+    est_dur = sum(e - s for s, e in active_clips) if active_clips else src_info["duration"]
 
     UPSCALE_JOBS[job_id] = {
         "job_id": job_id,
@@ -1608,7 +1831,7 @@ async def upscale_endpoint(req: UpscaleRequest, background_tasks: BackgroundTask
         "stage": "queued",
         "percent": 0,
         "current_frame": 0,
-        "total_frames": max(1, int(round(src_info["duration"] * src_info["fps"]))),
+        "total_frames": max(1, int(round(est_dur * src_info["fps"]))),
         "fps": 0,
         "eta_seconds": 0,
         "message": "Queued in AI upscaling pipeline...",
@@ -1643,24 +1866,8 @@ def cancel_upscale_endpoint(job_id: str):
         UPSCALE_JOBS[job_id]["error"] = "Cancelled by user"
         log_msg("UPSCALER", f"Upscale job {job_id} cancelled by user")
 
-    proc = ACTIVE_UPSCALE_PROCESSES.get(job_id)
-    if proc:
-        try:
-            parent = psutil.Process(proc.pid)
-            for child in parent.children(recursive=True):
-                try:
-                    child.kill()
-                except Exception:
-                    pass
-            parent.kill()
-            proc.wait(timeout=1.0)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        if job_id in ACTIVE_UPSCALE_PROCESSES:
-            del ACTIVE_UPSCALE_PROCESSES[job_id]
+    proc = ACTIVE_UPSCALE_PROCESSES.pop(job_id, None)
+    _kill_proc_tree(proc)
 
     return {"status": "cancelled", "job_id": job_id}
 
@@ -1680,8 +1887,14 @@ def install_upscaler_endpoint():
     }
 
 def _do_separation_task(job_id: str, input_file_path: str, engine: str):
+    def on_proc(proc):
+        ACTIVE_SEPARATION_PROCESSES[job_id] = proc
+
+    def is_cancelled():
+        return SEPARATION_JOBS.get(job_id, {}).get("status") == "cancelled"
+
     def on_progress(pct, msg=""):
-        if job_id in SEPARATION_JOBS:
+        if job_id in SEPARATION_JOBS and not is_cancelled():
             SEPARATION_JOBS[job_id]["percent"] = pct
             SEPARATION_JOBS[job_id]["message"] = msg
 
@@ -1689,27 +1902,31 @@ def _do_separation_task(job_id: str, input_file_path: str, engine: str):
         SEPARATION_JOBS[job_id]["status"] = "processing"
         SEPARATION_JOBS[job_id]["percent"] = 5
         SEPARATION_JOBS[job_id]["message"] = "Initializing separation model..."
-        
+
         result = process_audio_separation(
             input_file_path=input_file_path,
             engine=engine,
             job_id=job_id,
-            progress_callback=on_progress
+            progress_callback=on_progress,
+            is_cancelled=is_cancelled,
+            on_proc_ready=on_proc
         )
-        
-        if SEPARATION_JOBS[job_id].get("status") != "cancelled":
+
+        if not is_cancelled():
             SEPARATION_JOBS[job_id]["status"] = "done"
             SEPARATION_JOBS[job_id]["percent"] = 100
             SEPARATION_JOBS[job_id]["message"] = "Separation complete"
             SEPARATION_JOBS[job_id]["result"] = result
     except Exception as e:
-        if SEPARATION_JOBS[job_id].get("status") != "cancelled":
+        if not is_cancelled():
             SEPARATION_JOBS[job_id]["status"] = "error"
             SEPARATION_JOBS[job_id]["error"] = str(e)
             SEPARATION_JOBS[job_id]["message"] = f"Separation error: {str(e)}"
+    finally:
+        ACTIVE_SEPARATION_PROCESSES.pop(job_id, None)
 
 @app.post("/api/separate-audio")
-async def separate_audio_endpoint(
+def separate_audio_endpoint(
     background_tasks: BackgroundTasks,
     file: Optional[UploadFile] = File(None),
     filename: Optional[str] = Form(None),
@@ -1721,10 +1938,12 @@ async def separate_audio_endpoint(
 
     _prune_old_jobs()
     job_id = f"sep_{uuid.uuid4().hex[:10]}"
-    
+
     if file:
         orig_name = file.filename or "audio_input.mp3"
-        safe_ext = os.path.splitext(orig_name)[1] or ".mp3"
+        safe_ext = os.path.splitext(orig_name)[1].lower()
+        if safe_ext not in VALID_MEDIA_EXTS:
+            safe_ext = ".mp3"
         saved_filename = f"{job_id}_input{safe_ext}"
         saved_path = os.path.join(UPLOADS_DIR, saved_filename)
         with open(saved_path, "wb") as buffer:
@@ -1733,7 +1952,7 @@ async def separate_audio_endpoint(
     else:
         source_path = resolve_media_path(filename, linked_path)
         if not source_path:
-            raise HTTPException(status_code=404, detail=f"Audio/video file not found on disk or storage.")
+            raise HTTPException(status_code=404, detail="Audio/video file not found on disk or storage.")
         input_file_path = source_path
 
     SEPARATION_JOBS[job_id] = {
@@ -1767,27 +1986,321 @@ def cancel_separation_endpoint(job_id: str):
         SEPARATION_JOBS[job_id]["error"] = "Cancelled by user"
         log_msg("SEPARATOR", f"Separation job {job_id} cancelled by user")
 
-    proc = ACTIVE_SEPARATION_PROCESSES.get(job_id)
-    if proc:
-        try:
-            parent = psutil.Process(proc.pid)
-            for child in parent.children(recursive=True):
-                try:
-                    child.kill()
-                except Exception:
-                    pass
-            parent.kill()
-            proc.wait(timeout=1.0)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        if job_id in ACTIVE_SEPARATION_PROCESSES:
-            del ACTIVE_SEPARATION_PROCESSES[job_id]
+    proc = ACTIVE_SEPARATION_PROCESSES.pop(job_id, None)
+    _kill_proc_tree(proc)
 
     return {"status": "cancelled", "job_id": job_id}
 
+
+class FontStageRequest(BaseModel):
+    font_family: str
+    font_weight: Optional[str] = "900"
+    font_style: Optional[str] = "normal"
+
+
+@app.get("/api/fonts/library")
+def get_fonts_library_endpoint(refresh: bool = False):
+    catalog = get_font_catalog(refresh=refresh)
+    return {
+        "status": "success",
+        "counts": catalog["counts"],
+        "families": catalog["families"],
+    }
+
+
+@app.get("/api/fonts/file/{face_id}")
+def get_font_file_endpoint(face_id: str):
+    res = get_font_face_file(face_id)
+    if not res:
+        raise HTTPException(status_code=404, detail="Font face not found")
+    file_path, media_type, download_name = res
+    return FileResponse(
+        file_path,
+        media_type=media_type,
+        filename=download_name,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.post("/api/fonts/stage")
+def stage_font_endpoint(req: FontStageRequest):
+    result = resolve_and_stage_font_for_render(
+        font_family=req.font_family,
+        font_weight=req.font_weight,
+        font_style=req.font_style,
+    )
+    return {"status": "success", **result}
+
+
+# ---------------------------------------------------------------------------
+# Unified Built-in & Custom Style Presets Endpoints
+# ---------------------------------------------------------------------------
+
+class CustomPresetCreateRequest(BaseModel):
+    name: str
+    style: Dict[str, Any]
+    description: Optional[str] = ""
+    badge: Optional[str] = "CUSTOM"
+    id: Optional[str] = None
+
+
+class CustomPresetUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    style: Optional[Dict[str, Any]] = None
+    description: Optional[str] = None
+    badge: Optional[str] = None
+
+
+class PresetDuplicateRequest(BaseModel):
+    name: Optional[str] = None
+
+
+class CustomPresetsImportRequest(BaseModel):
+    presets: Optional[List[Dict[str, Any]]] = None
+    preset: Optional[Dict[str, Any]] = None
+    overwrite_existing: Optional[bool] = False
+
+
+@app.get("/api/presets")
+def list_presets_endpoint():
+    data = get_all_presets()
+    return {
+        "status": "success",
+        "builtin": data["builtin"],
+        "custom": data["custom"],
+        "presets": data["all"],
+    }
+
+
+@app.get("/api/presets/{preset_id}")
+def get_preset_endpoint(preset_id: str):
+    preset = get_preset_by_id(preset_id)
+    if not preset:
+        raise HTTPException(status_code=404, detail=f"Preset '{preset_id}' not found")
+    return {"status": "success", "preset": preset}
+
+
+@app.post("/api/presets/custom")
+def create_custom_preset_endpoint(req: CustomPresetCreateRequest):
+    try:
+        created = create_custom_preset(
+            name=req.name,
+            style=req.style,
+            description=req.description or "",
+            badge=req.badge or "CUSTOM",
+            preset_id=req.id,
+        )
+        all_data = get_all_presets()
+        log_msg("PRESETS", f"Saved custom preset '{created['name']}' ({created['id']})")
+        return {"status": "saved", "preset": created, "custom": all_data["custom"]}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.put("/api/presets/custom/{preset_id}")
+def update_custom_preset_endpoint(preset_id: str, req: CustomPresetUpdateRequest):
+    try:
+        updated = update_custom_preset(
+            preset_id=preset_id,
+            name=req.name,
+            style=req.style,
+            description=req.description,
+            badge=req.badge,
+        )
+        all_data = get_all_presets()
+        log_msg("PRESETS", f"Updated custom preset '{updated['name']}' ({updated['id']})")
+        return {"status": "updated", "preset": updated, "custom": all_data["custom"]}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.post("/api/presets/{preset_id}/duplicate")
+def duplicate_preset_endpoint(preset_id: str, req: Optional[PresetDuplicateRequest] = None):
+    try:
+        copied = duplicate_preset(preset_id, new_name=req.name if req else None)
+        all_data = get_all_presets()
+        log_msg("PRESETS", f"Duplicated preset '{preset_id}' -> '{copied['name']}' ({copied['id']})")
+        return {"status": "duplicated", "preset": copied, "custom": all_data["custom"]}
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/presets/custom/{preset_id}")
+def delete_custom_preset_endpoint(preset_id: str):
+    deleted = delete_custom_preset(preset_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Custom preset '{preset_id}' not found")
+    all_data = get_all_presets()
+    log_msg("PRESETS", f"Deleted custom preset '{preset_id}'")
+    return {"status": "deleted", "id": preset_id, "custom": all_data["custom"]}
+
+
+@app.post("/api/presets/custom/import")
+def import_custom_presets_endpoint(payload: Any = Body(...)):
+    try:
+        overwrite = False
+        import_body = payload
+        if isinstance(payload, dict):
+            overwrite = bool(payload.get("overwrite_existing", False))
+            if "preset" in payload and isinstance(payload["preset"], dict):
+                import_body = payload["preset"]
+        result = import_custom_presets(import_body, overwrite_existing=overwrite)
+        log_msg("PRESETS", f"Imported {result['imported_count']} custom preset(s)")
+        return {"status": "imported", **result}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/presets/custom/export")
+def export_custom_presets_endpoint(ids: Optional[str] = None):
+    id_list = [i.strip() for i in ids.split(",") if i.strip()] if ids else None
+    bundle = export_custom_presets(preset_ids=id_list)
+    return bundle
+
+
+# ---------------------------------------------------------------------------
+# Saved Transcript Cleanup Rules Endpoints
+# ---------------------------------------------------------------------------
+
+class CleanupRuleCreateRequest(BaseModel):
+    type: str = "remove"  # "remove" | "replace"
+    pattern: str
+    replacement: Optional[str] = ""
+    matchMode: Optional[str] = "word"  # "word" | "exact" | "contains" | "regex"
+    position: Optional[str] = "any"    # "any" | "start" | "end"
+    caseSensitive: Optional[bool] = False
+    enabled: Optional[bool] = True
+
+
+class CleanupRuleUpdateRequest(BaseModel):
+    type: Optional[str] = None
+    pattern: Optional[str] = None
+    replacement: Optional[str] = None
+    matchMode: Optional[str] = None
+    position: Optional[str] = None
+    caseSensitive: Optional[bool] = None
+    enabled: Optional[bool] = None
+
+
+class CleanupRulesBulkRequest(BaseModel):
+    rules: List[Dict[str, Any]]
+
+
+class CleanupApplyRequest(BaseModel):
+    segments: List[Dict[str, Any]]
+    rules: Optional[List[Dict[str, Any]]] = None
+
+
+@app.get("/api/cleanup-rules")
+def list_cleanup_rules_endpoint():
+    return {"status": "success", "rules": load_cleanup_rules()}
+
+
+@app.post("/api/cleanup-rules")
+def add_cleanup_rule_endpoint(req: CleanupRuleCreateRequest):
+    try:
+        created = add_cleanup_rule(
+            rule_type=req.type,
+            pattern=req.pattern,
+            replacement=req.replacement or "",
+            match_mode=req.matchMode or "word",
+            position=req.position or "any",
+            case_sensitive=bool(req.caseSensitive),
+            enabled=True if req.enabled is None else bool(req.enabled),
+        )
+        return {"status": "saved", "rule": created, "rules": load_cleanup_rules()}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.put("/api/cleanup-rules")
+def replace_cleanup_rules_endpoint(req: CleanupRulesBulkRequest):
+    saved = save_cleanup_rules(req.rules)
+    return {"status": "saved", "rules": saved}
+
+
+@app.put("/api/cleanup-rules/{rule_id}")
+def update_cleanup_rule_endpoint(rule_id: str, req: CleanupRuleUpdateRequest):
+    try:
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        updated = update_cleanup_rule(rule_id, patch)
+        return {"status": "updated", "rule": updated, "rules": load_cleanup_rules()}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.delete("/api/cleanup-rules/{rule_id}")
+def delete_cleanup_rule_endpoint(rule_id: str):
+    deleted = delete_cleanup_rule(rule_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Cleanup rule '{rule_id}' not found")
+    return {"status": "deleted", "id": rule_id, "rules": load_cleanup_rules()}
+
+
+@app.post("/api/cleanup-rules/apply")
+def apply_cleanup_rules_endpoint(req: CleanupApplyRequest):
+    rules_to_use = req.rules if req.rules is not None else load_cleanup_rules()
+    cleaned, stats = apply_cleanup_rules(req.segments, rules_to_use)
+    return {"status": "success", "segments": cleaned, "stats": stats}
+
+
+# ---------------------------------------------------------------------------
+# Subtitle (.srt / .vtt) Export Endpoint
+# ---------------------------------------------------------------------------
+
+class SubtitleExportRequest(BaseModel):
+    segments: List[Dict[str, Any]]
+    format: str = "srt"  # "srt" | "vtt"
+    filename: Optional[str] = None
+    text_transform: Optional[str] = "none"
+    max_duration: Optional[float] = None
+
+
+@app.post("/api/subtitles/export")
+def export_subtitles_endpoint(req: SubtitleExportRequest):
+    fmt = str(req.format or "srt").strip().lower().lstrip(".")
+    if fmt not in ("srt", "vtt"):
+        raise HTTPException(status_code=400, detail="Unsupported subtitle format. Use 'srt' or 'vtt'.")
+    if fmt == "vtt":
+        content, count = generate_vtt(
+            req.segments,
+            text_transform=req.text_transform or "none",
+            max_duration=req.max_duration,
+        )
+        media_type = "text/vtt; charset=utf-8"
+        ext = ".vtt"
+    else:
+        content, count = generate_srt(
+            req.segments,
+            text_transform=req.text_transform or "none",
+            max_duration=req.max_duration,
+        )
+        media_type = "application/x-subrip; charset=utf-8"
+        ext = ".srt"
+
+    out_name = sanitize_filename(req.filename, "subtitles", ext)
+    return Response(
+        content=content.encode("utf-8"),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{out_name}"',
+            "X-Cue-Count": str(count),
+        },
+    )
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run(
+        "app:app",
+        host="127.0.0.1",
+        port=8000,
+        reload=True,
+        reload_excludes=["storage/*", "tools/*", "venv/*", "*.ass", "*.mp4", "*.webm", "*.wav", "*.mp3", "*.jpg", "*.json"],
+    )

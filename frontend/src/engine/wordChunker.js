@@ -44,7 +44,7 @@ export function extractAllWords(segments = [], removePunctuation = false) {
             start: startTs,
             end: endTs,
             confidence: Number(w.confidence) || 0.95,
-            emoji: w.emoji || seg.emoji || null,
+            emoji: w.emoji || null,
             isEmphasized: w.isEmphasized
           });
         }
@@ -67,7 +67,7 @@ export function extractAllWords(segments = [], removePunctuation = false) {
           start: Math.round((segStart + idx * wordDur) * 1000) / 1000,
           end: Math.round((segStart + (idx + 1) * wordDur) * 1000) / 1000,
           confidence: 0.95,
-          emoji: seg.emoji || null,
+          emoji: idx === 0 ? (seg.emoji || null) : null,
           isEmphasized: undefined
         });
       });

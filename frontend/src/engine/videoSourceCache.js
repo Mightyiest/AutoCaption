@@ -8,12 +8,13 @@ import { Input, ALL_FORMATS, BlobSource, UrlSource, CanvasSink } from 'mediabunn
  */
 export async function detectNativeVideoFps(fileOrUrl) {
   if (!fileOrUrl) return 30;
+  let input = null;
   try {
     const source = typeof fileOrUrl === 'string'
       ? new UrlSource(fileOrUrl)
       : new BlobSource(fileOrUrl);
 
-    const input = new Input({
+    input = new Input({
       source,
       formats: ALL_FORMATS
     });
@@ -22,11 +23,15 @@ export async function detectNativeVideoFps(fileOrUrl) {
     if (videoTrack) {
       const stats = await videoTrack.computePacketStats(30).catch(() => null);
       if (stats?.averagePacketRate && Number.isFinite(stats.averagePacketRate) && stats.averagePacketRate > 0) {
-        return Math.round(stats.averagePacketRate * 100) / 100;
+        return Math.round(stats.averagePacketRate * 10000) / 10000;
       }
     }
   } catch (err) {
     console.warn('Could not detect video framerate via Mediabunny:', err);
+  } finally {
+    if (input) {
+      try { input.dispose(); } catch (_) {}
+    }
   }
   return 30;
 }
@@ -41,6 +46,7 @@ class VideoSourceCache {
     this.sinks = new Map();
     this.videoElements = new Map();
     this.fileBlobUrls = new WeakMap();
+    this.createdBlobUrls = new Set();
     this.fileKeys = new WeakMap();
   }
 
@@ -56,7 +62,9 @@ class VideoSourceCache {
   _getFileBlobUrl(file) {
     if (!file) return null;
     if (!this.fileBlobUrls.has(file)) {
-      this.fileBlobUrls.set(file, URL.createObjectURL(file));
+      const blobUrl = URL.createObjectURL(file);
+      this.fileBlobUrls.set(file, blobUrl);
+      this.createdBlobUrls.add(blobUrl);
     }
     return this.fileBlobUrls.get(file);
   }
@@ -91,14 +99,20 @@ class VideoSourceCache {
         formats: ALL_FORMATS
       });
 
-      const videoTrack = await input.getPrimaryVideoTrack();
-      if (!videoTrack) {
-        throw new Error('No video track found in file');
-      }
-
-      const canDecode = await videoTrack.canDecode();
-      if (!canDecode) {
-        throw new Error('Video codec not supported by browser WebCodecs');
+      let videoTrack;
+      let canDecode;
+      try {
+        videoTrack = await input.getPrimaryVideoTrack();
+        if (!videoTrack) {
+          throw new Error('No video track found in file');
+        }
+        canDecode = await videoTrack.canDecode();
+        if (!canDecode) {
+          throw new Error('Video codec not supported by browser WebCodecs');
+        }
+      } catch (trackErr) {
+        try { input.dispose(); } catch (_) {}
+        throw trackErr;
       }
 
       const sink = new CanvasSink(videoTrack, {
@@ -109,7 +123,7 @@ class VideoSourceCache {
       try {
         const stats = await videoTrack.computePacketStats(30).catch(() => null);
         if (stats?.averagePacketRate && Number.isFinite(stats.averagePacketRate) && stats.averagePacketRate > 0) {
-          fps = Math.round(stats.averagePacketRate * 100) / 100;
+          fps = Math.round(stats.averagePacketRate * 10000) / 10000;
         }
       } catch (_) {}
 
@@ -249,6 +263,10 @@ class VideoSourceCache {
       } catch (_) {}
     }
     this.videoElements.clear();
+    for (const blobUrl of this.createdBlobUrls) {
+      try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+    }
+    this.createdBlobUrls.clear();
     this.fileBlobUrls = new WeakMap();
     this.fileKeys = new WeakMap();
   }

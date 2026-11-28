@@ -164,21 +164,36 @@ export async function saveProject(project) {
     console.warn('IndexedDB save failed, using localStorage:', err);
   }
 
-  // Also sync summary to localStorage
+  // Also sync lightweight summary to localStorage without blocking on network getAllProjects()
   try {
-    const all = await getAllProjects();
+    const saved = localStorage.getItem(STORAGE_KEY_LOCAL);
+    const existing = saved ? JSON.parse(saved) : [];
+    const all = Array.isArray(existing) ? existing : [];
+    const summaryProj = {
+      ...fullProj,
+      segments: (fullProj.segments || []).slice(0, 50)
+    };
     const idx = all.findIndex(p => p.id === fullProj.id);
     if (idx >= 0) {
-      all[idx] = fullProj;
+      all[idx] = summaryProj;
     } else {
-      all.unshift(fullProj);
+      all.unshift(summaryProj);
     }
-    // Clean large media blobs from localStorage cache
-    const light = all.map(p => ({
-      ...p,
-      segments: (p.segments || []).slice(0, 50) // truncate large segments in localStorage
-    }));
-    localStorage.setItem(STORAGE_KEY_LOCAL, JSON.stringify(light));
+    try {
+      localStorage.setItem(STORAGE_KEY_LOCAL, JSON.stringify(all));
+    } catch (quotaErr) {
+      // If quota exceeded, store compact metadata-only list
+      const minimal = all.slice(0, 20).map(p => ({
+        id: p.id,
+        title: p.title,
+        updatedAt: p.updatedAt,
+        createdAt: p.createdAt,
+        aspectRatio: p.aspectRatio,
+        duration: p.duration,
+        videoFilename: p.videoFilename
+      }));
+      localStorage.setItem(STORAGE_KEY_LOCAL, JSON.stringify(minimal));
+    }
   } catch (e) {
     console.warn('localStorage save warning:', e);
   }

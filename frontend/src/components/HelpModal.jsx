@@ -13,10 +13,14 @@ import {
   Volume2, 
   CheckCircle2 
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 
 export const HelpModal = () => {
-  const { isHelpModalOpen, setHelpModalOpen } = useEditorStore();
+  const { isHelpModalOpen, setHelpModalOpen } = useEditorStore(useShallow((s) => ({
+    isHelpModalOpen: s.isHelpModalOpen,
+    setHelpModalOpen: s.setHelpModalOpen
+  })));
   const [activeTab, setActiveTab] = useState('shortcuts'); // 'shortcuts' | 'guide' | 'tips'
 
   if (!isHelpModalOpen) return null;
@@ -35,10 +39,13 @@ export const HelpModal = () => {
     {
       category: 'Timeline Editing',
       items: [
-        { keys: ['Ctrl', 'Z'], macKeys: ['⌘', 'Z'], description: 'Undo last action (moves, edits, splits, deletions)' },
+        { keys: ['Ctrl', 'Z'], macKeys: ['⌘', 'Z'], description: 'Undo last action (video trims, cuts, caption edits)' },
         { keys: ['Ctrl', 'Shift', 'Z'], macKeys: ['⌘', 'Shift', 'Z'], altKeys: ['Ctrl', 'Y'], description: 'Redo previously undone action' },
-        { keys: ['S'], description: 'Split active caption block at playhead position' },
-        { keys: ['Delete'], altKeys: ['Backspace'], description: 'Delete selected caption block' },
+        { keys: ['S'], description: 'Context-aware Split: splits selected Caption or active Video Clip' },
+        { keys: ['B'], altKeys: ['Ctrl', 'B'], description: 'Split Video Clip at playhead (ripples linked captions)' },
+        { keys: ['['], description: 'Trim active Video Clip start (In) to playhead' },
+        { keys: [']'], description: 'Trim active Video Clip end (Out) to playhead' },
+        { keys: ['Delete'], altKeys: ['Backspace'], description: 'Delete selected Caption or ripple-delete selected Video Clip' },
         { keys: ['Ctrl', 'D'], macKeys: ['⌘', 'D'], description: 'Duplicate selected caption block' },
         { keys: ['M'], description: 'Toggle magnetic snap alignment on/off' },
         { keys: ['N'], description: 'Toggle auto-follow playhead during playback' }

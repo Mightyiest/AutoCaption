@@ -155,8 +155,17 @@ def get_video_stream_info(video_path: str) -> Dict[str, Any]:
     try:
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
         cmd = [ffmpeg_exe, "-hide_banner", "-i", video_path]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
-        output = res.stderr
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        output = res.stderr or ""
 
         dur = 10.0
         dur_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.?\d*)", output)
@@ -168,6 +177,10 @@ def get_video_stream_info(video_path: str) -> Dict[str, Any]:
         fps_match = re.search(r"(\d+(?:\.\d+)?)\s*fps", output)
         if fps_match:
             fps = float(fps_match.group(1))
+        else:
+            tbr_match = re.search(r"(\d+(?:\.\d+)?)\s*tbr", output)
+            if tbr_match:
+                fps = float(tbr_match.group(1))
 
         width, height = 1080, 1920
         dim_match = re.search(r"Video:.*?,.*?(\d{2,5})x(\d{2,5})", output)
@@ -184,6 +197,7 @@ def get_video_stream_info(video_path: str) -> Dict[str, Any]:
     except Exception:
         return {"duration": 10.0, "fps": 30.0, "width": 1080, "height": 1920}
 
+
 def upscale_video(
     source_video_path: str,
     output_video_path: str,
@@ -193,18 +207,21 @@ def upscale_video(
     target_height: Optional[int] = None,
     encoder_mode: str = "gpu_nvenc",
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
-    on_proc_ready: Optional[Callable[[Any], None]] = None
+    on_proc_ready: Optional[Callable[[Any], None]] = None,
+    is_cancelled: Optional[Callable[[], bool]] = None
 ) -> Dict[str, Any]:
     """
     Upscales a video using Real-ESRGAN Vulkan GPU acceleration.
     Preserves native framerate, lossless audio, and universal yuv420p color fidelity.
     """
+    if is_cancelled and is_cancelled():
+        return {"status": "cancelled"}
+
     if not is_upscaler_installed():
         success = ensure_upscaler_ready()
         if not success:
             raise RuntimeError("Real-ESRGAN engine is not installed and could not be downloaded.")
 
-    # Ensure the requested model weights (.param and .bin) exist
     if not ensure_model_available(model_name):
         model_param = os.path.join(MODELS_DIR, f"{model_name}.param")
         if not os.path.isfile(model_param):
@@ -216,11 +233,9 @@ def upscale_video(
     duration = info["duration"]
     fps = info["fps"]
 
-    # Compute target resolution (must be even numbers for H.264)
     out_w = target_width if target_width else src_w * scale
     out_h = target_height if target_height else src_h * scale
 
-    # Enforce standard 4K UHD bounds (max dimension 3840) to guarantee universal compatibility & avoid exceeding hardware NVENC encoder limits (4096)
     MAX_DIM = 3840
     if out_w > MAX_DIM or out_h > MAX_DIM:
         if out_h >= out_w:
@@ -232,8 +247,8 @@ def upscale_video(
             out_w = MAX_DIM
             out_h = int(round(MAX_DIM * ratio))
 
-    out_w = out_w if out_w % 2 == 0 else out_w + 1
-    out_h = out_h if out_h % 2 == 0 else out_h + 1
+    out_w = max(2, int(out_w) & ~1)
+    out_h = max(2, int(out_h) & ~1)
 
     total_frames = max(1, int(round(duration * fps)))
 
@@ -247,16 +262,32 @@ def upscale_video(
 
     log_msg("UPSCALER", f"Starting AI Upscale ({scale}x): {src_w}x{src_h} -> {out_w}x{out_h} ({total_frames} frames @ {fps} FPS)")
 
+    def _cleanup_partial():
+        if output_video_path and os.path.exists(output_video_path):
+            try:
+                os.remove(output_video_path)
+            except Exception:
+                pass
+
     try:
         # Step 1: Extract Audio losslessly
         cmd_audio = [
-            ffmpeg_exe, "-y", "-i", source_video_path,
+            ffmpeg_exe, "-nostdin", "-y", "-i", source_video_path,
             "-vn", "-c:a", "aac", "-b:a", "192k", temp_audio
         ]
-        subprocess.run(cmd_audio, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        subprocess.run(
+            cmd_audio,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
         has_audio = os.path.isfile(temp_audio) and os.path.getsize(temp_audio) > 100
 
-        # Step 2: Extract Frames to JPG (q:v 2 provides virtually lossless intermediate frames with maximum speed)
+        if is_cancelled and is_cancelled():
+            return {"status": "cancelled"}
+
+        # Step 2: Extract Frames to JPG
         if progress_callback:
             progress_callback({
                 "percent": 5,
@@ -267,24 +298,40 @@ def upscale_video(
             })
 
         cmd_extract = [
-            ffmpeg_exe, "-y", "-i", source_video_path,
+            ffmpeg_exe, "-nostdin", "-y", "-i", source_video_path,
             "-vsync", "0",
             "-q:v", "2",
             os.path.join(in_frames_dir, "frame_%08d.jpg")
         ]
-        p_ext = subprocess.Popen(cmd_extract, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p_ext = subprocess.Popen(
+            cmd_extract,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         if on_proc_ready:
-            on_proc_ready(p_ext)
-        p_ext.wait()
+            try:
+                on_proc_ready(p_ext)
+            except Exception:
+                pass
+        _, ext_stderr = p_ext.communicate()
+
+        if is_cancelled and is_cancelled():
+            return {"status": "cancelled"}
+
+        if p_ext.returncode != 0:
+            raise RuntimeError(f"FFmpeg frame extraction failed (code {p_ext.returncode}): {ext_stderr[-500:] if ext_stderr else ''}")
 
         extracted_files = [f for f in os.listdir(in_frames_dir) if f.endswith(".jpg")]
         actual_total_frames = len(extracted_files)
-        if actual_total_frames > 0:
-            total_frames = actual_total_frames
+        if actual_total_frames == 0:
+            raise RuntimeError("No video frames could be extracted for upscaling.")
+        total_frames = actual_total_frames
 
         # Step 3: Run Real-ESRGAN Vulkan GPU Upscaling
-        # Note: Real-ESRGAN binary internally prepends its own directory to the -m argument.
-        # Passing relative path "models" and setting cwd=REALESRGAN_DIR prevents malformed concatenated paths.
         log_msg("UPSCALER", f"Running Real-ESRGAN Vulkan ({model_name}, scale {scale}x)...")
         cmd_upscale = [
             REALESRGAN_EXE,
@@ -300,18 +347,29 @@ def upscale_video(
         p_up = subprocess.Popen(
             cmd_upscale,
             cwd=REALESRGAN_DIR,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if on_proc_ready:
-            on_proc_ready(p_up)
+            try:
+                on_proc_ready(p_up)
+            except Exception:
+                pass
 
-        # Monitor output directory to compute live progress, speed (FPS), and ETA
         stop_monitoring = threading.Event()
 
         def _monitor_progress():
             while not stop_monitoring.is_set():
+                if is_cancelled and is_cancelled():
+                    try:
+                        p_up.kill()
+                    except Exception:
+                        pass
+                    break
                 try:
                     done_count = len(os.listdir(out_frames_dir))
                     elapsed = time.time() - start_time
@@ -332,19 +390,22 @@ def upscale_video(
                         })
                 except Exception:
                     pass
-                time.sleep(0.5)
+                stop_monitoring.wait(0.5)
 
         t_mon = threading.Thread(target=_monitor_progress, daemon=True)
         t_mon.start()
 
-        stdout, stderr = p_up.communicate()
+        _, stderr = p_up.communicate()
         stop_monitoring.set()
-        t_mon.join(timeout=1.0)
+        t_mon.join(timeout=1.5)
+
+        if is_cancelled and is_cancelled():
+            return {"status": "cancelled"}
 
         if p_up.returncode != 0:
             raise RuntimeError(f"Real-ESRGAN process failed with return code {p_up.returncode}: {stderr}")
 
-        # Step 4: Re-multiplex into silky-smooth MP4 with original audio
+        # Step 4: Re-multiplex into MP4 with original audio
         if progress_callback:
             progress_callback({
                 "percent": 88,
@@ -360,58 +421,68 @@ def upscale_video(
         if actual_upscaled_w != out_w or actual_upscaled_h != out_h:
             vf_filters.append(f"scale={out_w}:{out_h}:flags=lanczos:out_color_matrix=bt709:out_range=tv")
 
-        cmd_merge = [
-            ffmpeg_exe, "-y",
-            "-framerate", str(fps),
-            "-i", os.path.join(out_frames_dir, "frame_%08d.jpg")
-        ]
+        def build_merge_cmd(use_nvenc: bool) -> list:
+            cmd = [
+                ffmpeg_exe, "-nostdin", "-y",
+                "-framerate", str(fps),
+                "-i", os.path.join(out_frames_dir, "frame_%08d.jpg")
+            ]
+            if has_audio:
+                cmd.extend(["-i", temp_audio])
+            if vf_filters:
+                cmd.extend(["-vf", ",".join(vf_filters)])
 
-        if has_audio:
-            cmd_merge.extend(["-i", temp_audio])
-
-        if vf_filters:
-            cmd_merge.extend(["-vf", ",".join(vf_filters)])
-
-        cmd_merge.extend([
-            "-pix_fmt", "yuv420p",
-            "-colorspace", "bt709",
-            "-color_primaries", "bt709",
-            "-color_trc", "bt709",
-            "-color_range", "tv",
-            "-r", str(fps)
-        ])
-
-        if encoder_mode == "gpu_nvenc":
-            cmd_merge.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19"])
-        else:
-            cmd_merge.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "18"])
-
-        if has_audio:
-            cmd_merge.extend(["-c:a", "copy"])
-
-        cmd_merge.extend(["-movflags", "+faststart"])
-
-        cmd_merge.append(output_video_path)
-
-        p_merge = subprocess.Popen(cmd_merge, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if on_proc_ready:
-            on_proc_ready(p_merge)
-        stdout_m, stderr_m = p_merge.communicate()
-
-        if p_merge.returncode != 0:
-            # Fallback to CPU libx264 if GPU NVENC was unavailable
-            if encoder_mode == "gpu_nvenc":
-                cmd_fb = [c if c != "h264_nvenc" else "libx264" for c in cmd_merge]
-                cmd_fb = [c if c != "-cq" else "-crf" for c in cmd_fb]
-                cmd_fb = [c if c != "19" else "18" for c in cmd_fb]
-                p_fb = subprocess.Popen(cmd_fb, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                if on_proc_ready:
-                    on_proc_ready(p_fb)
-                _, stderr_fb = p_fb.communicate()
-                if p_fb.returncode != 0:
-                    raise RuntimeError(f"FFmpeg assembly failed: {stderr_fb}")
+            cmd.extend([
+                "-pix_fmt", "yuv420p",
+                "-colorspace", "bt709",
+                "-color_primaries", "bt709",
+                "-color_trc", "bt709",
+                "-color_range", "tv",
+                "-r", str(fps)
+            ])
+            if use_nvenc:
+                cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19"])
             else:
-                raise RuntimeError(f"FFmpeg assembly failed: {stderr_m}")
+                cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "18"])
+            if has_audio:
+                cmd.extend(["-c:a", "copy"])
+            cmd.extend(["-movflags", "+faststart", output_video_path])
+            return cmd
+
+        def _run_merge(cmd_args: list):
+            p = subprocess.Popen(
+                cmd_args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if on_proc_ready:
+                try:
+                    on_proc_ready(p)
+                except Exception:
+                    pass
+            _, m_stderr = p.communicate()
+            return p.returncode, m_stderr
+
+        use_gpu = (encoder_mode == "gpu_nvenc")
+        rc_m, stderr_m = _run_merge(build_merge_cmd(use_gpu))
+
+        if is_cancelled and is_cancelled():
+            _cleanup_partial()
+            return {"status": "cancelled"}
+
+        if rc_m != 0 and use_gpu:
+            rc_m, stderr_m = _run_merge(build_merge_cmd(False))
+            if is_cancelled and is_cancelled():
+                _cleanup_partial()
+                return {"status": "cancelled"}
+
+        if rc_m != 0:
+            _cleanup_partial()
+            raise RuntimeError(f"FFmpeg assembly failed: {stderr_m}")
 
         if progress_callback:
             progress_callback({
@@ -433,5 +504,8 @@ def upscale_video(
             "duration": duration
         }
 
+    except Exception:
+        _cleanup_partial()
+        raise
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)

@@ -6,6 +6,8 @@
  * for 1:1 mathematical ASS subtitle positioning.
  */
 
+import { ensureFontLoaded as ensureFontFaceRegistered } from './fontLoader';
+
 let measurementHost = null;
 
 function getOrCreateHost() {
@@ -28,7 +30,7 @@ function getOrCreateHost() {
 /**
  * Ensures specific font family, weight, and style are fully loaded in DOM before measuring
  */
-export async function ensureFontLoaded(style = {}) {
+export async function ensureFontLoaded(style = {}, containerHeight = null) {
   if (typeof document === 'undefined' || !document.fonts) return;
   
   try {
@@ -36,8 +38,12 @@ export async function ensureFontLoaded(style = {}) {
     const fontWeight = style.fontWeight || '900';
     const fontStyle = style.fontStyle === 'italic' ? 'italic' : 'normal';
     const fontSize = style.fontSize || 34;
+
+    await ensureFontFaceRegistered(fontFamily, fontWeight, fontStyle);
     
-    const fontSpec = `${fontStyle} ${fontWeight} ${fontSize}px "${fontFamily}"`;
+    const resolvedHeight = Number(containerHeight) > 0 ? Number(containerHeight) : 1920;
+    const fontScale = resolvedHeight / 1920;
+    const fontSpec = `${fontStyle} ${fontWeight} ${(Number(fontSize) * fontScale).toFixed(2)}px "${fontFamily}"`;
     
     if (document.fonts.load) {
       await Promise.all([
@@ -56,13 +62,16 @@ export async function ensureFontLoaded(style = {}) {
  * Measures the exact word-wrapping lines and per-word bounding box coordinates
  * relative to the outer caption container center.
  */
-export function measureSegmentLines(words, style = {}, previewWidth = 360) {
+export function measureSegmentLines(words, style = {}, previewWidth = 360, containerHeight = null) {
+  const resolvedHeight = Number(containerHeight) > 0 ? Number(containerHeight) : (previewWidth * (16 / 9));
+  const scale = resolvedHeight / 1920;
   const containerWidthPercent = Math.max(40, Math.min(100, Number(style.containerWidthPercent ?? 90)));
   const boxWidthPx = previewWidth * (containerWidthPercent / 100.0);
-  const padX = Number(style.backgroundPaddingX ?? style.backgroundPadding ?? 0);
-  const padY = Number(style.backgroundPaddingY ?? style.backgroundPadding ?? 0);
-  const wordMarginPx = Number(style.wordSpacing ?? 8) / 2.0;
-  const letterSpacingVal = Number(style.letterSpacing ?? (style.fontFamily === 'Bebas Neue' ? 1.0 : -0.5));
+  const scaledFontSize = (Number(style.fontSize) || 34) * scale;
+  const padX = Number(style.backgroundPaddingX ?? style.backgroundPadding ?? 0) * scale;
+  const padY = Number(style.backgroundPaddingY ?? style.backgroundPadding ?? 0) * scale;
+  const wordMarginPx = (Math.max(0, Number(style.wordSpacing ?? 8)) * scale) / 2.0;
+  const letterSpacingVal = Number(style.letterSpacing ?? (style.fontFamily === 'Bebas Neue' ? 1.0 : -0.5)) * scale;
   const lineHeightVal = Number(style.lineHeight ?? 1.02);
   const fontWeightVal = String(style.fontWeight || '900');
   const fontStyleVal = style.fontStyle === 'italic' ? 'italic' : 'normal';
@@ -84,14 +93,14 @@ export function measureSegmentLines(words, style = {}, previewWidth = 360) {
     return {
       lines: [words.map((_, i) => i)],
       lineOffsets: [0],
-      lineHeight: (style.fontSize || 34) * lineHeightVal,
+      lineHeight: scaledFontSize * lineHeightVal,
       wordBoxes: words.map((_, i) => ({
         index: i,
         line: 0,
         center_x: 0,
         center_y: 0,
         width: 50,
-        height: (style.fontSize || 34) * lineHeightVal
+        height: scaledFontSize * lineHeightVal
       })),
       outerRect: { width: boxWidthPx, height: 40 }
     };
@@ -109,7 +118,7 @@ export function measureSegmentLines(words, style = {}, previewWidth = 360) {
   const inner = document.createElement('div');
   inner.style.width = '100%';
   inner.style.fontFamily = style.fontFamily || 'Montserrat';
-  inner.style.fontSize = `${style.fontSize || 34}px`;
+  inner.style.fontSize = `${scaledFontSize.toFixed(2)}px`;
   inner.style.fontWeight = fontWeightVal;
   inner.style.fontStyle = fontStyleVal;
   inner.style.lineHeight = String(lineHeightVal);
@@ -119,7 +128,7 @@ export function measureSegmentLines(words, style = {}, previewWidth = 360) {
   inner.style.whiteSpace = 'normal';
   inner.style.boxSizing = 'border-box';
 
-  const strokeWidth = Number(style.strokeWidth ?? 0);
+  const strokeWidth = Number(style.strokeWidth ?? 0) * scale;
   const strokeColor = style.strokeColor || '#000000';
 
   const spans = words.map((w, idx) => {
@@ -135,7 +144,7 @@ export function measureSegmentLines(words, style = {}, previewWidth = 360) {
     span.style.paintOrder = 'stroke fill';
     span.style.transformOrigin = 'center center';
     if (strokeWidth > 0) {
-      span.style.webkitTextStroke = `${(strokeWidth / 2)}px ${strokeColor}`;
+      span.style.webkitTextStroke = `${strokeWidth}px ${strokeColor}`;
     }
     inner.appendChild(span);
     return span;
@@ -234,7 +243,7 @@ export function measureSegmentLines(words, style = {}, previewWidth = 360) {
  * Attaches measured_lines, measured_line_offsets, and measured_word_boxes.
  */
 export async function measureAllSegmentsLayout(segments, style, previewWidth, previewHeight) {
-  await ensureFontLoaded(style);
+  await ensureFontLoaded(style, previewHeight);
 
   const containerWidthPercent = Math.max(40, Math.min(100, Number(style.containerWidthPercent ?? 90)));
   const boxWidthPx = previewWidth * (containerWidthPercent / 100.0);
@@ -242,7 +251,7 @@ export async function measureAllSegmentsLayout(segments, style, previewWidth, pr
 
   const measuredSegments = (segments || []).map((seg) => {
     const words = seg.words || [];
-    const { lines, lineOffsets, lineHeight, wordBoxes, outerRect } = measureSegmentLines(words, style, previewWidth);
+    const { lines, lineOffsets, lineHeight, wordBoxes, outerRect } = measureSegmentLines(words, style, previewWidth, previewHeight);
     totalOuterHeight = Math.max(totalOuterHeight, outerRect.height);
 
     return {
@@ -289,11 +298,11 @@ export async function measureAllSegmentsLayout(segments, style, previewWidth, pr
 export function captureAndLogLayoutMetrics(segment, style, previewWidth, previewHeight, exportWidth = 1080, exportHeight = 1920) {
   if (!segment || !segment.words) return null;
 
-  const { lines, lineOffsets, wordBoxes, outerRect } = measureSegmentLines(segment.words, style, previewWidth);
-  const scale = exportWidth / previewWidth;
-  const scaledFontSize = Math.round((style.fontSize || 34) * scale);
+  const { lines, lineOffsets, wordBoxes, outerRect } = measureSegmentLines(segment.words, style, previewWidth, previewHeight);
+  const scale = exportHeight / (previewHeight || (previewWidth * (16 / 9)));
+  const scaledFontSize = Math.round((style.fontSize || 34) * (exportHeight / 1920));
   const strokeWidth = Number(style.strokeWidth ?? 0);
-  const scaledStrokeWidth = Math.round((strokeWidth / 2) * scale);
+  const scaledStrokeWidth = Math.round(strokeWidth * (exportHeight / 1920));
   const containerWidthPercent = Math.max(40, Math.min(100, Number(style.containerWidthPercent ?? 90)));
 
   const lineTexts = lines.map((lineIndices) =>

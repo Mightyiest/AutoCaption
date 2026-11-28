@@ -1,9 +1,10 @@
 @echo off
 setlocal enabledelayedexpansion
 
-title AutoCaption Studio - Setup & Requirements Installer
+title AutoCaption Studio - Setup ^& Requirements Installer
 
 :: Auto-detect and prepend standard Node & Python paths if present
+if exist "%~dp0backend\venv\Scripts" set "PATH=%~dp0backend\venv\Scripts;!PATH!"
 if exist "%LOCALAPPDATA%\Programs\nodejs" set "PATH=%LOCALAPPDATA%\Programs\nodejs;!PATH!"
 if exist "%ProgramFiles%\nodejs" set "PATH=%ProgramFiles%\nodejs;!PATH!"
 if exist "%ProgramFiles(x86)%\nodejs" set "PATH=%ProgramFiles(x86)%\nodejs;!PATH!"
@@ -11,7 +12,7 @@ if exist "%APPDATA%\npm" set "PATH=%APPDATA%\npm;!PATH!"
 if exist "C:\Python314" set "PATH=C:\Python314;C:\Python314\Scripts;!PATH!"
 
 echo ===================================================
-echo     AutoCaption Studio - Setup & Requirements
+echo     AutoCaption Studio - Setup ^& Requirements
 echo ===================================================
 echo.
 echo [1/5] Checking System Prerequisites...
@@ -56,7 +57,12 @@ if not exist "%~dp0backend\storage\debug" mkdir "%~dp0backend\storage\debug"
 echo ===================================================
 echo [2/5] Installing Python Dependencies (Backend)...
 echo ===================================================
-pip install -r "%~dp0backend\requirements.txt"
+if not exist "%~dp0backend\venv\Scripts\python.exe" (
+    echo Creating Python virtual environment at backend\venv...
+    python -m venv "%~dp0backend\venv"
+)
+if exist "%~dp0backend\venv\Scripts" set "PATH=%~dp0backend\venv\Scripts;!PATH!"
+"%~dp0backend\venv\Scripts\python.exe" -m pip install -r "%~dp0backend\requirements.txt"
 if %ERRORLEVEL% NEQ 0 (
     echo.
     echo [ERROR] Failed to install Python dependencies.
@@ -68,7 +74,7 @@ if %ERRORLEVEL% NEQ 0 (
 
 echo.
 echo Installing NVIDIA CUDA 12 acceleration libraries (Optional/GPU)...
-pip install nvidia-cublas-cu12 nvidia-cudnn-cu12 >nul 2>&1
+"%~dp0backend\venv\Scripts\python.exe" -m pip install nvidia-cublas-cu12 nvidia-cudnn-cu12 >nul 2>&1
 echo [OK] Python dependencies and GPU libraries installed successfully!
 echo.
 

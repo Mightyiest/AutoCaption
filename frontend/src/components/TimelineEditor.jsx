@@ -11,15 +11,127 @@ import {
   Clock,
   Loader2
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
-import { formatTimecode } from '../engine/animator';
+import { formatTimecode, findActiveSegmentId } from '../engine/animator';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
+
+const TimelineWordChip = React.memo(({
+  segId,
+  w,
+  wIdx,
+  isSegPlaying,
+  isEditing,
+  editText,
+  setEditText,
+  handleSaveEdit,
+  setEditingWordId,
+  setCurrentTime,
+  handleStartEdit,
+  splitSegmentAtWord,
+  deleteWord
+}) => {
+  const isWordActive = useEditorStore((s) => isSegPlaying && s.currentTime >= w.start && s.currentTime <= w.end);
+
+  return (
+    <div
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '5px',
+        padding: '3px 7px',
+        borderRadius: '6px',
+        background: isWordActive
+          ? 'linear-gradient(135deg, #0284C7 0%, #38BDF8 100%)'
+          : 'rgba(0,0,0,0.35)',
+        color: isWordActive ? '#FFFFFF' : 'var(--text-main)',
+        border: isWordActive
+          ? '1px solid rgba(255,255,255,0.4)'
+          : '1px solid var(--border-color)',
+        boxShadow: isWordActive ? '0 2px 8px rgba(56, 189, 248, 0.4)' : 'none',
+        fontSize: '12px',
+        fontWeight: '600'
+      }}
+    >
+      {isEditing ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+          <input
+            type="text"
+            value={editText}
+            autoFocus
+            onChange={(e) => setEditText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') handleSaveEdit(segId, w.id);
+              if (e.key === 'Escape') setEditingWordId(null);
+            }}
+            style={{
+              background: 'rgba(0,0,0,0.6)',
+              border: '1px solid var(--accent-primary)',
+              color: '#FFFFFF',
+              fontSize: '11px',
+              padding: '2px 4px',
+              borderRadius: '4px',
+              width: '70px'
+            }}
+          />
+          <button
+            onClick={() => handleSaveEdit(segId, w.id)}
+            style={{ background: 'none', border: 'none', color: '#4ADE80', cursor: 'pointer' }}
+          >
+            <Check size={11} />
+          </button>
+          <button
+            onClick={() => setEditingWordId(null)}
+            style={{ background: 'none', border: 'none', color: '#EF4444', cursor: 'pointer' }}
+          >
+            <X size={11} />
+          </button>
+        </div>
+      ) : (
+        <>
+          <span
+            onClick={() => setCurrentTime(w.start)}
+            style={{ cursor: 'pointer' }}
+            title="Jump to word timestamp"
+          >
+            {w.word}
+          </span>
+
+          <button
+            onClick={() => handleStartEdit(w)}
+            style={{ background: 'none', border: 'none', color: 'rgba(255,255,255,0.5)', cursor: 'pointer', padding: '0 2px' }}
+            title="Edit spelling"
+          >
+            <Edit3 size={10} />
+          </button>
+
+          {wIdx > 0 && (
+            <button
+              onClick={() => splitSegmentAtWord(segId, w.id)}
+              style={{ background: 'none', border: 'none', color: 'rgba(255,255,255,0.5)', cursor: 'pointer', padding: '0 2px' }}
+              title="Split segment here"
+            >
+              <Scissors size={10} />
+            </button>
+          )}
+
+          <button
+            onClick={() => deleteWord(segId, w.id)}
+            style={{ background: 'none', border: 'none', color: 'rgba(255,255,255,0.4)', cursor: 'pointer', padding: '0 2px' }}
+            title="Delete word"
+          >
+            <X size={10} />
+          </button>
+        </>
+      )}
+    </div>
+  );
+});
 
 export const TimelineEditor = () => {
   const {
     segments,
-    currentTime,
     setCurrentTime,
     updateWordText,
     deleteWord,
@@ -35,7 +147,25 @@ export const TimelineEditor = () => {
     selectedModel,
     ensureModelDownloaded,
     linkedSourcePath
-  } = useEditorStore();
+  } = useEditorStore(useShallow((s) => ({
+    segments: s.segments,
+    setCurrentTime: s.setCurrentTime,
+    updateWordText: s.updateWordText,
+    deleteWord: s.deleteWord,
+    deleteSegment: s.deleteSegment,
+    splitSegmentAtWord: s.splitSegmentAtWord,
+    setSegments: s.setSegments,
+    isTranscribing: s.isTranscribing,
+    setIsTranscribing: s.setIsTranscribing,
+    videoFile: s.videoFile,
+    videoFilename: s.videoFilename,
+    backendAvailable: s.backendAvailable,
+    style: s.style,
+    selectedModel: s.selectedModel,
+    ensureModelDownloaded: s.ensureModelDownloaded,
+    linkedSourcePath: s.linkedSourcePath
+  })));
+  const activeSegmentId = useEditorStore((s) => findActiveSegmentId(s.segments, s.currentTime));
 
   const [editingWordId, setEditingWordId] = useState(null);
   const [editText, setEditText] = useState('');
@@ -54,7 +184,7 @@ export const TimelineEditor = () => {
   };
 
   const handleAddNewSegment = () => {
-    const newStart = Math.max(0, currentTime);
+    const newStart = Math.max(0, useEditorStore.getState().currentTime);
     const newEnd = newStart + 1.5;
     const newSeg = {
       id: `seg-${Math.random().toString(36).substring(2, 9)}`,
@@ -207,7 +337,7 @@ export const TimelineEditor = () => {
           </div>
         ) : (
           filteredSegments.map((seg, sIdx) => {
-            const isCurrentlyPlaying = currentTime >= seg.start && currentTime <= seg.end;
+            const isCurrentlyPlaying = activeSegmentId === seg.id;
 
             return (
               <div
@@ -265,105 +395,24 @@ export const TimelineEditor = () => {
 
                 {/* Word Tokens Grid */}
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                  {seg.words.map((w, wIdx) => {
-                    const isWordActive = currentTime >= w.start && currentTime <= w.end;
-                    const isEditing = editingWordId === w.id;
-
-                    return (
-                      <div
-                        key={w.id || wIdx}
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '5px',
-                          padding: '3px 7px',
-                          borderRadius: '6px',
-                          background: isWordActive 
-                            ? 'linear-gradient(135deg, #0284C7 0%, #38BDF8 100%)' 
-                            : 'rgba(0,0,0,0.35)',
-                          color: isWordActive ? '#FFFFFF' : 'var(--text-main)',
-                          border: isWordActive 
-                            ? '1px solid rgba(255,255,255,0.4)' 
-                            : '1px solid var(--border-color)',
-                          boxShadow: isWordActive ? '0 2px 8px rgba(56, 189, 248, 0.4)' : 'none',
-                          fontSize: '12px',
-                          fontWeight: '600'
-                        }}
-                      >
-                        {isEditing ? (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                            <input
-                              type="text"
-                              value={editText}
-                              autoFocus
-                              onChange={(e) => setEditText(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') handleSaveEdit(seg.id, w.id);
-                                if (e.key === 'Escape') setEditingWordId(null);
-                              }}
-                              style={{
-                                background: 'rgba(0,0,0,0.6)',
-                                border: '1px solid var(--accent-primary)',
-                                color: '#FFFFFF',
-                                fontSize: '11px',
-                                padding: '2px 4px',
-                                borderRadius: '4px',
-                                width: '70px'
-                              }}
-                            />
-                            <button
-                              onClick={() => handleSaveEdit(seg.id, w.id)}
-                              style={{ background: 'none', border: 'none', color: '#4ADE80', cursor: 'pointer' }}
-                            >
-                              <Check size={11} />
-                            </button>
-                            <button
-                              onClick={() => setEditingWordId(null)}
-                              style={{ background: 'none', border: 'none', color: '#EF4444', cursor: 'pointer' }}
-                            >
-                              <X size={11} />
-                            </button>
-                          </div>
-                        ) : (
-                          <>
-                            <span
-                              onClick={() => setCurrentTime(w.start)}
-                              style={{ cursor: 'pointer' }}
-                              title="Jump to word timestamp"
-                            >
-                              {w.word}
-                            </span>
-
-                            <button
-                              onClick={() => handleStartEdit(w)}
-                              style={{ background: 'none', border: 'none', color: 'rgba(255,255,255,0.5)', cursor: 'pointer', padding: '0 2px' }}
-                              title="Edit spelling"
-                            >
-                              <Edit3 size={10} />
-                            </button>
-
-                            {wIdx > 0 && (
-                              <button
-                                onClick={() => splitSegmentAtWord(seg.id, w.id)}
-                                style={{ background: 'none', border: 'none', color: 'rgba(255,255,255,0.5)', cursor: 'pointer', padding: '0 2px' }}
-                                title="Split segment here"
-                              >
-                                <Scissors size={10} />
-                              </button>
-                            )}
-
-                            <button
-                              onClick={() => deleteWord(seg.id, w.id)}
-                              style={{ background: 'none', border: 'none', color: 'rgba(255,255,255,0.4)', cursor: 'pointer', padding: '0 2px' }}
-                              title="Delete word"
-                            >
-                              <X size={10} />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    );
-                  })}
+                  {seg.words.map((w, wIdx) => (
+                    <TimelineWordChip
+                      key={w.id || wIdx}
+                      segId={seg.id}
+                      w={w}
+                      wIdx={wIdx}
+                      isSegPlaying={isCurrentlyPlaying}
+                      isEditing={editingWordId === w.id}
+                      editText={editText}
+                      setEditText={setEditText}
+                      handleSaveEdit={handleSaveEdit}
+                      setEditingWordId={setEditingWordId}
+                      setCurrentTime={setCurrentTime}
+                      handleStartEdit={handleStartEdit}
+                      splitSegmentAtWord={splitSegmentAtWord}
+                      deleteWord={deleteWord}
+                    />
+                  ))}
                 </div>
               </div>
             );

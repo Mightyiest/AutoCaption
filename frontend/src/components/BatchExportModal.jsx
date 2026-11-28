@@ -1,4 +1,5 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { 
   Layers, 
   Upload, 
@@ -46,18 +47,23 @@ import {
   Smile,
   Shield,
   Flame,
-  ChevronDown
+  ChevronDown,
+  Mic
 } from 'lucide-react';
 import { useEditorStore } from '../store/useEditorStore';
-import { PRESETS, getPresetById, sanitizeStyle } from '../engine/presets';
+import { PRESETS, getPresetById, sanitizeStyle, colorWithOpacity } from '../engine/presets';
 import { extractAllWords, chunkWordsIntoSegments } from '../engine/wordChunker';
 import { autoAssignEmojis } from '../engine/emojiEngine';
 import { autoApplyEmphasis } from '../engine/emphasisEngine';
+import { applyCleanupRulesToSegments } from '../engine/cleanupRules';
 import { measureAllSegmentsLayout } from '../engine/layoutMeasurer';
 import { browseLocalFile, getStreamUrl, isTempOrGeneratedName, isUuid } from '../engine/mediaLinker';
-import { ClientSceneExporter } from '../engine/sceneExporter';
+import { ClientSceneExporter, exportTransparentCaptionTrack } from '../engine/sceneExporter';
 import { renderPreviewOverlay } from '../engine/captionCanvasRenderer';
 import { createCaptionScene } from '../engine/captionScene';
+import { videoSourceCache } from '../engine/videoSourceCache';
+import { BUILT_IN_FONTS, ensureFontLoaded } from '../engine/fontLoader';
+import { isTimelineEdited, getEditedDuration, projectSourceSegmentsToTimeline } from '../engine/clipTimeline';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
 
@@ -74,6 +80,7 @@ const WHISPER_MODELS = [
   { id: 'base', name: 'Base (Recommended)', badge: 'Balanced (16x)', size: '~145 MB' },
   { id: 'small', name: 'Small', badge: 'High Quality (6x)', size: '~480 MB' },
   { id: 'medium', name: 'Medium', badge: 'Ultra Accurate (2x)', size: '~1.5 GB' },
+  { id: 'large-v3-turbo', name: 'Large v3 Turbo', badge: 'Fast Studio (4x)', size: '~1.6 GB' },
   { id: 'large-v3', name: 'Large v3', badge: 'Studio Grade (1x)', size: '~3.1 GB' }
 ];
 
@@ -107,6 +114,7 @@ const FONTS = [
 const FONT_WEIGHTS = [
   { label: 'Default', value: null },
   { label: 'Regular 400', value: '400' },
+  { label: 'Semi 600', value: '600' },
   { label: 'Bold 700', value: '700' },
   { label: 'Extra 800', value: '800' },
   { label: 'Black 900', value: '900' }
@@ -159,10 +167,10 @@ const BACKGROUND_BOX_PRESETS = [
 ];
 
 const PREVIEW_SAMPLE_PHRASES = [
-  { text: 'THIS IS INSANE', activeIdx: 2, emoji: '🤯' },
-  { text: 'VIRAL HOOK DROP', activeIdx: 1, emoji: '🔥' },
-  { text: 'MAKE MASSIVE MONEY', activeIdx: 2, emoji: '💰' },
-  { text: 'UNSTOPPABLE SPEED', activeIdx: 0, emoji: '⚡' }
+  { text: 'This is effortless', activeIdx: 2, emoji: '🤯' },
+  { text: 'Viral hook drop', activeIdx: 1, emoji: '🔥' },
+  { text: 'Built for creators', activeIdx: 2, emoji: '💰' },
+  { text: 'Unstoppable speed', activeIdx: 0, emoji: '⚡' }
 ];
 
 export const BatchExportModal = () => {
@@ -183,11 +191,98 @@ export const BatchExportModal = () => {
     addProjectsToBatchQueue,
     projectsList,
     fetchProjectsList,
-    setCurrentView
-  } = useEditorStore();
+    setCurrentView,
+    customKeywordRules,
+    getCustomDictionary,
+    getCustomEmphasisKeywords,
+    ensureModelDownloaded,
+    showStudioToast,
+    fontLibrary,
+    fontLibraryCounts,
+    fontLibraryLoading,
+    fetchFontLibrary,
+    customPresets,
+    fetchCustomPresets,
+    cleanupRules,
+    fetchCleanupRules
+  } = useEditorStore(useShallow((state) => ({
+    isBatchModalOpen: state.isBatchModalOpen,
+    setBatchModalOpen: state.setBatchModalOpen,
+    backendAvailable: state.backendAvailable,
+    createNewProject: state.createNewProject,
+    loadProject: state.loadProject,
+    setSegments: state.setSegments,
+    setStyle: state.setStyle,
+    batchQueue: state.batchQueue,
+    setBatchQueue: state.setBatchQueue,
+    batchGlobalSettings: state.batchGlobalSettings,
+    setBatchGlobalSettings: state.setBatchGlobalSettings,
+    autoCreateProjectForBatchItem: state.autoCreateProjectForBatchItem,
+    syncBatchItemToProject: state.syncBatchItemToProject,
+    addProjectsToBatchQueue: state.addProjectsToBatchQueue,
+    projectsList: state.projectsList,
+    fetchProjectsList: state.fetchProjectsList,
+    setCurrentView: state.setCurrentView,
+    customKeywordRules: state.customKeywordRules,
+    getCustomDictionary: state.getCustomDictionary,
+    getCustomEmphasisKeywords: state.getCustomEmphasisKeywords,
+    ensureModelDownloaded: state.ensureModelDownloaded,
+    showStudioToast: state.showStudioToast,
+    fontLibrary: state.fontLibrary,
+    fontLibraryCounts: state.fontLibraryCounts,
+    fontLibraryLoading: state.fontLibraryLoading,
+    fetchFontLibrary: state.fetchFontLibrary,
+    customPresets: state.customPresets,
+    fetchCustomPresets: state.fetchCustomPresets,
+    cleanupRules: state.cleanupRules,
+    fetchCleanupRules: state.fetchCleanupRules
+  })));
+
+  useEffect(() => {
+    if (isBatchModalOpen) {
+      BUILT_IN_FONTS.forEach((f) => {
+        ensureFontLoaded(f.name, '600', 'normal').catch(() => {});
+        ensureFontLoaded(f.name, '700', 'normal').catch(() => {});
+        ensureFontLoaded(f.name, '800', 'normal').catch(() => {});
+      });
+      if ((fontLibrary || []).length <= BUILT_IN_FONTS.length && !fontLibraryLoading) {
+        fetchFontLibrary(false);
+      }
+      fetchCustomPresets();
+      fetchCleanupRules();
+    }
+  }, [isBatchModalOpen]);
+
+  useEffect(() => {
+    if (!isBatchModalOpen) return;
+    (customPresets || []).forEach((p) => {
+      if (p?.style?.fontFamily) {
+        ensureFontLoaded(p.style.fontFamily, p.style.fontWeight || '900', p.style.fontStyle || 'normal').catch(() => {});
+      }
+    });
+  }, [isBatchModalOpen, customPresets]);
+
+  const batchFontGroups = useMemo(() => {
+    const list = Array.isArray(fontLibrary) && fontLibrary.length > 0 ? fontLibrary : BUILT_IN_FONTS;
+    return {
+      builtin: list.filter((f) => (f.source || 'builtin') === 'builtin'),
+      adobe_cc: list.filter((f) => f.source === 'adobe_cc'),
+      pc_system: list.filter((f) => f.source === 'pc_system')
+    };
+  }, [fontLibrary]);
+
+  const customDictionary = useMemo(
+    () => (typeof getCustomDictionary === 'function' ? getCustomDictionary() : {}),
+    [customKeywordRules, getCustomDictionary]
+  );
+  const customEmphasisKeywords = useMemo(
+    () => (typeof getCustomEmphasisKeywords === 'function' ? getCustomEmphasisKeywords() : []),
+    [customKeywordRules, getCustomEmphasisKeywords]
+  );
 
   // Local alias for queue & settings synced with Zustand store
   const queue = batchQueue || [];
+  const getLiveQueue = () => useEditorStore.getState().batchQueue || [];
   const setQueue = (updater) => {
     if (typeof updater === 'function') {
       setBatchQueue(updater(useEditorStore.getState().batchQueue || []));
@@ -201,8 +296,10 @@ export const BatchExportModal = () => {
 
   const [selectedQueueId, setSelectedQueueId] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isTranscribingOnly, setIsTranscribingOnly] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [isZipping, setIsZipping] = useState(false);
+  const [batchNotice, setBatchNotice] = useState(null);
   const [activeTab, setActiveTab] = useState('preset'); // 'preset' | 'ai' | 'export'
   const [samplePhraseIdx, setSamplePhraseIdx] = useState(0);
 
@@ -220,10 +317,16 @@ export const BatchExportModal = () => {
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
   const isCancelledRef = useRef(false);
+  const overlayCancelledRef = useRef(false);
   const isPausedRef = useRef(false);
   const pollIntervalRef = useRef(null);
   const clientExporterRef = useRef(null);
   const activeJobIdRef = useRef(null);
+  const transcribeQueueRef = useRef([]);
+  const isTranscribeWorkerRunningRef = useRef(false);
+  const wasBatchModalOpenRef = useRef(false);
+  const isProcessingRef = useRef(false);
+  isProcessingRef.current = isProcessing;
 
   // Preview Video & Canvas Refs
   const previewVideoRef = useRef(null);
@@ -234,6 +337,69 @@ export const BatchExportModal = () => {
     isPausedRef.current = isPaused;
   }, [isPaused]);
 
+  // Ensure timers, active client/backend renders, and cached frame decoders clean up on unmount
+  useEffect(() => {
+    return () => {
+      isCancelledRef.current = true;
+      overlayCancelledRef.current = true;
+      transcribeQueueRef.current = [];
+      if (pollIntervalRef.current) {
+        clearInterval(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+      }
+      if (clientExporterRef.current) {
+        try {
+          clientExporterRef.current.cancel();
+        } catch (_) {}
+        clientExporterRef.current = null;
+      }
+      if (activeJobIdRef.current) {
+        fetch(`${BACKEND_URL}/api/render-cancel/${activeJobIdRef.current}`, { method: 'POST' }).catch(() => {});
+        activeJobIdRef.current = null;
+      }
+      videoSourceCache.clear();
+    };
+  }, []);
+
+  const [selectedVideoSrc, setSelectedVideoSrc] = useState('');
+  const activeSelectedFile = selectedQueueId
+    ? queue.find((i) => i.id === selectedQueueId)?.file
+    : queue[0]?.file;
+  const activeSelectedUrl = selectedQueueId
+    ? queue.find((i) => i.id === selectedQueueId)?.videoUrl
+    : queue[0]?.videoUrl;
+
+  useEffect(() => {
+    if (activeSelectedUrl) {
+      setSelectedVideoSrc(activeSelectedUrl);
+      return;
+    }
+    if (activeSelectedFile instanceof Blob) {
+      const objUrl = URL.createObjectURL(activeSelectedFile);
+      setSelectedVideoSrc(objUrl);
+      return () => {
+        try { URL.revokeObjectURL(objUrl); } catch (_) {}
+      };
+    }
+    setSelectedVideoSrc('');
+  }, [activeSelectedUrl, activeSelectedFile]);
+
+  useEffect(() => {
+    if (!isBatchModalOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape' && !isProjectPickerOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (isProcessing || isTranscribingOnly) {
+          handleCancelBatch();
+        }
+        setBatchModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isBatchModalOpen, isProjectPickerOpen, isProcessing, isTranscribingOnly]);
+
   // Refresh projects list when modal opens
   useEffect(() => {
     if (isBatchModalOpen) {
@@ -241,73 +407,112 @@ export const BatchExportModal = () => {
     }
   }, [isBatchModalOpen]);
 
-  // Auto-sync batch queue items and global preset with any edits made in the main editor or projects database
+  // Auto-sync batch queue items and global preset with edits from the main editor (on modal open)
+  // and from projectsList refreshes (without clobbering active items or user's chosen Batch preset).
   useEffect(() => {
-    if (!isBatchModalOpen) return;
+    if (!isBatchModalOpen) {
+      wasBatchModalOpenRef.current = false;
+      return;
+    }
 
-    const { 
-      activeProjectId, 
+    const isInitialOpen = !wasBatchModalOpenRef.current;
+    wasBatchModalOpenRef.current = true;
+
+    const {
+      activeProjectId,
       activeProjectTitle,
-      segments: currentEditorSegments, 
+      segments: currentEditorSegments,
       style: currentEditorStyle,
       activePresetId,
+      customPresets: storeCustomPresets,
       videoUrl: currentEditorVideoUrl,
       videoFilename: currentEditorVideoFilename,
       originalFilename: currentEditorOriginalFilename,
       videoFile: currentEditorVideoFile,
       linkedSourcePath: currentEditorLinkedPath,
       duration: currentEditorDuration,
+      sourceDuration: currentEditorSourceDuration,
+      videoClips: currentEditorVideoClips,
       videoWidth: currentEditorWidth,
       videoHeight: currentEditorHeight,
       videoFps: currentEditorFps,
-      videoSnapshotUrl
+      videoBrightness,
+      videoContrast,
+      videoSnapshotUrl,
+      batchGlobalSettings: liveBatchSettings
     } = useEditorStore.getState();
 
-    // 1. Sync global default preset to current editor's activePresetId if set
-    if (activePresetId && globalSettings.presetId !== activePresetId) {
+    // 1. Sync global default preset to current editor's activePresetId ONLY on modal open
+    //    (never overwrite user's chosen Batch preset during background projectsList refreshes!)
+    if (isInitialOpen && activePresetId && liveBatchSettings?.presetId !== activePresetId) {
       setGlobalSettings((prev) => ({ ...prev, presetId: activePresetId }));
     }
 
     const currentQueue = useEditorStore.getState().batchQueue || [];
     let updatedQueue = [...currentQueue];
     let hasChanges = false;
+    const activeStatuses = new Set(['uploading', 'transcribing', 'chunking', 'rendering', 'completed']);
 
-    // 2. Check if current editor has an active project or loaded media
+    // 2. On initial modal open, sync/auto-insert current editor video into batch queue
     const hasActiveEditorMedia = Boolean(currentEditorVideoUrl || currentEditorVideoFile || currentEditorVideoFilename || activeProjectId);
 
-    if (hasActiveEditorMedia) {
-      const resolvedPresetId = activePresetId || currentEditorStyle?.presetId || 'mrbeast';
-      const resolvedStyle = currentEditorStyle ? sanitizeStyle(currentEditorStyle) : (getPresetById(resolvedPresetId)?.style || PRESETS[0].style);
+    if (isInitialOpen && hasActiveEditorMedia) {
+      const resolvedPresetId = activePresetId || currentEditorStyle?.presetId || 'default';
+      const resolvedStyle = currentEditorStyle
+        ? sanitizeStyle(currentEditorStyle)
+        : (getPresetById(resolvedPresetId, storeCustomPresets)?.style || PRESETS[0].style);
       const rawOriginal = currentEditorOriginalFilename || (currentEditorVideoFile ? currentEditorVideoFile.name : null) || (currentEditorLinkedPath ? currentEditorLinkedPath.split(/[/\\]/).pop() : null);
       const cleanName = (!isTempOrGeneratedName(rawOriginal) ? rawOriginal : null) || (!isTempOrGeneratedName(currentEditorVideoFilename) ? currentEditorVideoFilename : null) || (activeProjectTitle ? `${activeProjectTitle}.mp4` : 'Active Video.mp4');
+      const editorHasBackendUpload = Boolean(
+        currentEditorVideoFilename &&
+        !(
+          currentEditorVideoFile instanceof File &&
+          !currentEditorLinkedPath &&
+          String(currentEditorVideoUrl || '').startsWith('blob:') &&
+          currentEditorVideoFilename === currentEditorVideoFile.name
+        )
+      );
 
-      const matchIndex = updatedQueue.findIndex((it) => 
+      const matchIndex = updatedQueue.findIndex((it) =>
         (activeProjectId && it.projectId === activeProjectId) ||
         (cleanName && it.name === cleanName) ||
         (currentEditorLinkedPath && it.linkedPath === currentEditorLinkedPath)
       );
 
       if (matchIndex >= 0) {
-        // Update existing item with latest live single editor state
         const item = updatedQueue[matchIndex];
-        updatedQueue[matchIndex] = {
-          ...item,
-          projectTitle: activeProjectTitle || item.projectTitle,
-          originalFilename: cleanName,
-          segments: (currentEditorSegments && currentEditorSegments.length > 0) ? currentEditorSegments : item.segments,
-          style: resolvedStyle,
-          presetId: resolvedPresetId,
-          hasCustomStyle: true,
-          file: currentEditorVideoFile || item.file,
-          videoUrl: currentEditorVideoUrl || item.videoUrl,
-          duration: currentEditorDuration || item.duration,
-          thumbnail: videoSnapshotUrl || item.thumbnail,
-          stageText: (currentEditorSegments && currentEditorSegments.length > 0) ? `Project captions ready (${currentEditorSegments.length} blocks)` : item.stageText
-        };
-        hasChanges = true;
+        if (!activeStatuses.has(item.status)) {
+          const resolvedBackendFname = editorHasBackendUpload
+            ? currentEditorVideoFilename
+            : (item.backendFilename || null);
+          updatedQueue[matchIndex] = {
+            ...item,
+            projectTitle: activeProjectTitle || item.projectTitle,
+            originalFilename: cleanName,
+            backendFilename: resolvedBackendFname,
+            videoFilename: resolvedBackendFname || item.videoFilename || null,
+            uploadedToBackend: Boolean(editorHasBackendUpload || item.uploadedToBackend),
+            segments: (currentEditorSegments && currentEditorSegments.length > 0) ? currentEditorSegments : item.segments,
+            style: resolvedStyle,
+            presetId: resolvedPresetId,
+            hasCustomStyle: true,
+            file: currentEditorVideoFile || item.file,
+            videoUrl: currentEditorVideoUrl || item.videoUrl,
+            duration: currentEditorDuration || item.duration,
+            sourceDuration: currentEditorSourceDuration || currentEditorDuration || item.sourceDuration || item.duration,
+            videoClips: (Array.isArray(currentEditorVideoClips) && currentEditorVideoClips.length > 0) ? currentEditorVideoClips : item.videoClips,
+            width: currentEditorWidth || item.width || 1080,
+            height: currentEditorHeight || item.height || 1920,
+            fps: currentEditorFps || item.fps || 30,
+            brightness: typeof videoBrightness === 'number' ? videoBrightness : (item.brightness ?? 100),
+            contrast: typeof videoContrast === 'number' ? videoContrast : (item.contrast ?? 100),
+            thumbnail: videoSnapshotUrl || item.thumbnail,
+            stageText: (currentEditorSegments && currentEditorSegments.length > 0) ? `Project captions ready (${currentEditorSegments.length} blocks)` : item.stageText
+          };
+          hasChanges = true;
+        }
         if (!selectedQueueId) setSelectedQueueId(updatedQueue[matchIndex].id);
       } else {
-        // Auto-insert current editor video into batch queue as first selected item
         const newActiveItem = {
           id: `batch-active-${Date.now()}`,
           projectId: activeProjectId || null,
@@ -317,11 +522,18 @@ export const BatchExportModal = () => {
           videoUrl: currentEditorVideoUrl || '',
           name: cleanName,
           originalFilename: cleanName,
+          backendFilename: editorHasBackendUpload ? currentEditorVideoFilename : null,
+          videoFilename: editorHasBackendUpload ? currentEditorVideoFilename : null,
+          uploadedToBackend: Boolean(editorHasBackendUpload),
           size: currentEditorVideoFile ? currentEditorVideoFile.size : 0,
           duration: currentEditorDuration || 10,
+          sourceDuration: currentEditorSourceDuration || currentEditorDuration || 10,
+          videoClips: (Array.isArray(currentEditorVideoClips) && currentEditorVideoClips.length > 0) ? currentEditorVideoClips : null,
           width: currentEditorWidth || 1080,
           height: currentEditorHeight || 1920,
           fps: currentEditorFps || 30,
+          brightness: typeof videoBrightness === 'number' ? videoBrightness : 100,
+          contrast: typeof videoContrast === 'number' ? videoContrast : 100,
           thumbnail: videoSnapshotUrl || null,
           status: 'pending',
           progress: 0,
@@ -339,21 +551,29 @@ export const BatchExportModal = () => {
       }
     }
 
-    // 3. Sync with updated projectsList from database for any other items
+    // 3. Sync with updated projectsList from database ONLY for idle/pending items that don't have newer active state
     if (projectsList && projectsList.length > 0) {
       updatedQueue = updatedQueue.map((item) => {
-        if (item.projectId && item.projectId !== activeProjectId) {
+        if (item.projectId && item.projectId !== activeProjectId && !activeStatuses.has(item.status)) {
           const p = projectsList.find((proj) => proj.id === item.projectId);
-          if (p && p.segments && p.segments.length > 0 && p.segments !== item.segments) {
+          if (p && p.segments && p.segments.length > 0 && (!item.segments || item.segments.length === 0)) {
             hasChanges = true;
             return {
               ...item,
               projectTitle: p.title || item.projectTitle,
+              backendFilename: p.videoFilename || item.backendFilename || null,
+              videoFilename: p.videoFilename || item.videoFilename || null,
+              uploadedToBackend: Boolean(p.videoFilename || item.uploadedToBackend),
               segments: p.segments,
               style: p.style ? sanitizeStyle(p.style) : item.style,
               presetId: p.activePresetId || item.presetId,
               hasCustomStyle: Boolean(p.style || p.activePresetId),
+              width: p.width || p.videoWidth || item.width,
+              height: p.height || p.videoHeight || item.height,
+              fps: p.fps || p.videoFps || item.fps,
               duration: p.duration || item.duration,
+              sourceDuration: p.sourceDuration || p.duration || item.sourceDuration || item.duration,
+              videoClips: (Array.isArray(p.videoClips) && p.videoClips.length > 0) ? p.videoClips : item.videoClips,
               thumbnail: p.thumbnailUrl || item.thumbnail,
               stageText: `Project captions updated (${p.segments.length} blocks)`
             };
@@ -378,18 +598,30 @@ export const BatchExportModal = () => {
     }
   }, [queue, selectedQueueId]);
 
-  // Resolve effective subtitle style for an item (prefers custom project style if preserveProjectStyles is true)
+  // Resolve effective subtitle style for an item (prefers custom project style if preserveProjectStyles is true, while applying explicit Tab 1/Tab 2 overrides)
   const getEffectiveStyleForItem = useCallback((item, settings = globalSettings) => {
+    const resolvedEmojiStyle = (settings.autoEmojiStyle === 'native' || settings.autoEmojiStyle === 'system')
+      ? 'system'
+      : 'apple';
+
     const buildStyleFromSettings = (baseStyle) => {
       const merged = {
         ...baseStyle,
-        positionY: settings.positionY,
-        fontSize: Math.round(baseStyle.fontSize * (settings.fontSizeMultiplier || 1.0)),
-        autoEmojiEnabled: settings.autoEmojiEnabled,
+        fontSize: Math.round((baseStyle.fontSize || 34) * (settings.fontSizeMultiplier || 1.0)),
+        autoEmojiEnabled: settings.autoEmojiEnabled !== undefined ? settings.autoEmojiEnabled : baseStyle.autoEmojiEnabled,
+        emojiStyle: resolvedEmojiStyle,
         autoEmojiStyle: settings.autoEmojiStyle || 'apple',
-        autoEmphasisEnabled: settings.autoEmphasisEnabled,
-        activeHighlightEnabled: settings.activeHighlightEnabled
+        autoEmphasisEnabled: settings.autoEmphasisEnabled !== undefined ? settings.autoEmphasisEnabled : baseStyle.autoEmphasisEnabled,
+        activeHighlightEnabled: (settings.activeHighlightEnabled !== null && settings.activeHighlightEnabled !== undefined)
+          ? settings.activeHighlightEnabled
+          : baseStyle.activeHighlightEnabled
       };
+      if (settings.positionY !== null && settings.positionY !== undefined) {
+        merged.positionY = settings.positionY;
+      }
+      if (settings.inactiveOpacity !== null && settings.inactiveOpacity !== undefined) {
+        merged.inactiveOpacity = settings.inactiveOpacity;
+      }
       if (settings.fontFamily) merged.fontFamily = settings.fontFamily;
       if (settings.fontWeight) merged.fontWeight = settings.fontWeight;
       if (settings.textTransform) merged.textTransform = settings.textTransform;
@@ -414,48 +646,49 @@ export const BatchExportModal = () => {
     };
 
     if (!item) {
-      const preset = getPresetById(settings.presetId) || PRESETS[0];
+      const preset = getPresetById(settings.presetId, customPresets) || PRESETS[0];
       return buildStyleFromSettings(preset.style);
     }
 
     const shouldPreserve = settings.preserveProjectStyles !== false;
-    // If the item has its own project style and preserveProjectStyles is ON
+    // If the item has its own project style and preserveProjectStyles is ON, use it as base while honoring explicit overrides
     if (shouldPreserve && item.style) {
-      return sanitizeStyle({
-        ...item.style,
-        autoEmojiEnabled: settings.autoEmojiEnabled !== undefined ? settings.autoEmojiEnabled : item.style.autoEmojiEnabled,
-        autoEmojiStyle: settings.autoEmojiStyle || item.style.emojiStyle || 'apple',
-        autoEmphasisEnabled: settings.autoEmphasisEnabled !== undefined ? settings.autoEmphasisEnabled : item.style.autoEmphasisEnabled,
-        activeHighlightEnabled: settings.activeHighlightEnabled !== undefined ? settings.activeHighlightEnabled : item.style.activeHighlightEnabled
-      });
+      return buildStyleFromSettings(item.style);
     }
 
     // Otherwise compile from the item's preset or the global settings preset
     const presetId = (!shouldPreserve ? settings.presetId : (item.presetId || settings.presetId));
-    const selectedPreset = getPresetById(presetId) || PRESETS[0];
+    const selectedPreset = getPresetById(presetId, customPresets) || PRESETS[0];
     return buildStyleFromSettings(selectedPreset.style);
-  }, [globalSettings]);
+  }, [globalSettings, customPresets]);
 
-  // Live Subtitle Overlay Render Loop on Preview Canvas
-  const updatePreviewCanvas = useCallback(() => {
-    if (!previewCanvasRef.current || !selectedItem) return;
-    const canvas = previewCanvasRef.current;
-    const video = previewVideoRef.current;
-    const curTime = video ? video.currentTime : previewTime;
+  const sampleChunkIdx = Math.floor(previewTime / 2.4);
+  const [previewW, previewH] = useMemo(() => {
+    let w = selectedItem?.width || 1080;
+    let h = selectedItem?.height || 1920;
+    if (globalSettings.resolution && globalSettings.resolution !== 'original') {
+      const parts = globalSettings.resolution.split('x').map(Number);
+      if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
+        w = parts[0];
+        h = parts[1];
+      }
+    }
+    return [
+      Math.max(2, (Math.round(w) || 1080) & ~1),
+      Math.max(2, (Math.round(h) || 1920) & ~1)
+    ];
+  }, [selectedItem?.width, selectedItem?.height, globalSettings.resolution]);
 
+  const previewScene = useMemo(() => {
+    if (!selectedItem) return null;
     const finalStyle = getEffectiveStyleForItem(selectedItem, globalSettings);
-
-    const w = canvas.width || 1080;
-    const h = canvas.height || 1920;
-
-    // Use transcribed segments if available, otherwise generate dynamic preview segments
     let segmentsToRender = selectedItem.segments;
     if (!segmentsToRender || segmentsToRender.length === 0) {
       const phrase = PREVIEW_SAMPLE_PHRASES[samplePhraseIdx];
       const wordsArr = phrase.text.split(' ');
       const dur = selectedItem.duration || 10;
       const segDur = 2.4;
-      const segStart = Math.min(Math.max(0, curTime - (curTime % segDur)), Math.max(0, dur - segDur));
+      const segStart = Math.min(Math.max(0, sampleChunkIdx * segDur), Math.max(0, dur - segDur));
       const wordDur = segDur / wordsArr.length;
 
       segmentsToRender = [{
@@ -463,34 +696,42 @@ export const BatchExportModal = () => {
         start: segStart,
         end: segStart + segDur,
         text: phrase.text,
-        emoji: (finalStyle.autoEmojiEnabled !== false) ? phrase.emoji : null,
+        emoji: Boolean(finalStyle.autoEmojiEnabled) ? phrase.emoji : null,
         words: wordsArr.map((w, wIdx) => ({
           id: `w-${wIdx}`,
           word: w,
           start: segStart + wIdx * wordDur,
           end: segStart + (wIdx + 1) * wordDur,
           confidence: 0.99,
-          emoji: (finalStyle.autoEmojiEnabled !== false && wIdx === phrase.activeIdx) ? phrase.emoji : null,
-          isEmphasized: (finalStyle.autoEmphasisEnabled !== false) && (wIdx === phrase.activeIdx)
+          emoji: (Boolean(finalStyle.autoEmojiEnabled) && wIdx === phrase.activeIdx) ? phrase.emoji : null,
+          isEmphasized: Boolean(finalStyle.autoEmphasisEnabled) && (wIdx === phrase.activeIdx)
         }))
       }];
     }
 
-    const scene = createCaptionScene({
+    return createCaptionScene({
       style: finalStyle,
       segments: segmentsToRender,
-      canvasWidth: w,
-      canvasHeight: h,
-      scaleFactor: w / 1080
+      canvasSize: { width: previewW, height: previewH, fps: selectedItem.fps || 30 },
+      customDictionary,
+      customEmphasisKeywords
     });
+  }, [selectedItem, globalSettings, samplePhraseIdx, sampleChunkIdx, previewW, previewH, customDictionary, customEmphasisKeywords, getEffectiveStyleForItem]);
+
+  // Live Subtitle Overlay Render Loop on Preview Canvas
+  const updatePreviewCanvas = useCallback(() => {
+    if (!previewCanvasRef.current || !selectedItem || !previewScene) return;
+    const canvas = previewCanvasRef.current;
+    const video = previewVideoRef.current;
+    const curTime = video ? video.currentTime : previewTime;
 
     renderPreviewOverlay({
       canvas,
-      scene,
+      scene: previewScene,
       currentTime: curTime,
       isPlaying: isPreviewPlaying
     });
-  }, [selectedItem, previewTime, isPreviewPlaying, globalSettings, samplePhraseIdx, getEffectiveStyleForItem]);
+  }, [selectedItem, previewScene, previewTime, isPreviewPlaying]);
 
   // Run preview animation frame loop
   useEffect(() => {
@@ -527,7 +768,7 @@ export const BatchExportModal = () => {
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  // Extract video duration, dimensions & thumbnail from File or URL
+  // Extract video duration, dimensions & thumbnail from File or URL without leaking temporary blob URLs
   const extractVideoMetadata = (fileOrUrl) => {
     return new Promise((resolve) => {
       try {
@@ -536,25 +777,54 @@ export const BatchExportModal = () => {
         const video = document.createElement('video');
         video.muted = true;
         video.preload = 'metadata';
+        if (!isFile && typeof url === 'string' && url.startsWith('http')) {
+          video.crossOrigin = 'anonymous';
+        }
         video.src = url;
 
+        let settled = false;
         const cleanUp = () => {
+          video.onloadedmetadata = null;
+          video.onseeked = null;
+          video.onerror = null;
+          try {
+            video.pause();
+            video.removeAttribute('src');
+            video.load();
+          } catch (_) {}
           if (isFile) {
             try { URL.revokeObjectURL(url); } catch (_) {}
           }
         };
 
-        const timeout = setTimeout(() => {
+        const finish = (meta) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
           cleanUp();
-          resolve({ duration: 10, width: 1080, height: 1920, fps: 30, thumbnail: null, blobUrl: url });
+          resolve(meta);
+        };
+
+        const timeout = setTimeout(() => {
+          finish({ duration: 10, width: 1080, height: 1920, fps: 30, thumbnail: null });
         }, 6000);
 
         video.onloadedmetadata = () => {
-          video.currentTime = Math.min(1.0, video.duration / 2);
+          const targetSeek = Math.min(1.0, (video.duration || 2) / 2);
+          try {
+            video.currentTime = Number.isFinite(targetSeek) && targetSeek > 0 ? targetSeek : 0.1;
+          } catch (_) {
+            finish({
+              duration: video.duration || 10,
+              width: video.videoWidth || 1080,
+              height: video.videoHeight || 1920,
+              fps: 30,
+              thumbnail: null
+            });
+          }
         };
 
         video.onseeked = () => {
-          clearTimeout(timeout);
           let thumbnail = null;
           try {
             const canvas = document.createElement('canvas');
@@ -571,27 +841,20 @@ export const BatchExportModal = () => {
           } catch (e) {
             // Ignore canvas taint
           }
-          const dur = video.duration || 10;
-          const vw = video.videoWidth || 1080;
-          const vh = video.videoHeight || 1920;
-          cleanUp();
-          resolve({
-            duration: dur,
-            width: vw,
-            height: vh,
+          finish({
+            duration: video.duration || 10,
+            width: video.videoWidth || 1080,
+            height: video.videoHeight || 1920,
             fps: 30,
-            thumbnail,
-            blobUrl: isFile ? URL.createObjectURL(fileOrUrl) : url
+            thumbnail
           });
         };
 
         video.onerror = () => {
-          clearTimeout(timeout);
-          cleanUp();
-          resolve({ duration: 10, width: 1080, height: 1920, fps: 30, thumbnail: null, blobUrl: url });
+          finish({ duration: 10, width: 1080, height: 1920, fps: 30, thumbnail: null });
         };
       } catch (e) {
-        resolve({ duration: 10, width: 1080, height: 1920, fps: 30, thumbnail: null, blobUrl: null });
+        resolve({ duration: 10, width: 1080, height: 1920, fps: 30, thumbnail: null });
       }
     });
   };
@@ -617,13 +880,16 @@ export const BatchExportModal = () => {
         duration: meta.duration,
         width: meta.width,
         height: meta.height,
+        fps: meta.fps,
         presetId: globalSettings.presetId,
         thumbnail: meta.thumbnail
       });
 
       const rawOrig = (newProj && newProj.originalFilename) || file.name;
-      const uploadedFilename = (!isTempOrGeneratedName(rawOrig) ? rawOrig : null) || (isTempOrGeneratedName(newProj?.videoFilename) ? file.name : (newProj?.videoFilename || file.name));
-      const uploadedUrl = (newProj && newProj.videoUrl) || meta.blobUrl;
+      const displayName = (!isTempOrGeneratedName(rawOrig) ? rawOrig : null) || file.name;
+      const itemVideoUrl = effectiveLinkedPath
+        ? getStreamUrl(effectiveLinkedPath)
+        : URL.createObjectURL(file);
       const resolvedThumb = (newProj && newProj.thumbnailUrl) || meta.thumbnail;
 
       newItems.push({
@@ -632,15 +898,20 @@ export const BatchExportModal = () => {
         projectTitle: newProj ? newProj.title : file.name.replace(/\.[^/.]+$/, ''),
         file: file,
         linkedPath: effectiveLinkedPath,
-        videoUrl: uploadedUrl,
-        name: uploadedFilename,
+        videoUrl: itemVideoUrl,
+        ownsVideoBlobUrl: !effectiveLinkedPath,
+        name: displayName,
         originalFilename: file.name,
-        backendFilename: (newProj && newProj.videoFilename) || null,
+        backendFilename: null,
+        videoFilename: null,
+        uploadedToBackend: false,
         size: file.size,
         duration: meta.duration,
         width: meta.width,
         height: meta.height,
         fps: meta.fps,
+        brightness: 100,
+        contrast: 100,
         thumbnail: resolvedThumb,
         status: 'pending',
         progress: 0,
@@ -650,7 +921,8 @@ export const BatchExportModal = () => {
         jobId: null,
         exportUrl: null,
         exportBlob: null,
-        exportFilename: null
+        exportFilename: null,
+        savedToBackend: false
       });
     }
 
@@ -661,6 +933,10 @@ export const BatchExportModal = () => {
       }
       return updated;
     });
+
+    if (useEditorStore.getState().batchGlobalSettings?.autoTranscribeOnUpload && backendAvailable && newItems.length > 0) {
+      enqueueImmediateTranscription(newItems.map((it) => it.id));
+    }
   };
 
   // Link local media file and auto-create project
@@ -668,18 +944,29 @@ export const BatchExportModal = () => {
     try {
       const res = await browseLocalFile();
       if (res.cancelled || !res.filePath) return;
-      const meta = await extractVideoMetadata(res.filePath);
+      const streamUrl = res.streamUrl || getStreamUrl(res.filePath);
+      const meta = await extractVideoMetadata(streamUrl);
+      const resolvedDuration = (res.duration && res.duration > 0) ? res.duration : meta.duration;
+      const resolvedWidth = res.width || meta.width || 1080;
+      const resolvedHeight = res.height || meta.height || 1920;
+      const resolvedFps = res.fps || meta.fps || 30;
 
       const newProj = await autoCreateProjectForBatchItem({
         file: null,
         linkedPath: res.filePath,
         filename: res.filename,
-        duration: meta.duration,
-        width: meta.width || res.width || 1080,
-        height: meta.height || res.height || 1920,
+        videoFilename: res.filename,
+        duration: resolvedDuration,
+        width: resolvedWidth,
+        height: resolvedHeight,
+        fps: resolvedFps,
         presetId: globalSettings.presetId,
         thumbnail: meta.thumbnail
       });
+
+      const resolvedThumb = meta.thumbnail
+        || (newProj && newProj.thumbnailUrl)
+        || `${BACKEND_URL}/api/media/thumbnail?path=${encodeURIComponent(res.filePath)}&filename=${encodeURIComponent(res.filename)}&time_offset=0`;
 
       const newItem = {
         id: `batch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -687,15 +974,21 @@ export const BatchExportModal = () => {
         projectTitle: newProj ? newProj.title : res.filename.replace(/\.[^/.]+$/, ''),
         file: null,
         linkedPath: res.filePath,
-        videoUrl: `${BACKEND_URL}/api/media/stream?path=${encodeURIComponent(res.filePath)}`,
+        videoUrl: streamUrl,
+        ownsVideoBlobUrl: false,
         name: res.filename,
         originalFilename: res.filename,
+        backendFilename: res.filename,
+        videoFilename: res.filename,
+        uploadedToBackend: true,
         size: 0,
-        duration: meta.duration,
-        width: meta.width || res.width || 1080,
-        height: meta.height || res.height || 1920,
-        fps: 30,
-        thumbnail: meta.thumbnail,
+        duration: resolvedDuration,
+        width: resolvedWidth,
+        height: resolvedHeight,
+        fps: resolvedFps,
+        brightness: 100,
+        contrast: 100,
+        thumbnail: resolvedThumb,
         status: 'pending',
         progress: 0,
         stageText: 'Project created (Queued)',
@@ -704,15 +997,20 @@ export const BatchExportModal = () => {
         jobId: null,
         exportUrl: null,
         exportBlob: null,
-        exportFilename: null
+        exportFilename: null,
+        savedToBackend: false
       };
       setQueue((prev) => {
         const updated = [...prev, newItem];
         if (!selectedQueueId) setSelectedQueueId(newItem.id);
         return updated;
       });
+      if (useEditorStore.getState().batchGlobalSettings?.autoTranscribeOnUpload && backendAvailable) {
+        enqueueImmediateTranscription([newItem.id]);
+      }
     } catch (e) {
       console.error('Failed to link local file for batch:', e);
+      setBatchNotice({ type: 'error', message: `Could not link local file: ${e.message || 'Unknown error'}` });
     }
   };
 
@@ -750,14 +1048,31 @@ export const BatchExportModal = () => {
     setSelectedProjectPickerIds(new Set());
   };
 
+  const revokeItemExportBlobUrl = (item) => {
+    if (item?.exportUrl && typeof item.exportUrl === 'string' && item.exportUrl.startsWith('blob:')) {
+      try { URL.revokeObjectURL(item.exportUrl); } catch (_) {}
+    }
+  };
+
+  const revokeItemVideoBlobUrl = (item) => {
+    if (item?.ownsVideoBlobUrl && typeof item.videoUrl === 'string' && item.videoUrl.startsWith('blob:')) {
+      try { URL.revokeObjectURL(item.videoUrl); } catch (_) {}
+    }
+  };
+
   // Remove item from queue
   const handleRemoveItem = (id) => {
-    if (isProcessing) {
-      const active = queue.find((item) => item.id === id);
+    const currentList = getLiveQueue();
+    if (isProcessing || isTranscribingOnly) {
+      const active = currentList.find((item) => item.id === id);
       if (active && ['uploading', 'transcribing', 'chunking', 'rendering'].includes(active.status)) {
         return;
       }
     }
+    transcribeQueueRef.current = transcribeQueueRef.current.filter((qId) => qId !== id);
+    const targetItem = currentList.find((item) => item.id === id);
+    revokeItemExportBlobUrl(targetItem);
+    revokeItemVideoBlobUrl(targetItem);
     setQueue((prev) => {
       const updated = prev.filter((item) => item.id !== id);
       if (selectedQueueId === id) {
@@ -769,6 +1084,10 @@ export const BatchExportModal = () => {
 
   // Clear completed items
   const handleClearCompleted = () => {
+    getLiveQueue().filter((item) => item.status === 'completed').forEach((item) => {
+      revokeItemExportBlobUrl(item);
+      revokeItemVideoBlobUrl(item);
+    });
     setQueue((prev) => {
       const updated = prev.filter((item) => item.status !== 'completed');
       if (selectedQueueId && !updated.find((i) => i.id === selectedQueueId)) {
@@ -780,24 +1099,34 @@ export const BatchExportModal = () => {
 
   // Clear all
   const handleClearAll = () => {
-    if (isProcessing) return;
+    if (isProcessing || isTranscribingOnly) return;
+    transcribeQueueRef.current = [];
+    getLiveQueue().forEach((item) => {
+      revokeItemExportBlobUrl(item);
+      revokeItemVideoBlobUrl(item);
+    });
     setQueue([]);
     setSelectedQueueId(null);
   };
 
   // Retry item
   const handleRetryItem = (id) => {
+    const targetItem = getLiveQueue().find((item) => item.id === id);
+    revokeItemExportBlobUrl(targetItem);
     setQueue((prev) => prev.map((item) => {
       if (item.id === id) {
-        return { ...item, status: 'pending', progress: 0, stageText: 'Pending', error: null };
+        return { ...item, status: 'pending', progress: 0, stageText: 'Pending', error: null, exportUrl: null, exportDownloadUrl: null, exportBlob: null, savedToBackend: false };
       }
       return item;
     }));
   };
 
-  // Robust Stop / Cancel Batch
+  // Robust Stop / Cancel Batch (stops both export and auto-transcribe workers)
   const handleCancelBatch = () => {
     isCancelledRef.current = true;
+    overlayCancelledRef.current = true;
+    isProcessingRef.current = false;
+    transcribeQueueRef.current = [];
     
     // 1. Cancel active client canvas exporter if running
     if (clientExporterRef.current) {
@@ -808,6 +1137,7 @@ export const BatchExportModal = () => {
       }
       clientExporterRef.current = null;
     }
+    videoSourceCache.clear();
 
     // 2. Clear render progress polling interval
     if (pollIntervalRef.current) {
@@ -816,7 +1146,7 @@ export const BatchExportModal = () => {
     }
 
     // 3. Cancel active backend render process if any
-    const activeItem = queue.find((i) => i.jobId && ['uploading', 'transcribing', 'chunking', 'rendering'].includes(i.status));
+    const activeItem = getLiveQueue().find((i) => i.jobId && ['uploading', 'transcribing', 'chunking', 'rendering'].includes(i.status));
     const activeJobId = activeItem?.jobId || activeJobIdRef.current;
     if (activeJobId) {
       fetch(`${BACKEND_URL}/api/render-cancel/${activeJobId}`, { method: 'POST' }).catch(() => {});
@@ -832,20 +1162,253 @@ export const BatchExportModal = () => {
     }));
 
     setIsProcessing(false);
+    setIsTranscribingOnly(false);
     setIsPaused(false);
+  };
+
+  // Shared single-item transcription + chunking + cleanup + project sync helper
+  const transcribeBatchItem = async (itemId, { standalone = false } = {}) => {
+    const currentItem = getLiveQueue().find((it) => it.id === itemId);
+    if (!currentItem) return null;
+
+    const settings = useEditorStore.getState().batchGlobalSettings || globalSettings;
+    const updateItemState = (patch) => {
+      setQueue((prev) => prev.map((it) => (it.id === itemId ? { ...it, ...patch } : it)));
+    };
+
+    let backendFilename = currentItem.backendFilename || currentItem.videoFilename || currentItem.name;
+    let uploadedToBackend = Boolean(currentItem.uploadedToBackend || currentItem.backendFilename || currentItem.linkedPath);
+
+    if (currentItem.file instanceof File && !currentItem.linkedPath && !uploadedToBackend) {
+      updateItemState({
+        status: 'uploading',
+        progress: standalone ? 15 : 8,
+        stageText: 'Uploading video for transcription...'
+      });
+
+      const formData = new FormData();
+      formData.append('file', currentItem.file);
+      const uploadRes = await fetch(`${BACKEND_URL}/api/upload-video`, {
+        method: 'POST',
+        body: formData
+      });
+      if (!uploadRes.ok) {
+        const errData = await uploadRes.json().catch(() => ({}));
+        throw new Error(errData.detail || 'Failed to upload video file');
+      }
+      const upData = await uploadRes.json();
+      backendFilename = upData.video_filename;
+      uploadedToBackend = true;
+      updateItemState({
+        backendFilename,
+        videoFilename: backendFilename,
+        uploadedToBackend: true
+      });
+    }
+
+    if (isCancelledRef.current) return null;
+
+    const targetModel = settings.whisperModel || 'base';
+    if (typeof ensureModelDownloaded === 'function') {
+      await ensureModelDownloaded(targetModel, (dlState) => {
+        if (isCancelledRef.current) return;
+        const dlPct = Math.max(0, Math.min(100, Number(dlState?.percent) || 0));
+        updateItemState({
+          status: 'transcribing',
+          progress: standalone ? (20 + Math.round(dlPct * 0.25)) : (10 + Math.round(dlPct * 0.1)),
+          stageText: `Downloading Whisper '${targetModel}' (${dlPct}%)...`
+        });
+      });
+    }
+
+    if (isCancelledRef.current) return null;
+
+    updateItemState({
+      status: 'transcribing',
+      progress: standalone ? 50 : 20,
+      stageText: `Transcribing audio (${targetModel})...`
+    });
+
+    const transcribePayload = {
+      video_filename: backendFilename,
+      model_name: targetModel,
+      language: settings.language === 'auto' ? null : settings.language,
+      max_words_per_segment: settings.maxWordsPerLine || 3,
+      remove_punctuation: settings.removePunctuation,
+      linked_path: currentItem.linkedPath || null
+    };
+
+    const transRes = await fetch(`${BACKEND_URL}/api/transcribe-saved`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(transcribePayload)
+    });
+
+    if (!transRes.ok) {
+      const errData = await transRes.json().catch(() => ({}));
+      throw new Error(errData.detail || 'Whisper speech transcription failed');
+    }
+
+    const transData = await transRes.json();
+    const rawSegments = transData.segments || [];
+    const transDuration = transData.duration || currentItem.duration || 10;
+
+    if (isCancelledRef.current) return null;
+
+    updateItemState({
+      status: 'chunking',
+      progress: standalone ? 85 : 40,
+      stageText: 'Chunking words & applying cleanup rules...'
+    });
+
+    const latestPreChunkItem = getLiveQueue().find((it) => it.id === itemId) || currentItem;
+    const itemHasClipEdits = isTimelineEdited(
+      latestPreChunkItem.videoClips,
+      latestPreChunkItem.sourceDuration || transDuration
+    );
+    const projectedRawSegments = itemHasClipEdits
+      ? projectSourceSegmentsToTimeline(rawSegments, latestPreChunkItem.videoClips)
+      : rawSegments;
+    const effectiveDuration = itemHasClipEdits
+      ? getEditedDuration(latestPreChunkItem.videoClips, latestPreChunkItem.sourceDuration || transDuration)
+      : transDuration;
+
+    const allWords = extractAllWords(projectedRawSegments, settings.removePunctuation);
+    let styledSegments = chunkWordsIntoSegments(
+      allWords,
+      settings.maxWordsPerLine || 3,
+      1.0,
+      settings.removePunctuation
+    );
+
+    const activeCleanupRules = (useEditorStore.getState().cleanupRules || []).filter((r) => r.enabled);
+    if (settings.applyCleanupRules !== false && activeCleanupRules.length > 0) {
+      styledSegments = applyCleanupRulesToSegments(styledSegments, activeCleanupRules).segments;
+    }
+
+    if (settings.autoEmojiEnabled) {
+      styledSegments = autoAssignEmojis(styledSegments, { customDictionary });
+    }
+    if (settings.autoEmphasisEnabled) {
+      styledSegments = autoApplyEmphasis(styledSegments, { customKeywords: customEmphasisKeywords });
+    }
+
+    const latestItem = getLiveQueue().find((it) => it.id === itemId) || latestPreChunkItem;
+    const finalStyle = getEffectiveStyleForItem(latestItem, settings);
+
+    if (latestItem.projectId) {
+      syncBatchItemToProject(latestItem.projectId, {
+        segments: styledSegments,
+        style: finalStyle,
+        activePresetId: latestItem.presetId || settings.presetId,
+        videoFilename: uploadedToBackend ? backendFilename : null,
+        width: latestItem.width,
+        height: latestItem.height,
+        fps: latestItem.fps,
+        duration: effectiveDuration,
+        thumbnailUrl: latestItem.thumbnail,
+        captionSnippet: styledSegments[0]?.text || ''
+      });
+    }
+
+    updateItemState({
+      status: standalone ? 'pending' : 'chunking',
+      progress: standalone ? 0 : 45,
+      stageText: `Captioned (${styledSegments.length} blocks) — Ready to preview & export`,
+      segments: styledSegments,
+      duration: effectiveDuration,
+      sourceDuration: latestItem.sourceDuration || transDuration,
+      backendFilename,
+      videoFilename: backendFilename,
+      uploadedToBackend,
+      error: null
+    });
+
+    return {
+      styledSegments,
+      transDuration: effectiveDuration,
+      backendFilename,
+      uploadedToBackend
+    };
+  };
+
+  // Sequential background auto-transcription worker (runs immediately on upload/link when enabled or on Transcribe All)
+  const runTranscribeQueueWorker = async () => {
+    if (isTranscribeWorkerRunningRef.current || isProcessingRef.current) return;
+    isTranscribeWorkerRunningRef.current = true;
+    isCancelledRef.current = false;
+    setIsTranscribingOnly(true);
+
+    try {
+      while (transcribeQueueRef.current.length > 0) {
+        if (isCancelledRef.current || isProcessingRef.current) break;
+        const nextId = transcribeQueueRef.current.shift();
+        const item = getLiveQueue().find((it) => it.id === nextId);
+        if (!item || (item.segments && item.segments.length > 0) || item.status === 'completed') {
+          continue;
+        }
+        try {
+          await transcribeBatchItem(nextId, { standalone: true });
+        } catch (err) {
+          if (isCancelledRef.current) break;
+          console.error(`Auto-transcribe error for ${item.name}:`, err);
+          setQueue((prev) => prev.map((it) => (
+            it.id === nextId
+              ? { ...it, status: 'pending', progress: 0, stageText: `Transcribe failed: ${err.message || 'Error'}`, error: err.message || 'Transcription failed' }
+              : it
+          )));
+        }
+      }
+    } finally {
+      isTranscribeWorkerRunningRef.current = false;
+      setIsTranscribingOnly(false);
+    }
+  };
+
+  const enqueueImmediateTranscription = (itemIds = []) => {
+    const validIds = (Array.isArray(itemIds) ? itemIds : []).filter(Boolean);
+    if (validIds.length === 0) return;
+    for (const id of validIds) {
+      if (!transcribeQueueRef.current.includes(id)) {
+        transcribeQueueRef.current.push(id);
+      }
+    }
+    runTranscribeQueueWorker();
+  };
+
+  const handleTranscribeAllOnly = () => {
+    if (isProcessing || !backendAvailable) return;
+    const untranscribedIds = getLiveQueue()
+      .filter((it) => it.status !== 'completed' && (!it.segments || it.segments.length === 0))
+      .map((it) => it.id);
+    if (untranscribedIds.length === 0) {
+      setBatchNotice({ type: 'info', message: 'All queued videos already have captions ready for preview.' });
+      return;
+    }
+    setBatchNotice(null);
+    enqueueImmediateTranscription(untranscribedIds);
   };
 
   // Start Batch Execution Pipeline
   const startBatchProcessing = async () => {
-    if (queue.length === 0 || isProcessing) return;
+    const startQueue = getLiveQueue();
+    if (startQueue.length === 0 || isProcessing || isTranscribingOnly || isTranscribeWorkerRunningRef.current) return;
+    setBatchNotice(null);
+    transcribeQueueRef.current = [];
+    isProcessingRef.current = true;
     setIsProcessing(true);
     setIsPaused(false);
     isCancelledRef.current = false;
+    overlayCancelledRef.current = false;
     isPausedRef.current = false;
 
-    const selectedPreset = getPresetById(globalSettings.presetId) || PRESETS[0];
+    const usedOutputFilenames = new Set();
+    const pendingItemIds = startQueue
+      .filter((it) => it && it.status !== 'completed')
+      .map((it) => it.id);
 
-    for (let i = 0; i < queue.length; i++) {
+    try {
+    for (const itemId of pendingItemIds) {
       if (isCancelledRef.current) break;
 
       // Handle pause
@@ -854,165 +1417,283 @@ export const BatchExportModal = () => {
       }
       if (isCancelledRef.current) break;
 
-      const item = queue[i];
-      if (item.status === 'completed') continue;
+      const item = getLiveQueue().find((it) => it.id === itemId);
+      if (!item || item.status === 'completed') continue;
 
-      const itemId = item.id;
       setSelectedQueueId(itemId);
 
       const updateItemState = (patch) => {
         setQueue((prev) => prev.map((it) => (it.id === itemId ? { ...it, ...patch } : it)));
       };
 
+      const activeGlobalSettings = useEditorStore.getState().batchGlobalSettings || globalSettings;
+
       try {
         let styledSegments = item.segments && item.segments.length > 0 ? item.segments : null;
-        let transDuration = item.duration || 10;
-        let backendFilename = item.name;
+        const itemHasClipEdits = isTimelineEdited(item.videoClips, item.sourceDuration || item.duration);
+        const itemSerializedClips = itemHasClipEdits
+          ? item.videoClips.map(({ sourceStart, sourceEnd }) => ({ sourceStart, sourceEnd }))
+          : null;
+        let transDuration = itemHasClipEdits
+          ? getEditedDuration(item.videoClips, item.sourceDuration || item.duration)
+          : (item.duration || 10);
+        let backendFilename = item.backendFilename || item.videoFilename || item.name;
+        let uploadedToBackend = Boolean(item.uploadedToBackend || item.backendFilename || item.linkedPath);
 
-        // -------------------------------------------------------------
-        // STEP 1 & 2: Transcribe only if not already captioned from project
-        // -------------------------------------------------------------
+        // STEP 1 & 2: Transcribe only if not already captioned from project / immediate transcription
         if (!styledSegments || styledSegments.length === 0) {
+          const tRes = await transcribeBatchItem(itemId, { standalone: false });
+          if (isCancelledRef.current || !tRes) break;
+          styledSegments = tRes.styledSegments;
+          transDuration = tRes.transDuration;
+          backendFilename = tRes.backendFilename;
+          uploadedToBackend = tRes.uploadedToBackend;
+        } else if (activeGlobalSettings.engineType !== 'client_canvas' && item.file instanceof File && !item.linkedPath && !uploadedToBackend) {
           updateItemState({
             status: 'uploading',
-            progress: 8,
-            stageText: 'Uploading video to speech AI engine...'
+            progress: 12,
+            stageText: 'Uploading source video for backend render...'
           });
-
-          if (item.file instanceof File && !item.linkedPath) {
-            const formData = new FormData();
-            formData.append('file', item.file);
-            const uploadRes = await fetch(`${BACKEND_URL}/api/upload-video`, {
-              method: 'POST',
-              body: formData
-            });
-            if (!uploadRes.ok) {
-              const errData = await uploadRes.json().catch(() => ({}));
-              throw new Error(errData.detail || 'Failed to upload video file for transcription');
-            }
-            const upData = await uploadRes.json();
-            backendFilename = upData.video_filename;
-          }
-
-          if (isCancelledRef.current) break;
-
-          updateItemState({
-            status: 'transcribing',
-            progress: 20,
-            stageText: `Transcribing audio (${globalSettings.whisperModel})...`
-          });
-
-          const transcribePayload = {
-            video_filename: backendFilename,
-            model_name: globalSettings.whisperModel || 'base',
-            language: globalSettings.language === 'auto' ? null : globalSettings.language,
-            max_words_per_segment: globalSettings.maxWordsPerLine || 3,
-            remove_punctuation: globalSettings.removePunctuation,
-            linked_path: item.linkedPath || null
-          };
-
-          const transRes = await fetch(`${BACKEND_URL}/api/transcribe-saved`, {
+          const formData = new FormData();
+          formData.append('file', item.file);
+          const uploadRes = await fetch(`${BACKEND_URL}/api/upload-video`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(transcribePayload)
+            body: formData
           });
-
-          if (!transRes.ok) {
-            const errData = await transRes.json().catch(() => ({}));
-            throw new Error(errData.detail || 'Whisper speech transcription failed');
+          if (!uploadRes.ok) {
+            const errData = await uploadRes.json().catch(() => ({}));
+            throw new Error(errData.detail || 'Failed to upload video file');
           }
-
-          const transData = await transRes.json();
-          let rawSegments = transData.segments || [];
-          transDuration = transData.duration || item.duration || 10;
-
-          if (isCancelledRef.current) break;
-
-          // STEP 3: Auto-Chunking & AI Semantic Polish
+          const upData = await uploadRes.json();
+          backendFilename = upData.video_filename;
+          uploadedToBackend = true;
           updateItemState({
-            status: 'chunking',
-            progress: 40,
-            stageText: 'Chunking words & applying preset styles...'
+            backendFilename,
+            videoFilename: backendFilename,
+            uploadedToBackend: true
           });
-
-          const allWords = extractAllWords(rawSegments, globalSettings.removePunctuation);
-          styledSegments = chunkWordsIntoSegments(
-            allWords,
-            globalSettings.maxWordsPerLine || 3,
-            1.0,
-            globalSettings.removePunctuation
-          );
-
-          if (globalSettings.autoEmojiEnabled) {
-            styledSegments = autoAssignEmojis(styledSegments);
-          }
-          if (globalSettings.autoEmphasisEnabled) {
-            styledSegments = autoApplyEmphasis(styledSegments);
-          }
         }
 
-        const finalStyle = getEffectiveStyleForItem(item, globalSettings);
+        if (isCancelledRef.current) break;
+
+        const latestItem = getLiveQueue().find((it) => it.id === itemId) || item;
+        const finalStyle = getEffectiveStyleForItem(latestItem, activeGlobalSettings);
 
         // Sync generated styled segments & metadata directly to the saved project record
-        if (item.projectId) {
-          syncBatchItemToProject(item.projectId, {
+        if (latestItem.projectId) {
+          syncBatchItemToProject(latestItem.projectId, {
             segments: styledSegments,
             style: finalStyle,
+            activePresetId: latestItem.presetId || activeGlobalSettings.presetId,
+            videoFilename: uploadedToBackend ? backendFilename : null,
+            width: latestItem.width,
+            height: latestItem.height,
+            fps: latestItem.fps,
             duration: transDuration,
-            thumbnailUrl: item.thumbnail,
+            thumbnailUrl: latestItem.thumbnail,
             captionSnippet: styledSegments[0]?.text || ''
           });
         }
 
-        // STEP 4: Determine Dimensions & Target Format
-        let exportW = item.width || 1080;
-        let exportH = item.height || 1920;
+        // STEP 4: Determine Dimensions & Target Format (even dimensions required by H.264/libx264)
+        let exportW = latestItem.width || 1080;
+        let exportH = latestItem.height || 1920;
 
-        if (globalSettings.resolution !== 'original') {
-          const parts = globalSettings.resolution.split('x').map(Number);
+        if (activeGlobalSettings.resolution !== 'original') {
+          const parts = activeGlobalSettings.resolution.split('x').map(Number);
           if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
             exportW = parts[0];
             exportH = parts[1];
           }
         }
+        exportW = Math.max(2, (Math.round(exportW) || 1080) & ~1);
+        exportH = Math.max(2, (Math.round(exportH) || 1920) & ~1);
 
-        let baseCandidate = item.originalFilename || (item.file && item.file.name) || (item.linkedPath && item.linkedPath.split(/[/\\]/).pop());
+        let baseCandidate = latestItem.originalFilename || (latestItem.file && latestItem.file.name) || (latestItem.linkedPath && latestItem.linkedPath.split(/[/\\]/).pop());
         if (!baseCandidate || isTempOrGeneratedName(baseCandidate)) {
-          baseCandidate = (!isTempOrGeneratedName(item.projectTitle) && item.projectTitle) ? item.projectTitle : (!isTempOrGeneratedName(item.name) ? item.name : 'video');
+          baseCandidate = (!isTempOrGeneratedName(latestItem.projectTitle) && latestItem.projectTitle) ? latestItem.projectTitle : (!isTempOrGeneratedName(latestItem.name) ? latestItem.name : 'video');
         }
         let cleanBase = baseCandidate.replace(/\.[^/.]+$/, '').replace(/[/\\?%*:|"<>]/g, '').trim() || 'video';
         cleanBase = cleanBase.replace(/_captioned$/i, '');
-        const presetClean = (item.presetId || globalSettings.presetId || 'mrbeast').toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, '');
-        const rawPattern = globalSettings.filenamePattern || '{name}_captioned';
+        const presetClean = (latestItem.presetId || activeGlobalSettings.presetId || 'default').toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, '');
+        const rawPattern = activeGlobalSettings.filenamePattern || '{name}_captioned';
         const nameWithPattern = rawPattern.replace('{name}', cleanBase).replace('{preset}', presetClean);
-        const finalOutputFilename = `${nameWithPattern}.mp4`;
+        let finalOutputFilename = `${nameWithPattern}.mp4`;
+        if (usedOutputFilenames.has(finalOutputFilename.toLowerCase())) {
+          let dupIdx = 1;
+          while (usedOutputFilenames.has(`${nameWithPattern}_${dupIdx}.mp4`.toLowerCase())) {
+            dupIdx++;
+          }
+          finalOutputFilename = `${nameWithPattern}_${dupIdx}.mp4`;
+        }
+        usedOutputFilenames.add(finalOutputFilename.toLowerCase());
 
         // Determine frame rate
         let fpsToUse = 30;
-        if (globalSettings.targetFps === 'source') {
-          fpsToUse = item.fps || 30;
-        } else if (globalSettings.targetFps === '60') {
+        if (activeGlobalSettings.targetFps === 'source') {
+          fpsToUse = latestItem.fps || 30;
+        } else if (activeGlobalSettings.targetFps === '60') {
           fpsToUse = 60;
-        } else if (globalSettings.targetFps === '30') {
+        } else if (activeGlobalSettings.targetFps === '30') {
           fpsToUse = 30;
         } else {
-          fpsToUse = Number(globalSettings.targetFps) || 30;
+          fpsToUse = Number(activeGlobalSettings.targetFps) || 30;
         }
 
-        // STEP 5: Render Video (Client Canvas DOM Ultra vs Backend)
+        // STEP 5: Render Video (Hybrid Studio Overlay | Client Canvas | Backend ASS / DOM)
+        const resolvedEngine = (activeGlobalSettings.engineType === 'hybrid' && !backendAvailable)
+          ? 'client_canvas'
+          : (activeGlobalSettings.engineType || 'hybrid');
+
         updateItemState({
           status: 'rendering',
           progress: 50,
-          stageText: 'Encoding frames with 100% Canvas DOM Parity...'
+          stageText: resolvedEngine === 'hybrid'
+            ? 'Step 1/2: Generating transparent previewer caption track (WebM alpha)...'
+            : 'Encoding frames with 100% Canvas DOM Parity...'
         });
 
         let exportBlobUrl = null;
         let exportDownloadUrl = null;
         let exportedBlobData = null;
+        let savedExportFilename = finalOutputFilename;
+        let savedToBackend = false;
 
-        if (globalSettings.engineType === 'client_canvas') {
-          const clientQuality = globalSettings.videoQuality === 'crf18' 
-            ? 'very_high' 
+        const sanitizedFinalStyle = sanitizeStyle(finalStyle);
+        const itemIsAudioOnly = Boolean(
+          (latestItem.file && latestItem.file.type && latestItem.file.type.startsWith('audio/')) ||
+          /\.(wav|mp3|m4a|aac|flac|ogg)$/i.test(latestItem.name || latestItem.linkedPath || '')
+        );
+
+        if (resolvedEngine === 'hybrid') {
+          overlayCancelledRef.current = false;
+          if (sanitizedFinalStyle.fontFamily) {
+            await ensureFontLoaded(
+              sanitizedFinalStyle.fontFamily,
+              sanitizedFinalStyle.fontWeight || '900',
+              sanitizedFinalStyle.fontStyle || 'normal'
+            ).catch(() => {});
+          }
+          const overlayBlob = await exportTransparentCaptionTrack({
+            width: exportW,
+            height: exportH,
+            fps: fpsToUse,
+            duration: transDuration,
+            segments: styledSegments,
+            style: sanitizedFinalStyle,
+            customDictionary,
+            customEmphasisKeywords,
+            isAudioOnly: itemIsAudioOnly,
+            onProgress: (stats) => {
+              if (isCancelledRef.current) return;
+              const scaledPct = 50 + Math.round(((stats.percent || 0) / 100) * 22);
+              updateItemState({
+                progress: Math.min(72, scaledPct),
+                stageText: `Step 1/2 [Caption Track]: Frame ${stats.currentFrame}/${stats.totalFrames}`
+              });
+            },
+            isCancelledRef: overlayCancelledRef
+          });
+
+          if (isCancelledRef.current || overlayCancelledRef.current) break;
+
+          updateItemState({
+            progress: 73,
+            stageText: 'Step 2/2: Compositing captions onto native video (Hardware NVENC)...'
+          });
+
+          const formData = new FormData();
+          formData.append('file', overlayBlob, 'captions_overlay.webm');
+          formData.append('video_filename', backendFilename);
+          if (latestItem.linkedPath) {
+            formData.append('linked_path', latestItem.linkedPath);
+          }
+          formData.append('output_filename', finalOutputFilename);
+          formData.append('width', String(exportW));
+          formData.append('height', String(exportH));
+          formData.append('fps', String(fpsToUse));
+          formData.append('encoder_mode', activeGlobalSettings.encoderMode || 'gpu_nvenc');
+          formData.append('video_quality', activeGlobalSettings.videoQuality || 'crf18');
+          formData.append('brightness', String((latestItem.brightness ?? 100) / 100));
+          formData.append('contrast', String((latestItem.contrast ?? 100) / 100));
+          formData.append('video_duration', String(transDuration));
+          if (itemSerializedClips) {
+            formData.append('video_clips', JSON.stringify(itemSerializedClips));
+          }
+
+          const renderRes = await fetch(`${BACKEND_URL}/api/render-hybrid`, {
+            method: 'POST',
+            body: formData
+          });
+          if (!renderRes.ok) {
+            const errData = await renderRes.json().catch(() => ({}));
+            throw new Error(errData.detail || 'Failed to start Hybrid Studio render job');
+          }
+
+          const renderData = await renderRes.json();
+          const jobId = renderData.job_id;
+          activeJobIdRef.current = jobId;
+          updateItemState({ jobId });
+
+          const renderResult = await new Promise((resolve, reject) => {
+            pollIntervalRef.current = setInterval(async () => {
+              try {
+                if (isCancelledRef.current) {
+                  if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+                  pollIntervalRef.current = null;
+                  fetch(`${BACKEND_URL}/api/render-cancel/${jobId}`, { method: 'POST' }).catch(() => {});
+                  reject(new Error('Batch cancelled by user'));
+                  return;
+                }
+                const pRes = await fetch(`${BACKEND_URL}/api/render-progress/${jobId}`);
+                if (pRes.ok) {
+                  const pData = await pRes.json();
+                  if (pData.status === 'cancelled') {
+                    if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+                    pollIntervalRef.current = null;
+                    reject(new Error('Rendering cancelled'));
+                    return;
+                  }
+                  if (pData.status === 'error') {
+                    if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+                    pollIntervalRef.current = null;
+                    reject(new Error(pData.error || 'Hybrid rendering failed'));
+                    return;
+                  }
+                  const rawPercent = Math.max(0, Math.min(100, typeof pData.percent === 'number' ? pData.percent : 0));
+                  const combinedPct = 73 + Math.round((rawPercent / 100) * 26);
+                  const curF = pData.current_frame ?? 0;
+                  const totF = pData.total_frames ?? 0;
+                  const fpsV = pData.fps ?? 0;
+                  updateItemState({
+                    progress: Math.min(99, combinedPct),
+                    stageText: totF > 0
+                      ? `Step 2/2 [NVENC]: Frame ${curF}/${totF}${fpsV > 0 ? ` (${fpsV} FPS)` : ''}`
+                      : (pData.message || `Compositing (${rawPercent}%)`)
+                  });
+                  if (pData.status === 'done') {
+                    if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+                    pollIntervalRef.current = null;
+                    resolve(pData);
+                  }
+                }
+              } catch (pollErr) {
+                console.warn('Hybrid batch render polling error:', pollErr);
+              }
+            }, 350);
+          });
+
+          activeJobIdRef.current = null;
+          const returnedUrl = renderResult?.download_url || renderData?.download_url || '';
+          const urlFilename = returnedUrl ? decodeURIComponent(returnedUrl.split('/').pop() || '') : '';
+          savedExportFilename = renderResult?.export_filename || renderData?.export_filename || urlFilename || finalOutputFilename;
+          savedToBackend = true;
+          exportDownloadUrl = `${BACKEND_URL}/static/exports/${encodeURIComponent(savedExportFilename)}`;
+          exportBlobUrl = exportDownloadUrl;
+
+        } else if (resolvedEngine === 'client_canvas') {
+          const clientQuality = globalSettings.videoQuality === 'crf18'
+            ? 'very_high'
             : (globalSettings.videoQuality === 'crf26' ? 'medium' : 'high');
 
           const targetDuration = transDuration;
@@ -1025,28 +1706,46 @@ export const BatchExportModal = () => {
           });
           clientExporterRef.current = exporter;
 
-          const effectiveUrl = item.videoUrl || (item.file ? URL.createObjectURL(item.file) : `${BACKEND_URL}/static/uploads/${encodeURIComponent(backendFilename)}`);
+          let tempObjectUrl = null;
+          const effectiveUrl = (item.linkedPath ? getStreamUrl(item.linkedPath) : '')
+            || item.videoUrl
+            || (item.file ? (tempObjectUrl = URL.createObjectURL(item.file)) : `${BACKEND_URL}/static/uploads/${encodeURIComponent(backendFilename)}`);
 
-          const renderedBlob = await exporter.exportVideo({
-            videoFile: item.file || null,
-            videoUrl: effectiveUrl,
-            duration: targetDuration,
-            segments: styledSegments,
-            style: finalStyle,
-            onProgress: (stats) => {
-              if (isCancelledRef.current) return;
-              const rawPct = stats.percent || 0;
-              const scaledPct = 50 + Math.round((rawPct / 100) * 48);
-              updateItemState({
-                progress: Math.min(99, scaledPct),
-                stageText: `Encoding frame ${stats.currentFrame}/${stats.totalFrames} (${stats.fps || 0} FPS)`
-              });
+          let renderedBlob;
+          try {
+            renderedBlob = await exporter.exportVideo({
+              videoFile: item.file || null,
+              videoUrl: effectiveUrl,
+              duration: targetDuration,
+              sourceDuration: item.sourceDuration || item.duration || 10,
+              videoClips: itemHasClipEdits ? item.videoClips : null,
+              segments: styledSegments,
+              style: finalStyle,
+              customDictionary,
+              customEmphasisKeywords,
+              brightness: item.brightness ?? 100,
+              contrast: item.contrast ?? 100,
+              isAudioOnly: false,
+              onProgress: (stats) => {
+                if (isCancelledRef.current) return;
+                const rawPct = stats.percent || 0;
+                const scaledPct = 50 + Math.round((rawPct / 100) * 48);
+                updateItemState({
+                  progress: Math.min(99, scaledPct),
+                  stageText: `Encoding frame ${stats.currentFrame}/${stats.totalFrames} (${stats.fps || 0} FPS)`
+                });
+              }
+            });
+          } finally {
+            clientExporterRef.current = null;
+            if (tempObjectUrl) {
+              try { URL.revokeObjectURL(tempObjectUrl); } catch (_) {}
             }
-          });
+          }
 
-          clientExporterRef.current = null;
           if (isCancelledRef.current) break;
 
+          revokeItemExportBlobUrl(item);
           exportBlobUrl = URL.createObjectURL(renderedBlob);
           exportDownloadUrl = exportBlobUrl;
           exportedBlobData = renderedBlob;
@@ -1062,9 +1761,13 @@ export const BatchExportModal = () => {
             });
             if (saveRes.ok) {
               const saveData = await saveRes.json();
+              if (saveData.filename) {
+                savedExportFilename = saveData.filename;
+              }
               if (saveData.download_url) {
                 exportDownloadUrl = `${BACKEND_URL}${saveData.download_url}`;
               }
+              savedToBackend = true;
             }
           } catch (saveErr) {
             console.warn('Failed to save client export to backend for ZIP packaging:', saveErr);
@@ -1089,7 +1792,10 @@ export const BatchExportModal = () => {
             preview_metrics: previewMetrics,
             output_filename: finalOutputFilename,
             fps: fpsToUse,
-            video_quality: globalSettings.videoQuality || 'crf18'
+            video_quality: globalSettings.videoQuality || 'crf18',
+            brightness: (item.brightness ?? 100) / 100,
+            contrast: (item.contrast ?? 100) / 100,
+            ...(itemSerializedClips ? { video_clips: itemSerializedClips } : {})
           };
 
           const renderRes = await fetch(`${BACKEND_URL}/api/render`, {
@@ -1109,7 +1815,7 @@ export const BatchExportModal = () => {
           updateItemState({ jobId });
 
           // Poll render progress until completion
-          await new Promise((resolve, reject) => {
+          const renderResult = await new Promise((resolve, reject) => {
             pollIntervalRef.current = setInterval(async () => {
               try {
                 if (isCancelledRef.current) {
@@ -1139,9 +1845,15 @@ export const BatchExportModal = () => {
                   const rawPercent = Math.max(0, Math.min(100, typeof pData.percent === 'number' ? pData.percent : 0));
                   const combinedPct = 50 + Math.round((rawPercent / 100) * 48);
 
+                  const curF = pData.current_frame ?? pData.render_details?.current_frame ?? 0;
+                  const totF = pData.total_frames ?? pData.render_details?.total_frames ?? 0;
+                  const fpsV = pData.fps ?? pData.render_details?.fps ?? 0;
+
                   updateItemState({
                     progress: Math.min(99, combinedPct),
-                    stageText: `Rendering frame ${pData.current_frame || 0}/${pData.total_frames || 0} ${pData.fps > 0 ? `(${pData.fps} FPS)` : ''}`
+                    stageText: totF > 0
+                      ? `Rendering frame ${curF}/${totF}${fpsV > 0 ? ` (${fpsV} FPS)` : ''}`
+                      : (pData.message || `Rendering (${rawPercent}%)`)
                   });
 
                   if (pData.status === 'done') {
@@ -1157,7 +1869,11 @@ export const BatchExportModal = () => {
           });
 
           activeJobIdRef.current = null;
-          exportDownloadUrl = `${BACKEND_URL}/static/exports/${encodeURIComponent(finalOutputFilename)}`;
+          const returnedUrl = renderResult?.download_url || renderData?.download_url || '';
+          const urlFilename = returnedUrl ? decodeURIComponent(returnedUrl.split('/').pop() || '') : '';
+          savedExportFilename = renderResult?.export_filename || renderData?.export_filename || urlFilename || finalOutputFilename;
+          savedToBackend = true;
+          exportDownloadUrl = `${BACKEND_URL}/static/exports/${encodeURIComponent(savedExportFilename)}`;
           exportBlobUrl = exportDownloadUrl;
         }
 
@@ -1171,7 +1887,8 @@ export const BatchExportModal = () => {
           exportUrl: exportBlobUrl,
           exportDownloadUrl: exportDownloadUrl,
           exportBlob: exportedBlobData,
-          exportFilename: finalOutputFilename,
+          exportFilename: savedExportFilename,
+          savedToBackend,
           segments: styledSegments
         });
 
@@ -1192,9 +1909,11 @@ export const BatchExportModal = () => {
         }
       }
     }
-
-    setIsProcessing(false);
-    setIsPaused(false);
+    } finally {
+      isProcessingRef.current = false;
+      setIsProcessing(false);
+      setIsPaused(false);
+    }
   };
 
   // Download Individual Video File
@@ -1213,63 +1932,92 @@ export const BatchExportModal = () => {
       }
       const downloadUrl = `${BACKEND_URL}/api/download/${encodeURIComponent(cleanFname)}`;
       const res = await fetch(downloadUrl);
-      if (res.ok) {
-        const blob = await res.blob();
-        const blobUrl = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = cleanFname;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
+      if (!res.ok) {
+        throw new Error(`File "${cleanFname}" is not available on backend disk (${res.status})`);
       }
+      const blob = await res.blob();
+      const blobUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = cleanFname;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => window.URL.revokeObjectURL(blobUrl), 10000);
     } catch (e) {
       console.error('Failed to download video file:', e);
+      const msg = `Could not download video: ${e.message}`;
+      setBatchNotice({ type: 'error', message: msg });
+      if (typeof showStudioToast === 'function') showStudioToast(msg, { type: 'error' });
     }
   };
 
   // Download All as ZIP Archive
   const handleDownloadAllZip = async () => {
-    const completed = queue.filter((i) => i.status === 'completed');
+    const completed = getLiveQueue().filter((i) => i.status === 'completed');
     if (completed.length === 0) return;
 
+    setBatchNotice(null);
     setIsZipping(true);
     try {
-      // Ensure all client-rendered MP4 blobs are stored on backend before requesting batch zip
+      const filenames = [];
+
+      // Ensure all completed exports exist in backend EXPORTS_DIR and collect exact server filenames
       for (const item of completed) {
-        let blobToSave = item.exportBlob;
-        if (!blobToSave && item.exportUrl && item.exportUrl.startsWith('blob:')) {
-          try {
-            const bRes = await fetch(item.exportUrl);
-            if (bRes.ok) {
-              blobToSave = await bRes.blob();
-            }
-          } catch (_) {}
+        let resolvedExportFilename = item.exportFilename || null;
+
+        if (!item.savedToBackend) {
+          let blobToSave = item.exportBlob;
+          if (!blobToSave && item.exportUrl && item.exportUrl.startsWith('blob:')) {
+            try {
+              const bRes = await fetch(item.exportUrl);
+              if (bRes.ok) {
+                blobToSave = await bRes.blob();
+              }
+            } catch (_) {}
+          }
+          if (blobToSave && resolvedExportFilename) {
+            try {
+              const formData = new FormData();
+              formData.append('file', blobToSave, resolvedExportFilename);
+              formData.append('filename', resolvedExportFilename);
+              const saveRes = await fetch(`${BACKEND_URL}/api/batch/save-export`, {
+                method: 'POST',
+                body: formData
+              });
+              if (saveRes.ok) {
+                const saveData = await saveRes.json();
+                if (saveData.filename) {
+                  resolvedExportFilename = saveData.filename;
+                }
+                setQueue((prev) => prev.map((it) => (
+                  it.id === item.id
+                    ? {
+                        ...it,
+                        exportFilename: resolvedExportFilename,
+                        savedToBackend: true,
+                        exportDownloadUrl: saveData.download_url ? `${BACKEND_URL}${saveData.download_url}` : it.exportDownloadUrl
+                      }
+                    : it
+                )));
+              }
+            } catch (_) {}
+          }
         }
-        if (blobToSave && item.exportFilename) {
-          try {
-            const formData = new FormData();
-            formData.append('file', blobToSave, item.exportFilename);
-            formData.append('filename', item.exportFilename);
-            await fetch(`${BACKEND_URL}/api/batch/save-export`, {
-              method: 'POST',
-              body: formData
-            });
-          } catch (_) {}
+
+        if (resolvedExportFilename && !isTempOrGeneratedName(resolvedExportFilename)) {
+          filenames.push(resolvedExportFilename);
+        } else {
+          const candidate = (!isTempOrGeneratedName(item.originalFilename) && item.originalFilename)
+            || (item.file && !isTempOrGeneratedName(item.file.name) && item.file.name)
+            || (item.linkedPath && !isTempOrGeneratedName(item.linkedPath.split(/[/\\]/).pop()) && item.linkedPath.split(/[/\\]/).pop())
+            || (!isTempOrGeneratedName(item.projectTitle) ? item.projectTitle : null)
+            || (!isTempOrGeneratedName(item.name) ? item.name : 'video');
+          let clean = candidate.replace(/\.[^/.]+$/, '').replace(/[/\\?%*:|"<>]/g, '').trim() || 'video';
+          clean = clean.replace(/_captioned$/i, '');
+          filenames.push(`${clean}_captioned.mp4`);
         }
       }
-
-      const filenames = completed.map((i) => {
-        if (i.exportFilename && !isTempOrGeneratedName(i.exportFilename)) return i.exportFilename;
-        const candidate = (!isTempOrGeneratedName(i.originalFilename) && i.originalFilename)
-          || (i.file && !isTempOrGeneratedName(i.file.name) && i.file.name)
-          || (i.linkedPath && !isTempOrGeneratedName(i.linkedPath.split(/[/\\]/).pop()) && i.linkedPath.split(/[/\\]/).pop())
-          || (!isTempOrGeneratedName(i.projectTitle) ? i.projectTitle : null)
-          || (!isTempOrGeneratedName(i.name) ? i.name : 'video');
-        let clean = candidate.replace(/\.[^/.]+$/, '').replace(/[/\\?%*:|"<>]/g, '').trim() || 'video';
-        clean = clean.replace(/_captioned$/i, '');
-        return `${clean}_captioned.mp4`;
-      });
 
       const res = await fetch(`${BACKEND_URL}/api/batch/zip-exports`, {
         method: 'POST',
@@ -1289,28 +2037,33 @@ export const BatchExportModal = () => {
       if (data.zip_filename) {
         const zipDownloadUrl = `${BACKEND_URL}/api/download/${encodeURIComponent(data.zip_filename)}`;
         const zipRes = await fetch(zipDownloadUrl);
-        if (zipRes.ok) {
-          const blob = await zipRes.blob();
-          const blobUrl = window.URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = blobUrl;
-          a.download = data.zip_filename;
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
+        if (!zipRes.ok) {
+          throw new Error(`ZIP download failed with status ${zipRes.status}`);
         }
+        const blob = await zipRes.blob();
+        const blobUrl = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = data.zip_filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => window.URL.revokeObjectURL(blobUrl), 10000);
       }
     } catch (err) {
       console.error('Error generating batch ZIP:', err);
-      alert('Could not download batch ZIP: ' + err.message);
+      const msg = `Could not download batch ZIP: ${err.message}`;
+      setBatchNotice({ type: 'error', message: msg });
+      if (typeof showStudioToast === 'function') showStudioToast(msg, { type: 'error' });
     } finally {
       setIsZipping(false);
     }
   };
 
-  // Open item in Main Editor Studio
+  // Open item in Main Editor Studio (loads original source media, never burned export output)
   const handleOpenInEditor = async (item) => {
     try {
+      const sourceFilename = item.backendFilename || item.videoFilename || item.name;
       if (item.projectId) {
         await loadProject(item.projectId);
       } else {
@@ -1319,9 +2072,9 @@ export const BatchExportModal = () => {
           title: item.projectTitle || item.name.replace(/\.[^/.]+$/, ''),
           linkedPath: item.linkedPath || null,
           videoFile: item.file || null,
-          videoFilename: item.name,
-          videoUrl: item.exportUrl || item.videoUrl || null,
-          presetId: globalSettings.presetId
+          videoFilename: sourceFilename,
+          videoUrl: item.videoUrl || null,
+          presetId: item.presetId || globalSettings.presetId
         });
       }
 
@@ -1335,8 +2088,8 @@ export const BatchExportModal = () => {
       if (item.linkedPath && !useEditorStore.getState().linkedSourcePath) {
         useEditorStore.setState({ linkedSourcePath: item.linkedPath, isMediaLinked: true });
       }
-      if (item.name && !useEditorStore.getState().videoFilename) {
-        useEditorStore.setState({ videoFilename: item.name });
+      if (sourceFilename && !useEditorStore.getState().videoFilename) {
+        useEditorStore.setState({ videoFilename: sourceFilename });
       }
 
       if (item.segments && item.segments.length > 0) {
@@ -1356,8 +2109,9 @@ export const BatchExportModal = () => {
   const totalCount = queue.length;
   const completedCount = queue.filter((i) => i.status === 'completed').length;
   const pendingCount = queue.filter((i) => i.status === 'pending').length;
+  const untranscribedCount = queue.filter((i) => i.status !== 'completed' && (!i.segments || i.segments.length === 0)).length;
   const errorCount = queue.filter((i) => i.status === 'error').length;
-  const activePreset = getPresetById(globalSettings.presetId) || PRESETS[0];
+  const activePreset = getPresetById(globalSettings.presetId, customPresets) || PRESETS[0];
 
   const isSelectedProjectCustom = Boolean(
     selectedItem && 
@@ -1365,7 +2119,7 @@ export const BatchExportModal = () => {
     globalSettings.preserveProjectStyles !== false
   );
   const selectedItemPresetId = selectedItem?.presetId || selectedItem?.style?.presetId || globalSettings.presetId;
-  const effectiveSelectedPreset = getPresetById(selectedItemPresetId) || PRESETS[0];
+  const effectiveSelectedPreset = getPresetById(selectedItemPresetId, customPresets) || PRESETS[0];
   const effectiveSelectedStyle = getEffectiveStyleForItem(selectedItem, globalSettings);
 
   // Filter existing projects for the picker modal
@@ -1461,8 +2215,9 @@ export const BatchExportModal = () => {
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <button
               onClick={() => {
-                if (isProcessing) {
-                  if (confirm('A batch export is currently in progress. Do you want to cancel and exit?')) {
+                if (isProcessing || isTranscribingOnly) {
+                  const actionLabel = isProcessing ? 'batch export' : 'batch transcription';
+                  if (confirm(`A ${actionLabel} is currently in progress. Do you want to cancel and exit?`)) {
                     handleCancelBatch();
                     setBatchModalOpen(false);
                   }
@@ -1615,6 +2370,40 @@ export const BatchExportModal = () => {
                 </button>
               </div>
 
+              {/* AUTO-TRANSCRIBE ON UPLOAD TOGGLE */}
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '6px 10px',
+                  borderRadius: 'var(--radius-md)',
+                  backgroundColor: globalSettings.autoTranscribeOnUpload ? 'rgba(168, 85, 247, 0.1)' : 'var(--bg-panel)',
+                  border: globalSettings.autoTranscribeOnUpload ? '1px solid rgba(168, 85, 247, 0.35)' : '1px solid var(--border-subtle)',
+                  cursor: 'pointer',
+                  userSelect: 'none'
+                }}
+                title="Automatically transcribe newly uploaded or linked videos sequentially so real captions can be previewed before export"
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <Mic size={12} color={globalSettings.autoTranscribeOnUpload ? '#A855F7' : 'var(--text-tertiary)'} />
+                  <div>
+                    <div style={{ fontSize: '11px', fontWeight: '700', color: 'var(--text-primary)' }}>
+                      Auto-Transcribe on Upload
+                    </div>
+                    <div style={{ fontSize: '9.5px', color: 'var(--text-tertiary)' }}>
+                      Transcribe &amp; sync real captions right away for live preview
+                    </div>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(globalSettings.autoTranscribeOnUpload)}
+                  onChange={(e) => setGlobalSettings({ autoTranscribeOnUpload: e.target.checked })}
+                  style={{ accentColor: '#A855F7', width: '14px', height: '14px', cursor: 'pointer' }}
+                />
+              </label>
+
               {/* Hidden File & Folder Inputs */}
               <input
                 ref={fileInputRef}
@@ -1721,6 +2510,38 @@ export const BatchExportModal = () => {
                 )}
               </div>
             </div>
+
+            {batchNotice && (
+              <div
+                style={{
+                  margin: '8px 16px 0',
+                  padding: '8px 10px',
+                  borderRadius: 'var(--radius-md)',
+                  backgroundColor: batchNotice.type === 'error' ? 'rgba(239, 68, 68, 0.12)' : 'rgba(56, 189, 248, 0.12)',
+                  border: batchNotice.type === 'error' ? '1px solid rgba(239, 68, 68, 0.35)' : '1px solid rgba(56, 189, 248, 0.35)',
+                  color: batchNotice.type === 'error' ? '#FCA5A5' : '#BAE6FD',
+                  fontSize: '11px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px'
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                  <AlertCircle size={13} style={{ flexShrink: 0 }} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{batchNotice.message}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBatchNotice(null)}
+                  className="btn-ghost"
+                  style={{ padding: '2px', color: 'inherit', flexShrink: 0 }}
+                  title="Dismiss"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
 
             {/* QUEUE ITEMS SCROLL LIST */}
             <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -1882,7 +2703,15 @@ export const BatchExportModal = () => {
                               }}
                             >
                               <Loader2 size={11} className="spin" />
-                              <span>{item.status === 'transcribing' ? 'Whisper AI' : 'Rendering'}</span>
+                              <span>
+                                {item.status === 'uploading'
+                                  ? 'Uploading'
+                                  : item.status === 'transcribing'
+                                    ? 'Whisper AI'
+                                    : item.status === 'chunking'
+                                      ? 'Chunking'
+                                      : 'Rendering'}
+                              </span>
                             </span>
                           ) : isItemError ? (
                             <span
@@ -1901,6 +2730,21 @@ export const BatchExportModal = () => {
                             >
                               <AlertCircle size={11} />
                               <span>Failed</span>
+                            </span>
+                          ) : (item.segments && item.segments.length > 0) ? (
+                            <span
+                              style={{
+                                fontSize: '10px',
+                                fontWeight: '700',
+                                color: '#38BDF8',
+                                backgroundColor: 'rgba(56, 189, 248, 0.12)',
+                                border: '1px solid rgba(56, 189, 248, 0.3)',
+                                padding: '2px 7px',
+                                borderRadius: '999px'
+                              }}
+                              title={`${item.segments.length} caption blocks ready for live preview & export`}
+                            >
+                              Captioned ({item.segments.length})
                             </span>
                           ) : (
                             <span
@@ -1942,6 +2786,21 @@ export const BatchExportModal = () => {
                               title="Retry processing"
                             >
                               <RotateCcw size={11} />
+                            </button>
+                          )}
+
+                          {!isItemActive && !isItemDone && (!item.segments || item.segments.length === 0) && backendAvailable && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                enqueueImmediateTranscription([item.id]);
+                              }}
+                              className="btn-ghost"
+                              style={{ padding: '4px', borderRadius: '4px', color: '#38BDF8' }}
+                              title="Transcribe this clip now (no export)"
+                            >
+                              <Mic size={12} />
                             </button>
                           )}
 
@@ -2008,7 +2867,9 @@ export const BatchExportModal = () => {
                 backgroundColor: 'var(--bg-panel)',
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'space-between'
+                justifyContent: 'space-between',
+                gap: '8px',
+                flexWrap: 'wrap'
               }}
             >
               <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
@@ -2017,22 +2878,29 @@ export const BatchExportModal = () => {
                     <Loader2 size={12} className="spin" />
                     Processing ({completedCount}/{totalCount})...
                   </span>
+                ) : isTranscribingOnly ? (
+                  <span style={{ display: 'flex', alignItems: 'center', gap: '5px', color: '#38BDF8', fontWeight: '700' }}>
+                    <Loader2 size={12} className="spin" />
+                    Transcribing ({totalCount - untranscribedCount}/{totalCount})...
+                  </span>
                 ) : (
-                  <span>Ready: <strong>{pendingCount}</strong> pending video{pendingCount === 1 ? '' : 's'}</span>
+                  <span>Ready: <strong>{pendingCount}</strong> pending{untranscribedCount > 0 ? ` • ${untranscribedCount} uncaptioned` : ''}</span>
                 )}
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                {isProcessing ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                {isProcessing || isTranscribingOnly ? (
                   <>
-                    <button
-                      onClick={() => setIsPaused(!isPaused)}
-                      className="btn-secondary"
-                      style={{ fontSize: '11px', padding: '6px 12px' }}
-                    >
-                      {isPaused ? <Play size={12} /> : <Pause size={12} />}
-                      <span>{isPaused ? 'Resume' : 'Pause'}</span>
-                    </button>
+                    {isProcessing && (
+                      <button
+                        onClick={() => setIsPaused(!isPaused)}
+                        className="btn-secondary"
+                        style={{ fontSize: '11px', padding: '6px 12px' }}
+                      >
+                        {isPaused ? <Play size={12} /> : <Pause size={12} />}
+                        <span>{isPaused ? 'Resume' : 'Pause'}</span>
+                      </button>
+                    )}
 
                     <button
                       onClick={handleCancelBatch}
@@ -2044,30 +2912,55 @@ export const BatchExportModal = () => {
                     </button>
                   </>
                 ) : (
-                  <button
-                    onClick={startBatchProcessing}
-                    disabled={queue.length === 0 || pendingCount === 0}
-                    style={{
-                      padding: '7px 18px',
-                      fontSize: '12px',
-                      fontWeight: '700',
-                      borderRadius: 'var(--radius-md)',
-                      background: (queue.length === 0 || pendingCount === 0)
-                        ? 'var(--bg-surface-active)'
-                        : 'linear-gradient(135deg, #A855F7 0%, #6366F1 100%)',
-                      color: (queue.length === 0 || pendingCount === 0) ? 'var(--text-tertiary)' : '#FFFFFF',
-                      border: 'none',
-                      cursor: (queue.length === 0 || pendingCount === 0) ? 'not-allowed' : 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                      boxShadow: (queue.length === 0 || pendingCount === 0) ? 'none' : '0 4px 12px rgba(168, 85, 247, 0.35)',
-                      transition: 'all 120ms ease'
-                    }}
-                  >
-                    <Zap size={13} />
-                    <span>Process & Export All ({pendingCount})</span>
-                  </button>
+                  <>
+                    {untranscribedCount > 0 && backendAvailable && (
+                      <button
+                        type="button"
+                        onClick={handleTranscribeAllOnly}
+                        className="btn-secondary"
+                        style={{
+                          padding: '7px 11px',
+                          fontSize: '11px',
+                          fontWeight: '700',
+                          borderColor: 'rgba(56, 189, 248, 0.45)',
+                          backgroundColor: 'rgba(56, 189, 248, 0.1)',
+                          color: '#38BDF8',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '5px'
+                        }}
+                        title="Transcribe all uncaptioned videos now without rendering MP4 exports yet"
+                      >
+                        <Mic size={12} />
+                        <span>Transcribe All ({untranscribedCount})</span>
+                      </button>
+                    )}
+
+                    <button
+                      onClick={startBatchProcessing}
+                      disabled={queue.length === 0 || pendingCount === 0}
+                      style={{
+                        padding: '7px 14px',
+                        fontSize: '11.5px',
+                        fontWeight: '700',
+                        borderRadius: 'var(--radius-md)',
+                        background: (queue.length === 0 || pendingCount === 0)
+                          ? 'var(--bg-surface-active)'
+                          : 'linear-gradient(135deg, #A855F7 0%, #6366F1 100%)',
+                        color: (queue.length === 0 || pendingCount === 0) ? 'var(--text-tertiary)' : '#FFFFFF',
+                        border: 'none',
+                        cursor: (queue.length === 0 || pendingCount === 0) ? 'not-allowed' : 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        boxShadow: (queue.length === 0 || pendingCount === 0) ? 'none' : '0 4px 12px rgba(168, 85, 247, 0.35)',
+                        transition: 'all 120ms ease'
+                      }}
+                    >
+                      <Zap size={13} />
+                      <span>Export All ({pendingCount})</span>
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -2142,39 +3035,52 @@ export const BatchExportModal = () => {
                 <div
                   style={{
                     position: 'relative',
-                    width: '100%',
-                    height: '100%',
+                    aspectRatio: `${previewW} / ${previewH}`,
+                    maxWidth: '100%',
+                    maxHeight: '100%',
+                    width: 'auto',
+                    height: 'auto',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    overflow: 'hidden'
+                    overflow: 'hidden',
+                    backgroundColor: '#000000'
                   }}
                 >
                   {/* HTML5 Video Element */}
                   <video
                     ref={previewVideoRef}
-                    src={selectedItem.videoUrl || (selectedItem.file ? URL.createObjectURL(selectedItem.file) : '')}
+                    src={selectedVideoSrc || undefined}
                     muted={previewMuted}
                     playsInline
                     loop
                     onTimeUpdate={(e) => {
                       setPreviewTime(e.currentTarget.currentTime);
-                      updatePreviewCanvas();
-                    }}
-                    onLoadedMetadata={(e) => {
-                      setPreviewDuration(e.currentTarget.duration || selectedItem.duration || 10);
-                      if (previewCanvasRef.current) {
-                        previewCanvasRef.current.width = e.currentTarget.videoWidth || 1080;
-                        previewCanvasRef.current.height = e.currentTarget.videoHeight || 1920;
+                      if (!isPreviewPlaying) {
                         updatePreviewCanvas();
                       }
+                    }}
+                    onLoadedMetadata={(e) => {
+                      const dur = e.currentTarget.duration || selectedItem.duration || 10;
+                      const vw = e.currentTarget.videoWidth;
+                      const vh = e.currentTarget.videoHeight;
+                      setPreviewDuration(dur);
+                      if (vw > 0 && vh > 0 && (selectedItem.width !== vw || selectedItem.height !== vh || (!selectedItem.duration && dur > 0))) {
+                        const targetId = selectedItem.id;
+                        setQueue((prev) => prev.map((it) => (
+                          it.id === targetId
+                            ? { ...it, width: vw, height: vh, duration: it.duration || dur }
+                            : it
+                        )));
+                      }
+                      requestAnimationFrame(() => updatePreviewCanvas());
                     }}
                     onPlay={() => setIsPreviewPlaying(true)}
                     onPause={() => setIsPreviewPlaying(false)}
                     style={{
-                      maxWidth: '100%',
-                      maxHeight: '100%',
-                      objectFit: 'contain',
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
                       display: 'block'
                     }}
                   />
@@ -2182,13 +3088,13 @@ export const BatchExportModal = () => {
                   {/* Realtime Canvas Subtitle Overlay */}
                   <canvas
                     ref={previewCanvasRef}
-                    width={selectedItem.width || 1080}
-                    height={selectedItem.height || 1920}
+                    width={previewW}
+                    height={previewH}
                     style={{
                       position: 'absolute',
-                      maxWidth: '100%',
-                      maxHeight: '100%',
-                      objectFit: 'contain',
+                      inset: 0,
+                      width: '100%',
+                      height: '100%',
                       pointerEvents: 'none',
                       zIndex: 5
                     }}
@@ -2441,37 +3347,50 @@ export const BatchExportModal = () => {
                       style={{
                         padding: '10px 16px',
                         borderRadius: effectiveSelectedStyle?.borderRadius ? `${effectiveSelectedStyle.borderRadius}px` : '4px',
-                        backgroundColor: effectiveSelectedStyle?.backgroundColor !== 'transparent' ? effectiveSelectedStyle?.backgroundColor : 'transparent',
+                        backgroundColor: (effectiveSelectedStyle?.backgroundEnabled && effectiveSelectedStyle?.backgroundColor && effectiveSelectedStyle.backgroundColor !== 'transparent')
+                          ? colorWithOpacity(effectiveSelectedStyle.backgroundColor, effectiveSelectedStyle.backgroundOpacity ?? 85)
+                          : 'transparent',
+                        border: (effectiveSelectedStyle?.backgroundEnabled && effectiveSelectedStyle?.backgroundBorderEnabled)
+                          ? `1px solid ${effectiveSelectedStyle.backgroundBorderColor || 'rgba(255,255,255,0.18)'}`
+                          : 'none',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
                         gap: '6px',
-                        fontFamily: effectiveSelectedStyle?.fontFamily || 'Montserrat',
+                        fontFamily: `"${effectiveSelectedStyle?.fontFamily || 'Montserrat'}", sans-serif`,
                         fontWeight: effectiveSelectedStyle?.fontWeight || '900',
+                        fontStyle: effectiveSelectedStyle?.fontStyle || 'normal',
                         fontSize: '17px',
                         textTransform: effectiveSelectedStyle?.textTransform || 'uppercase',
                         letterSpacing: `${effectiveSelectedStyle?.letterSpacing || 0}px`,
                         textAlign: effectiveSelectedStyle?.textAlign || 'center',
-                        textShadow: effectiveSelectedStyle?.strokeColor ? `-1.5px -1.5px 0 ${effectiveSelectedStyle.strokeColor}, 1.5px 1.5px 0 ${effectiveSelectedStyle.strokeColor}` : 'none'
+                        textShadow: (effectiveSelectedStyle?.strokeEnabled !== false && effectiveSelectedStyle?.strokeWidth > 0 && effectiveSelectedStyle?.strokeColor)
+                          ? `-1.5px -1.5px 0 ${effectiveSelectedStyle.strokeColor}, 1.5px 1.5px 0 ${effectiveSelectedStyle.strokeColor}`
+                          : (effectiveSelectedStyle?.shadowEnabled !== false)
+                            ? `0 2px ${Math.max(4, Math.round((effectiveSelectedStyle?.shadowBlur || 8) / 2))}px ${effectiveSelectedStyle?.shadowColor || 'rgba(0,0,0,0.5)'}`
+                            : 'none'
                       }}
                     >
-                      <span style={{ color: effectiveSelectedStyle?.primaryColor || '#FFFFFF' }}>
-                        {PREVIEW_SAMPLE_PHRASES[samplePhraseIdx].text.split(' ').slice(0, -1).join(' ') || 'THIS IS'}
+                      <span style={{
+                        color: effectiveSelectedStyle?.primaryColor || '#FFFFFF',
+                        opacity: (effectiveSelectedStyle?.inactiveOpacity ?? 100) / 100
+                      }}>
+                        {PREVIEW_SAMPLE_PHRASES[samplePhraseIdx].text.split(' ').slice(0, -1).join(' ') || 'This is'}
                       </span>
                       <span
                         style={{
-                          color: (effectiveSelectedStyle?.autoEmphasisEnabled !== false)
+                          color: Boolean(effectiveSelectedStyle?.autoEmphasisEnabled)
                             ? (effectiveSelectedStyle?.emphasisColor || '#00FF66')
                             : (effectiveSelectedStyle?.activeHighlightEnabled !== false)
                               ? (effectiveSelectedStyle?.activeColor || '#FFE600')
                               : (effectiveSelectedStyle?.primaryColor || '#FFFFFF'),
-                          transform: 'scale(1.12)',
+                          transform: (effectiveSelectedStyle?.animationType !== 'none' && effectiveSelectedStyle?.animationType !== 'fade') ? 'scale(1.08)' : 'none',
                           display: 'inline-block'
                         }}
                       >
-                        {PREVIEW_SAMPLE_PHRASES[samplePhraseIdx].text.split(' ').slice(-1)[0] || 'INSANE'}
+                        {PREVIEW_SAMPLE_PHRASES[samplePhraseIdx].text.split(' ').slice(-1)[0] || 'effortless'}
                       </span>
-                      {effectiveSelectedStyle?.autoEmojiEnabled !== false && (
+                      {Boolean(effectiveSelectedStyle?.autoEmojiEnabled) && (
                         <span style={{ fontSize: '18px' }}>{PREVIEW_SAMPLE_PHRASES[samplePhraseIdx].emoji || '🚀'}</span>
                       )}
                     </div>
@@ -2482,6 +3401,100 @@ export const BatchExportModal = () => {
                         : 'Applied as default to new video uploads without custom settings'}
                     </div>
                   </div>
+
+                  {/* MY CUSTOM PRESETS GRID */}
+                  {(customPresets || []).length > 0 && (
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                        <label style={{ fontSize: '11px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.5px', color: '#A855F7' }}>
+                          My Custom Presets ({customPresets.length})
+                        </label>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px', marginBottom: '12px' }}>
+                        {customPresets.map((p) => {
+                          const isGlobalDefault = globalSettings.presetId === p.id;
+                          const isThisItemPreset = (selectedItem?.presetId || selectedItem?.style?.presetId) === p.id;
+                          const isSelected = isSelectedProjectCustom ? isThisItemPreset : isGlobalDefault;
+
+                          return (
+                            <div
+                              key={p.id}
+                              onClick={() => {
+                                setGlobalSettings((prev) => ({ ...prev, presetId: p.id }));
+                                if (selectedItem && isSelectedProjectCustom) {
+                                  setQueue((prev) => prev.map((it) => (it.id === selectedItem.id ? {
+                                    ...it,
+                                    presetId: p.id,
+                                    style: sanitizeStyle({ ...p.style }),
+                                    hasCustomStyle: true
+                                  } : it)));
+                                }
+                                if (p.style?.fontFamily) {
+                                  ensureFontLoaded(p.style.fontFamily, p.style.fontWeight || '900', p.style.fontStyle || 'normal')
+                                    .then(() => updatePreviewCanvas())
+                                    .catch(() => updatePreviewCanvas());
+                                } else {
+                                  updatePreviewCanvas();
+                                }
+                              }}
+                              style={{
+                                padding: '8px 10px',
+                                borderRadius: 'var(--radius-md)',
+                                border: isSelected ? '2px solid #A855F7' : '1px solid rgba(168, 85, 247, 0.35)',
+                                backgroundColor: isSelected ? 'rgba(168, 85, 247, 0.12)' : 'var(--bg-surface)',
+                                cursor: 'pointer',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '4px',
+                                transition: 'all 120ms ease'
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px' }}>
+                                <span style={{ fontSize: '11px', fontWeight: '700', color: isSelected ? '#A855F7' : 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  {p.name}
+                                </span>
+                                {isSelected ? <Check size={12} color="#A855F7" /> : (
+                                  <span style={{ fontSize: '8px', fontWeight: '700', color: '#A855F7', backgroundColor: 'rgba(168, 85, 247, 0.14)', padding: '1px 4px', borderRadius: '3px' }}>
+                                    {p.badge || 'CUSTOM'}
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                style={{
+                                  padding: '4px 6px',
+                                  borderRadius: '4px',
+                                  backgroundColor: (p.style?.backgroundEnabled && p.style?.backgroundColor && p.style.backgroundColor !== 'transparent')
+                                    ? colorWithOpacity(p.style.backgroundColor, p.style.backgroundOpacity ?? 85)
+                                    : '#111827',
+                                  border: (p.style?.backgroundEnabled && p.style?.backgroundBorderEnabled)
+                                    ? `1px solid ${p.style.backgroundBorderColor || 'rgba(255,255,255,0.18)'}`
+                                    : 'none',
+                                  fontFamily: `"${p.style?.fontFamily || 'Montserrat'}", sans-serif`,
+                                  fontWeight: p.style?.fontWeight || '800',
+                                  fontStyle: p.style?.fontStyle || 'normal',
+                                  fontSize: '10px',
+                                  textTransform: p.style?.textTransform || 'uppercase',
+                                  textAlign: 'center',
+                                  textShadow: (p.style?.strokeEnabled && p.style?.strokeColor)
+                                    ? `-1px -1px 0 ${p.style.strokeColor}, 1px 1px 0 ${p.style.strokeColor}`
+                                    : (p.style?.shadowEnabled !== false)
+                                      ? `0 1px 3px ${p.style?.shadowColor || 'rgba(0,0,0,0.5)'}`
+                                      : 'none'
+                                }}
+                              >
+                                <span style={{ color: p.style?.primaryColor || '#FFFFFF', opacity: (p.style?.inactiveOpacity ?? 100) / 100 }}>
+                                  Pop{' '}
+                                </span>
+                                <span style={{ color: p.style?.activeHighlightEnabled !== false ? (p.style?.activeColor || '#FFFFFF') : (p.style?.primaryColor || '#FFFFFF') }}>
+                                  Hook
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {/* PRESET CARDS GRID */}
                   <div>
@@ -2506,10 +3519,10 @@ export const BatchExportModal = () => {
                             key={p.id}
                             onClick={() => {
                               setGlobalSettings((prev) => ({ ...prev, presetId: p.id }));
-                              if (selectedItem) {
-                                setQueue((prev) => prev.map(it => it.id === selectedItem.id ? { 
-                                  ...it, 
-                                  presetId: p.id, 
+                              if (selectedItem && isSelectedProjectCustom) {
+                                setQueue((prev) => prev.map(it => it.id === selectedItem.id ? {
+                                  ...it,
+                                  presetId: p.id,
                                   style: sanitizeStyle({ ...p.style }),
                                   hasCustomStyle: true
                                 } : it));
@@ -2540,17 +3553,31 @@ export const BatchExportModal = () => {
                               style={{
                                 padding: '4px 6px',
                                 borderRadius: '4px',
-                                backgroundColor: '#111827',
-                                color: p.style?.activeColor || '#FFFFFF',
+                                backgroundColor: (p.style?.backgroundEnabled && p.style?.backgroundColor && p.style.backgroundColor !== 'transparent')
+                                  ? colorWithOpacity(p.style.backgroundColor, p.style.backgroundOpacity ?? 85)
+                                  : '#111827',
+                                border: (p.style?.backgroundEnabled && p.style?.backgroundBorderEnabled)
+                                  ? `1px solid ${p.style.backgroundBorderColor || 'rgba(255,255,255,0.18)'}`
+                                  : 'none',
                                 fontFamily: p.style?.fontFamily || 'Montserrat',
                                 fontWeight: p.style?.fontWeight || '800',
+                                fontStyle: p.style?.fontStyle || 'normal',
                                 fontSize: '10px',
-                                textTransform: 'uppercase',
+                                textTransform: p.style?.textTransform || 'uppercase',
                                 textAlign: 'center',
-                                textShadow: p.style?.strokeColor ? `-1px -1px 0 ${p.style.strokeColor}, 1px 1px 0 ${p.style.strokeColor}` : 'none'
+                                textShadow: (p.style?.strokeEnabled && p.style?.strokeColor)
+                                  ? `-1px -1px 0 ${p.style.strokeColor}, 1px 1px 0 ${p.style.strokeColor}`
+                                  : (p.style?.shadowEnabled !== false)
+                                    ? `0 1px 3px ${p.style?.shadowColor || 'rgba(0,0,0,0.5)'}`
+                                    : 'none'
                               }}
                             >
-                              POP HOOK
+                              <span style={{ color: p.style?.primaryColor || '#FFFFFF', opacity: (p.style?.inactiveOpacity ?? 100) / 100 }}>
+                                Pop{' '}
+                              </span>
+                              <span style={{ color: p.style?.activeHighlightEnabled !== false ? (p.style?.activeColor || '#FFFFFF') : (p.style?.primaryColor || '#FFFFFF') }}>
+                                Hook
+                              </span>
                             </div>
                           </div>
                         );
@@ -2569,28 +3596,47 @@ export const BatchExportModal = () => {
 
                     {/* Font Family Dropdown */}
                     <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
                         <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)' }}>
                           Font Family Override
                         </label>
-                        {globalSettings.fontFamily && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                           <button
-                            onClick={() => {
-                              setGlobalSettings((prev) => ({ ...prev, fontFamily: null }));
-                              updatePreviewCanvas();
-                            }}
-                            style={{ background: 'none', border: 'none', color: '#A855F7', fontSize: '9px', cursor: 'pointer', padding: 0 }}
+                            type="button"
+                            onClick={() => fetchFontLibrary(true)}
+                            disabled={fontLibraryLoading}
+                            style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', fontSize: '9px', cursor: fontLibraryLoading ? 'wait' : 'pointer', padding: 0, display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                            title="Rescan Adobe Creative Cloud & Windows PC fonts"
                           >
-                            Reset to Preset
+                            <RefreshCw size={9} className={fontLibraryLoading ? 'spin' : ''} />
+                            <span>{fontLibraryLoading ? 'Syncing...' : 'Sync Fonts'}</span>
                           </button>
-                        )}
+                          {globalSettings.fontFamily && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setGlobalSettings((prev) => ({ ...prev, fontFamily: null }));
+                                updatePreviewCanvas();
+                              }}
+                              style={{ background: 'none', border: 'none', color: '#A855F7', fontSize: '9px', cursor: 'pointer', padding: 0 }}
+                            >
+                              Reset to Preset
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <select
                         value={globalSettings.fontFamily || 'default'}
                         onChange={(e) => {
                           const val = e.target.value === 'default' ? null : e.target.value;
                           setGlobalSettings((prev) => ({ ...prev, fontFamily: val }));
-                          updatePreviewCanvas();
+                          if (val) {
+                            ensureFontLoaded(val, globalSettings.fontWeight || '900', 'normal')
+                              .then(() => updatePreviewCanvas())
+                              .catch(() => updatePreviewCanvas());
+                          } else {
+                            updatePreviewCanvas();
+                          }
                         }}
                         style={{
                           width: '100%',
@@ -2603,11 +3649,32 @@ export const BatchExportModal = () => {
                           cursor: 'pointer'
                         }}
                       >
-                        {FONTS.map((f) => (
-                          <option key={f.id} value={f.id}>
-                            {f.name}
-                          </option>
-                        ))}
+                        <option value="default">Default (From Preset)</option>
+                        <optgroup label={`Studio Presets (${batchFontGroups.builtin.length})`}>
+                          {batchFontGroups.builtin.map((f) => (
+                            <option key={`builtin-${f.name}`} value={f.name}>
+                              {f.name} ({f.badge || 'STUDIO'})
+                            </option>
+                          ))}
+                        </optgroup>
+                        {batchFontGroups.adobe_cc.length > 0 && (
+                          <optgroup label={`Adobe Creative Cloud Fonts (${batchFontGroups.adobe_cc.length})`}>
+                            {batchFontGroups.adobe_cc.map((f) => (
+                              <option key={`cc-${f.name}`} value={f.name}>
+                                {f.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {batchFontGroups.pc_system.length > 0 && (
+                          <optgroup label={`Installed PC Fonts (${batchFontGroups.pc_system.length})`}>
+                            {batchFontGroups.pc_system.map((f) => (
+                              <option key={`pc-${f.name}`} value={f.name}>
+                                {f.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
                       </select>
                     </div>
 
@@ -2616,7 +3683,7 @@ export const BatchExportModal = () => {
                       <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)', display: 'block', marginBottom: '4px' }}>
                         Font Weight
                       </label>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '4px' }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '4px' }}>
                         {FONT_WEIGHTS.map((fw) => {
                           const isSelected = globalSettings.fontWeight === fw.value;
                           return (
@@ -2683,16 +3750,29 @@ export const BatchExportModal = () => {
 
                     {/* Text Alignment Row */}
                     <div>
-                      <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)', display: 'block', marginBottom: '4px' }}>
-                        Text Alignment
-                      </label>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                        <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)' }}>
+                          Text Alignment
+                        </label>
+                        {globalSettings.textAlign !== null && (
+                          <button
+                            onClick={() => {
+                              setGlobalSettings((prev) => ({ ...prev, textAlign: null }));
+                              updatePreviewCanvas();
+                            }}
+                            style={{ background: 'none', border: 'none', color: '#A855F7', fontSize: '9px', cursor: 'pointer', padding: 0 }}
+                          >
+                            Reset to Preset
+                          </button>
+                        )}
+                      </div>
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px' }}>
                         {[
                           { id: 'left', label: 'Left', icon: AlignLeft },
                           { id: 'center', label: 'Center', icon: AlignCenter },
                           { id: 'right', label: 'Right', icon: AlignRight }
                         ].map((align) => {
-                          const isSelected = (globalSettings.textAlign || 'center') === align.id;
+                          const isSelected = ((globalSettings.textAlign ?? effectiveSelectedStyle?.textAlign) || 'center') === align.id;
                           const Icon = align.icon;
                           return (
                             <button
@@ -2737,13 +3817,26 @@ export const BatchExportModal = () => {
 
                     {/* Font Scaling Slider */}
                     <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
                         <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)' }}>
                           Font Size Scale
                         </label>
-                        <span style={{ fontSize: '11px', color: '#A855F7', fontWeight: '700' }}>
-                          {Math.round(globalSettings.fontSizeMultiplier * 100)}%
-                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          {Math.abs((globalSettings.fontSizeMultiplier || 1.0) - 1.0) > 0.001 && (
+                            <button
+                              onClick={() => {
+                                setGlobalSettings((prev) => ({ ...prev, fontSizeMultiplier: 1.0 }));
+                                updatePreviewCanvas();
+                              }}
+                              style={{ background: 'none', border: 'none', color: '#A855F7', fontSize: '9px', cursor: 'pointer', padding: 0 }}
+                            >
+                              Reset
+                            </button>
+                          )}
+                          <span style={{ fontSize: '11px', color: '#A855F7', fontWeight: '700' }}>
+                            {Math.round(globalSettings.fontSizeMultiplier * 100)}%
+                          </span>
+                        </div>
                       </div>
                       <input
                         type="range"
@@ -2761,20 +3854,33 @@ export const BatchExportModal = () => {
 
                     {/* Position Y Slider */}
                     <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
                         <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)' }}>
                           Vertical Placement (Y-Position)
                         </label>
-                        <span style={{ fontSize: '11px', color: '#A855F7', fontWeight: '700' }}>
-                          {globalSettings.positionY}%
-                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          {globalSettings.positionY !== null && globalSettings.positionY !== undefined && (
+                            <button
+                              onClick={() => {
+                                setGlobalSettings((prev) => ({ ...prev, positionY: null }));
+                                updatePreviewCanvas();
+                              }}
+                              style={{ background: 'none', border: 'none', color: '#A855F7', fontSize: '9px', cursor: 'pointer', padding: 0 }}
+                            >
+                              Reset
+                            </button>
+                          )}
+                          <span style={{ fontSize: '11px', color: '#A855F7', fontWeight: '700' }}>
+                            {globalSettings.positionY ?? effectiveSelectedStyle?.positionY ?? 74}%
+                          </span>
+                        </div>
                       </div>
                       <input
                         type="range"
                         min="30"
                         max="90"
                         step="1"
-                        value={globalSettings.positionY}
+                        value={globalSettings.positionY ?? effectiveSelectedStyle?.positionY ?? 74}
                         onChange={(e) => {
                           setGlobalSettings((prev) => ({ ...prev, positionY: parseInt(e.target.value, 10) }));
                           updatePreviewCanvas();
@@ -2854,7 +3960,7 @@ export const BatchExportModal = () => {
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                           <input
                             type="checkbox"
-                            checked={globalSettings.activeHighlightEnabled !== false}
+                            checked={(globalSettings.activeHighlightEnabled ?? effectiveSelectedStyle?.activeHighlightEnabled) !== false}
                             onChange={(e) => {
                               setGlobalSettings((prev) => ({ ...prev, activeHighlightEnabled: e.target.checked }));
                               updatePreviewCanvas();
@@ -2866,10 +3972,10 @@ export const BatchExportModal = () => {
                             Active Spoken Word Highlight
                           </label>
                         </div>
-                        {globalSettings.activeColor && (
+                        {(globalSettings.activeColor || globalSettings.activeHighlightEnabled !== null) && (
                           <button
                             onClick={() => {
-                              setGlobalSettings((prev) => ({ ...prev, activeColor: null }));
+                              setGlobalSettings((prev) => ({ ...prev, activeColor: null, activeHighlightEnabled: null }));
                               updatePreviewCanvas();
                             }}
                             style={{ background: 'none', border: 'none', color: '#A855F7', fontSize: '9px', cursor: 'pointer', padding: 0 }}
@@ -2878,23 +3984,23 @@ export const BatchExportModal = () => {
                           </button>
                         )}
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', opacity: globalSettings.activeHighlightEnabled !== false ? 1 : 0.5 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', opacity: (globalSettings.activeHighlightEnabled ?? effectiveSelectedStyle?.activeHighlightEnabled) !== false ? 1 : 0.5 }}>
                         <input
                           type="color"
-                          disabled={globalSettings.activeHighlightEnabled === false}
+                          disabled={(globalSettings.activeHighlightEnabled ?? effectiveSelectedStyle?.activeHighlightEnabled) === false}
                           value={globalSettings.activeColor || effectiveSelectedStyle?.activeColor || '#FFE600'}
                           onChange={(e) => {
                             setGlobalSettings((prev) => ({ ...prev, activeColor: e.target.value }));
                             updatePreviewCanvas();
                           }}
-                          style={{ width: '28px', height: '28px', border: 'none', borderRadius: '4px', cursor: globalSettings.activeHighlightEnabled === false ? 'not-allowed' : 'pointer', background: 'none' }}
+                          style={{ width: '28px', height: '28px', border: 'none', borderRadius: '4px', cursor: (globalSettings.activeHighlightEnabled ?? effectiveSelectedStyle?.activeHighlightEnabled) === false ? 'not-allowed' : 'pointer', background: 'none' }}
                         />
                         <div style={{ display: 'flex', gap: '3px', flexWrap: 'wrap', flex: 1 }}>
                           {QUICK_COLORS.map((col) => (
                             <div
                               key={col}
                               onClick={() => {
-                                if (globalSettings.activeHighlightEnabled === false) return;
+                                if ((globalSettings.activeHighlightEnabled ?? effectiveSelectedStyle?.activeHighlightEnabled) === false) return;
                                 setGlobalSettings((prev) => ({ ...prev, activeColor: col }));
                                 updatePreviewCanvas();
                               }}
@@ -2903,7 +4009,7 @@ export const BatchExportModal = () => {
                                 height: '18px',
                                 borderRadius: '3px',
                                 backgroundColor: col,
-                                cursor: globalSettings.activeHighlightEnabled === false ? 'not-allowed' : 'pointer',
+                                cursor: (globalSettings.activeHighlightEnabled ?? effectiveSelectedStyle?.activeHighlightEnabled) === false ? 'not-allowed' : 'pointer',
                                 border: (globalSettings.activeColor || effectiveSelectedStyle?.activeColor) === col ? '2px solid #A855F7' : '1px solid rgba(255,255,255,0.2)'
                               }}
                             />
@@ -2912,22 +4018,78 @@ export const BatchExportModal = () => {
                       </div>
                     </div>
 
+                    {/* Inactive Word Opacity (Luxury Fade) */}
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                        <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)' }}>
+                          Inactive Word Opacity
+                        </label>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          {globalSettings.inactiveOpacity !== null && globalSettings.inactiveOpacity !== undefined && (
+                            <button
+                              onClick={() => {
+                                setGlobalSettings((prev) => ({ ...prev, inactiveOpacity: null }));
+                                updatePreviewCanvas();
+                              }}
+                              style={{ background: 'none', border: 'none', color: '#A855F7', fontSize: '9px', cursor: 'pointer', padding: 0 }}
+                            >
+                              Reset
+                            </button>
+                          )}
+                          <span style={{ fontSize: '11px', color: '#A855F7', fontWeight: '700' }}>
+                            {globalSettings.inactiveOpacity !== null && globalSettings.inactiveOpacity !== undefined
+                              ? `${globalSettings.inactiveOpacity}%`
+                              : `Default (${effectiveSelectedStyle?.inactiveOpacity ?? 100}%)`}
+                          </span>
+                        </div>
+                      </div>
+                      <input
+                        type="range"
+                        min="15"
+                        max="100"
+                        step="1"
+                        value={globalSettings.inactiveOpacity ?? effectiveSelectedStyle?.inactiveOpacity ?? 100}
+                        onChange={(e) => {
+                          setGlobalSettings((prev) => ({ ...prev, inactiveOpacity: parseInt(e.target.value, 10) }));
+                          updatePreviewCanvas();
+                        }}
+                        style={{ width: '100%', accentColor: '#A855F7' }}
+                      />
+                    </div>
+
                     {/* Stroke / Outline Width & Color */}
                     <div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
                         <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)' }}>
                           Outline / Stroke Width
                         </label>
-                        <span style={{ fontSize: '11px', color: '#A855F7', fontWeight: '700' }}>
-                          {globalSettings.strokeWidth !== null ? `${globalSettings.strokeWidth}px` : `Default (${effectiveSelectedStyle?.strokeWidth || 6}px)`}
-                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          {globalSettings.strokeWidth !== null && globalSettings.strokeWidth !== undefined && (
+                            <button
+                              onClick={() => {
+                                setGlobalSettings((prev) => ({ ...prev, strokeWidth: null }));
+                                updatePreviewCanvas();
+                              }}
+                              style={{ background: 'none', border: 'none', color: '#A855F7', fontSize: '9px', cursor: 'pointer', padding: 0 }}
+                            >
+                              Reset
+                            </button>
+                          )}
+                          <span style={{ fontSize: '11px', color: '#A855F7', fontWeight: '700' }}>
+                            {globalSettings.strokeWidth !== null
+                              ? `${globalSettings.strokeWidth}px`
+                              : `Default (${effectiveSelectedStyle?.strokeEnabled !== false ? (effectiveSelectedStyle?.strokeWidth ?? 5) : 0}px)`}
+                          </span>
+                        </div>
                       </div>
                       <input
                         type="range"
                         min="0"
                         max="14"
                         step="1"
-                        value={globalSettings.strokeWidth !== null ? globalSettings.strokeWidth : (effectiveSelectedStyle?.strokeWidth || 6)}
+                        value={globalSettings.strokeWidth !== null
+                          ? globalSettings.strokeWidth
+                          : (effectiveSelectedStyle?.strokeEnabled !== false ? (effectiveSelectedStyle?.strokeWidth ?? 5) : 0)}
                         onChange={(e) => {
                           setGlobalSettings((prev) => ({ ...prev, strokeWidth: parseInt(e.target.value, 10) }));
                           updatePreviewCanvas();
@@ -2969,9 +4131,22 @@ export const BatchExportModal = () => {
 
                     {/* Background Box / Pill */}
                     <div>
-                      <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)', display: 'block', marginBottom: '4px' }}>
-                        Background Pill Box
-                      </label>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                        <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)' }}>
+                          Background Pill Box
+                        </label>
+                        {globalSettings.backgroundColor !== null && (
+                          <button
+                            onClick={() => {
+                              setGlobalSettings((prev) => ({ ...prev, backgroundColor: null }));
+                              updatePreviewCanvas();
+                            }}
+                            style={{ background: 'none', border: 'none', color: '#A855F7', fontSize: '9px', cursor: 'pointer', padding: 0 }}
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '4px' }}>
                         {BACKGROUND_BOX_PRESETS.map((bg) => {
                           const isSelected = globalSettings.backgroundColor === bg.value;
@@ -3216,6 +4391,16 @@ export const BatchExportModal = () => {
                       />
                       <span>Remove Punctuation Marks</span>
                     </label>
+
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '11px', color: 'var(--text-primary)' }}>
+                      <input
+                        type="checkbox"
+                        checked={globalSettings.applyCleanupRules !== false}
+                        onChange={(e) => setGlobalSettings((prev) => ({ ...prev, applyCleanupRules: e.target.checked }))}
+                        style={{ accentColor: '#A855F7', width: '14px', height: '14px' }}
+                      />
+                      <span>Apply Saved Transcript Cleanup Rules ({(cleanupRules || []).filter((r) => r.enabled).length} active)</span>
+                    </label>
                   </div>
                 </>
               )}
@@ -3230,6 +4415,29 @@ export const BatchExportModal = () => {
                     </label>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                       <div
+                        onClick={() => setGlobalSettings((prev) => ({ ...prev, engineType: 'hybrid' }))}
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 'var(--radius-md)',
+                          border: globalSettings.engineType === 'hybrid' ? '2px solid #A855F7' : '1px solid var(--border-subtle)',
+                          backgroundColor: globalSettings.engineType === 'hybrid' ? 'rgba(168, 85, 247, 0.08)' : 'var(--bg-surface)',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <span style={{ fontSize: '11px', fontWeight: '700', color: globalSettings.engineType === 'hybrid' ? '#A855F7' : 'var(--text-primary)' }}>
+                            ✨ Hybrid Studio (Canvas 2D Alpha + NVENC)
+                          </span>
+                          <span style={{ fontSize: '9px', fontWeight: '700', color: '#10B981', backgroundColor: 'rgba(16, 185, 129, 0.1)', padding: '1px 5px', borderRadius: '4px' }}>
+                            RECOMMENDED
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '10px', color: 'var(--text-tertiary)', marginTop: '2px' }}>
+                          100% preview design parity (Adobe CC fonts, pills, emojis) + untouched native video color via FFmpeg NVENC
+                        </div>
+                      </div>
+
+                      <div
                         onClick={() => setGlobalSettings((prev) => ({ ...prev, engineType: 'client_canvas' }))}
                         style={{
                           padding: '8px 10px',
@@ -3241,14 +4449,11 @@ export const BatchExportModal = () => {
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                           <span style={{ fontSize: '11px', fontWeight: '700', color: globalSettings.engineType === 'client_canvas' ? '#A855F7' : 'var(--text-primary)' }}>
-                            🚀 Client Canvas (100% DOM Parity)
-                          </span>
-                          <span style={{ fontSize: '9px', fontWeight: '700', color: '#10B981', backgroundColor: 'rgba(16, 185, 129, 0.1)', padding: '1px 5px', borderRadius: '4px' }}>
-                            RECOMMENDED
+                            🚀 Client Canvas (Browser WebCodecs)
                           </span>
                         </div>
                         <div style={{ fontSize: '10px', color: 'var(--text-tertiary)', marginTop: '2px' }}>
-                          Exact 1:1 Canvas 2D frame composition & audio sync in browser
+                          Exact 1:1 Canvas 2D frame composition & audio sync 100% in browser
                         </div>
                       </div>
 

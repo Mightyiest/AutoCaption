@@ -13,7 +13,10 @@ import {
   FileAudio,
   AlertCircle
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
+import { isTimelineEdited, projectSourceSegmentsToTimeline } from '../engine/clipTimeline';
+import { applyCleanupRulesToSegments } from '../engine/cleanupRules';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
 
@@ -49,8 +52,37 @@ export const TranscribeModal = () => {
     updateStyle,
     removePunctuation,
     setRemovePunctuation,
-    linkedSourcePath
-  } = useEditorStore();
+    linkedSourcePath,
+    cleanupRules,
+    autoApplyCleanupRules,
+    setAutoApplyCleanupRules
+  } = useEditorStore(useShallow((s) => ({
+    isTranscribeModalOpen: s.isTranscribeModalOpen,
+    setTranscribeModalOpen: s.setTranscribeModalOpen,
+    setSettingsModalOpen: s.setSettingsModalOpen,
+    videoFile: s.videoFile,
+    videoFilename: s.videoFilename,
+    videoUrl: s.videoUrl,
+    duration: s.duration,
+    selectedModel: s.selectedModel,
+    setSelectedModel: s.setSelectedModel,
+    modelsData: s.modelsData,
+    fetchModelsStatus: s.fetchModelsStatus,
+    ensureModelDownloaded: s.ensureModelDownloaded,
+    setSegments: s.setSegments,
+    isTranscribing: s.isTranscribing,
+    setIsTranscribing: s.setIsTranscribing,
+    transcribeProgress: s.transcribeProgress,
+    backendAvailable: s.backendAvailable,
+    style: s.style,
+    updateStyle: s.updateStyle,
+    removePunctuation: s.removePunctuation,
+    setRemovePunctuation: s.setRemovePunctuation,
+    linkedSourcePath: s.linkedSourcePath,
+    cleanupRules: s.cleanupRules,
+    autoApplyCleanupRules: s.autoApplyCleanupRules,
+    setAutoApplyCleanupRules: s.setAutoApplyCleanupRules
+  })));
 
   const [language, setLanguage] = useState('auto');
   const [wordsPerChunk, setWordsPerChunk] = useState(style.maxWordsPerSegment || 3);
@@ -163,12 +195,25 @@ export const TranscribeModal = () => {
           const err = await res.json().catch(() => ({}));
           throw new Error(err.detail || 'Transcription failed on server');
         }
+        resultData = await res.json();
       } else {
         throw new Error('Backend server is offline. Please run the local FastAPI service.');
       }
 
       if (resultData && resultData.segments) {
-        setSegments(resultData.segments);
+        const st = useEditorStore.getState();
+        if (resultData.duration > 0 && !(st.sourceDuration > 0)) {
+          st.setSourceDuration(resultData.duration);
+        }
+        const latestState = useEditorStore.getState();
+        let finalSegments = isTimelineEdited(latestState.videoClips, latestState.sourceDuration || resultData.duration)
+          ? projectSourceSegmentsToTimeline(resultData.segments, latestState.videoClips)
+          : resultData.segments;
+        const activeCleanupRules = (latestState.cleanupRules || []).filter((r) => r.enabled);
+        if (autoApplyCleanupRules && activeCleanupRules.length > 0) {
+          finalSegments = applyCleanupRulesToSegments(finalSegments, activeCleanupRules).segments;
+        }
+        setSegments(finalSegments);
         setTranscribeModalOpen(false);
       }
     } catch (err) {
@@ -419,6 +464,37 @@ export const TranscribeModal = () => {
               }}
             />
           </div>
+
+          {/* Apply Saved Cleanup Rules Option */}
+          {(cleanupRules || []).filter((r) => r.enabled).length > 0 && (
+            <label style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '9px 14px',
+              background: autoApplyCleanupRules ? 'rgba(168, 85, 247, 0.08)' : 'rgba(255, 255, 255, 0.03)',
+              borderRadius: 'var(--radius-lg)',
+              border: autoApplyCleanupRules ? '1px solid rgba(168, 85, 247, 0.35)' : '1px solid var(--border-subtle)',
+              cursor: isTranscribing ? 'default' : 'pointer',
+              userSelect: 'none'
+            }}>
+              <div>
+                <div style={{ fontSize: '11.5px', fontWeight: '600', color: 'var(--text-primary)' }}>
+                  Apply Saved Cleanup Rules ({(cleanupRules || []).filter((r) => r.enabled).length} active)
+                </div>
+                <div style={{ fontSize: '10px', color: 'var(--text-tertiary)' }}>
+                  Auto-remove blocklist words &amp; apply saved replacements after transcription
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={Boolean(autoApplyCleanupRules)}
+                disabled={isTranscribing}
+                onChange={(e) => setAutoApplyCleanupRules(e.target.checked)}
+                style={{ width: '16px', height: '16px', accentColor: '#A855F7', cursor: 'pointer' }}
+              />
+            </label>
+          )}
 
           {/* Error Message */}
           {errorMsg && (

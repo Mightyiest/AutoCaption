@@ -1,4 +1,5 @@
 import React, { useRef, useEffect, useCallback } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 
 export const TimelineMinimap = ({
@@ -10,12 +11,15 @@ export const TimelineMinimap = ({
 }) => {
   const minimapRef = useRef(null);
   const canvasRef = useRef(null);
+  const playheadRef = useRef(null);
 
   const {
     audioPeaks,
-    segments,
-    currentTime
-  } = useEditorStore();
+    segments
+  } = useEditorStore(useShallow((s) => ({
+    audioPeaks: s.audioPeaks,
+    segments: s.segments
+  })));
 
   const [scrollInfo, setScrollInfo] = React.useState({ scrollLeft: 0, clientWidth: 800 });
 
@@ -91,17 +95,27 @@ export const TimelineMinimap = ({
       ctx.fillRect(startX, 2, blockW, 3);
     }
 
-    // 3. Draw mini current playhead line
-    const playheadX = (currentTime / safeDuration) * width;
-    ctx.fillStyle = '#2997ff';
-    ctx.fillRect(playheadX - 1, 0, 2, height);
-
     ctx.restore();
-  }, [safeDuration, audioPeaks, segments, currentTime]);
+  }, [safeDuration, audioPeaks, segments]);
 
   useEffect(() => {
     drawMinimap();
   }, [drawMinimap]);
+
+  // Update playhead DOM indicator at 60fps without redrawing the entire minimap canvas
+  useEffect(() => {
+    const syncPlayhead = (t) => {
+      if (!playheadRef.current) return;
+      const pct = Math.max(0, Math.min(100, (t / safeDuration) * 100));
+      playheadRef.current.style.left = `calc(${pct}% - 1px)`;
+    };
+    syncPlayhead(useEditorStore.getState().currentTime);
+    return useEditorStore.subscribe((next, prev) => {
+      if (next.currentTime !== prev.currentTime) {
+        syncPlayhead(next.currentTime);
+      }
+    });
+  }, [safeDuration]);
 
   // Calculate visible time window in main scroll view
   const visibleStartTime = Math.max(0, (scrollInfo.scrollLeft - trackPadding) / pps);
@@ -167,6 +181,20 @@ export const TimelineMinimap = ({
           width: '100%',
           height: '100%',
           display: 'block',
+          pointerEvents: 'none'
+        }}
+      />
+
+      {/* 60fps Playhead Line */}
+      <div
+        ref={playheadRef}
+        style={{
+          position: 'absolute',
+          top: 0,
+          bottom: 0,
+          left: '-1px',
+          width: '2px',
+          background: '#2997ff',
           pointerEvents: 'none'
         }}
       />

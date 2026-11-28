@@ -35,23 +35,40 @@ export function useGlobalShortcuts() {
         if (store.isHelpModalOpen) store.setHelpModalOpen(false);
         if (store.pendingImportFile) store.setPendingImportFile(null);
         if (store.isUploadModalOpen) store.setUploadModalOpen(false);
+        if (store.isTranscribeModalOpen) store.setTranscribeModalOpen(false);
         if (store.isExportModalOpen) store.setExportModalOpen(false);
         if (store.isBatchModalOpen) store.setBatchModalOpen(false);
         if (store.isSettingsModalOpen) store.setSettingsModalOpen(false);
         if (store.isKeywordLibraryModalOpen) store.setKeywordLibraryModalOpen(false);
+        if (store.isVocalExtractorOpen) store.setVocalExtractorOpen(false);
+        if (store.isUpscaleModalOpen) store.setUpscaleModalOpen(false);
         store.setSelectedSegmentId(null);
+        store.setSelectedClipId(null);
         return;
       }
 
+      const anyModalOpen = Boolean(
+        store.pendingImportFile ||
+        store.isUploadModalOpen ||
+        store.isTranscribeModalOpen ||
+        store.isExportModalOpen ||
+        store.isBatchModalOpen ||
+        store.isSettingsModalOpen ||
+        store.isHelpModalOpen ||
+        store.isKeywordLibraryModalOpen ||
+        store.isVocalExtractorOpen ||
+        store.isUpscaleModalOpen
+      );
+
       // Help Shortcut (? or F1)
-      if (!isTextInput && (e.key === '?' || e.key === 'F1')) {
+      if (!isTextInput && !anyModalOpen && (e.key === '?' || e.key === 'F1')) {
         e.preventDefault();
         store.setHelpModalOpen(!store.isHelpModalOpen);
         return;
       }
 
-      // If user is actively typing in a text field, let standard typing and native undo through
-      if (isTextInput) return;
+      // If user is actively typing, a modal is open, or we are outside the editor view, ignore editor hotkeys
+      if (isTextInput || anyModalOpen || store.currentView !== 'editor') return;
 
       // 1. Universal Undo / Redo
       if ((e.ctrlKey || e.metaKey)) {
@@ -83,22 +100,51 @@ export function useGlobalShortcuts() {
         return;
       }
 
-      // 3. Split at Playhead (S)
+      // 3. Context-aware Split at Playhead (S)
       if (!isModifier && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        const activeSeg = store.segments.find(s => store.currentTime >= s.start && store.currentTime <= s.end);
-        const targetId = store.selectedSegmentId || (activeSeg ? activeSeg.id : null);
-        if (targetId) {
-          store.splitSegmentAtPlayhead(targetId);
+        if (store.selectedSegmentId) {
+          store.splitSegmentAtPlayhead(store.selectedSegmentId);
+        } else if (store.selectedClipId) {
+          store.splitClipAtPlayhead(store.selectedClipId);
+        } else if ((store.videoClips || []).length > 0 && (store.videoUrl || store.videoFile)) {
+          store.splitClipAtPlayhead();
+        } else {
+          const activeSeg = store.segments.find(s => store.currentTime >= s.start && store.currentTime <= s.end);
+          if (activeSeg) {
+            store.splitSegmentAtPlayhead(activeSeg.id);
+          }
         }
         return;
       }
 
-      // 4. Delete Selected Caption Block (Delete or Backspace)
+      // 3b. Split Video Clip at Playhead (B or Ctrl/Cmd+B)
+      if ((!isModifier && e.key.toLowerCase() === 'b') || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b')) {
+        e.preventDefault();
+        store.splitClipAtPlayhead(store.selectedClipId || null);
+        return;
+      }
+
+      // 3c. Trim Active Video Clip In ([) or Out (]) to Playhead
+      if (!isModifier && e.key === '[') {
+        e.preventDefault();
+        store.trimActiveClipToPlayhead('start');
+        return;
+      }
+      if (!isModifier && e.key === ']') {
+        e.preventDefault();
+        store.trimActiveClipToPlayhead('end');
+        return;
+      }
+
+      // 4. Context-aware Delete Selected Caption Block or Ripple-Delete Video Clip (Delete or Backspace)
       if (!isModifier && (e.key === 'Delete' || e.key === 'Backspace')) {
         if (store.selectedSegmentId) {
           e.preventDefault();
           store.deleteSegment(store.selectedSegmentId);
+        } else if (store.selectedClipId) {
+          e.preventDefault();
+          store.deleteClip(store.selectedClipId);
         }
         return;
       }
@@ -185,7 +231,7 @@ export function useGlobalShortcuts() {
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, []);
 }

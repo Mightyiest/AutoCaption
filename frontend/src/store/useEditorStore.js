@@ -1,15 +1,95 @@
 import { create } from 'zustand';
-import { PRESETS, sanitizeStyle, getPresetById } from '../engine/presets';
+import { PRESETS, sanitizeStyle, getPresetById, registerCustomPresets, normalizeCustomPreset } from '../engine/presets';
+import { applyCleanupRulesToSegments, normalizeCleanupRule } from '../engine/cleanupRules';
 import { extractAudioPeaks } from '../engine/audioWaveformExtractor';
 import { extractAllWords, chunkWordsIntoSegments, stripPunctuationFromSegments } from '../engine/wordChunker';
 import { autoAssignEmojis, detectEmojiForWord } from '../engine/emojiEngine';
 import { autoApplyEmphasis, isPowerKeyword } from '../engine/emphasisEngine';
-import { detectNativeVideoFps } from '../engine/videoSourceCache';
+import { detectNativeVideoFps, videoSourceCache } from '../engine/videoSourceCache';
 import { browseLocalFile, linkLocalPath, getStreamUrl, checkMediaStatus, isTempOrGeneratedName, isUuid } from '../engine/mediaLinker';
 import { getAllProjects, getProjectById, saveProject, deleteProject as dbDeleteProject, INITIAL_SHOWCASE_PROJECTS } from '../engine/projectStorage';
+import { BUILT_IN_FONTS, ensureFontLoaded, registerSystemFontLibrary } from '../engine/fontLoader';
+import {
+  createDefaultVideoClips,
+  normalizeVideoClips,
+  getEditedDuration,
+  isTimelineEdited,
+  timelineToSourceTime,
+  applyClipSourceTrim,
+  splitVideoClipAtTime,
+  deleteVideoClip,
+  unprojectTimelineSegmentsToSource
+} from '../engine/clipTimeline';
+
+let _autoSaveTimer = null;
+let _waveformReqId = 0;
+let _waveformAbortController = null;
+let _importReqId = 0;
+const _modelPollTimers = new Map();
+let _depTaskPollTimer = null;
+
+function safeRevokeBlobUrl(url) {
+  if (url && typeof url === 'string' && url.startsWith('blob:')) {
+    try { URL.revokeObjectURL(url); } catch (_) {}
+  }
+}
 
 const STORAGE_KEY_KEYWORD_RULES = 'autocaption_custom_keyword_rules';
+const STORAGE_KEY_CUSTOM_PRESETS = 'autocaption_custom_presets_cache';
+const STORAGE_KEY_CLEANUP_RULES = 'autocaption_cleanup_rules_cache';
 const STORAGE_KEY_THEME = 'autocaption_theme';
+
+function loadCachedCustomPresets() {
+  try {
+    if (typeof window === 'undefined') return [];
+    const saved = localStorage.getItem(STORAGE_KEY_CUSTOM_PRESETS);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) {
+        return registerCustomPresets(parsed);
+      }
+    }
+  } catch (e) {
+    console.warn('Failed to load cached custom presets:', e);
+  }
+  return [];
+}
+
+function saveCachedCustomPresets(list) {
+  try {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem(STORAGE_KEY_CUSTOM_PRESETS, JSON.stringify(list || []));
+    }
+  } catch (e) {
+    console.warn('Failed to cache custom presets:', e);
+  }
+}
+
+function loadCachedCleanupRules() {
+  try {
+    if (typeof window === 'undefined') return [];
+    const saved = localStorage.getItem(STORAGE_KEY_CLEANUP_RULES);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) {
+        return parsed.map(normalizeCleanupRule).filter(Boolean);
+      }
+    }
+  } catch (e) {
+    console.warn('Failed to load cached cleanup rules:', e);
+  }
+  return [];
+}
+
+function saveCachedCleanupRules(rules) {
+  try {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem(STORAGE_KEY_CLEANUP_RULES, JSON.stringify(rules || []));
+    }
+  } catch (e) {
+    console.warn('Failed to cache cleanup rules:', e);
+  }
+}
 
 const initialTheme = (typeof window !== 'undefined' && localStorage.getItem(STORAGE_KEY_THEME)) || 'light';
 if (typeof document !== 'undefined') {
@@ -325,6 +405,10 @@ export const useEditorStore = create((set, get) => ({
     }
   },
   duration: 0.0,
+  sourceDuration: 0.0,
+  videoClips: [],
+  selectedClipId: null,
+  linkCaptionsToVideo: true,
   currentTime: 0.0,
   seekRequestTime: null,
   isPlaying: false,
@@ -360,6 +444,380 @@ export const useEditorStore = create((set, get) => ({
   style: { ...DEFAULT_PRESET.style },
   activePresetId: DEFAULT_PRESET.id,
 
+  // Custom Presets (Disk-backed via /api/presets)
+  customPresets: loadCachedCustomPresets(),
+  customPresetsLoading: false,
+  fetchCustomPresets: async () => {
+    set({ customPresetsLoading: true });
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/presets');
+      if (res.ok) {
+        const data = await res.json();
+        const customList = registerCustomPresets(data.custom || []);
+        saveCachedCustomPresets(customList);
+        set({ customPresets: customList });
+        return { success: true, custom: customList };
+      }
+    } catch (err) {
+      console.warn('Failed to fetch custom presets:', err);
+    } finally {
+      set({ customPresetsLoading: false });
+    }
+    return { success: false, custom: get().customPresets };
+  },
+  saveCurrentStyleAsPreset: async ({ name, description = '', badge = 'CUSTOM', styleOverride = null } = {}) => {
+    const cleanName = String(name || '').trim();
+    if (!cleanName) return { success: false, error: 'Preset name is required' };
+    const styleToSave = sanitizeStyle(styleOverride || get().style);
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/presets/custom', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: cleanName,
+          description: String(description || '').trim(),
+          badge: String(badge || 'CUSTOM').trim().toUpperCase() || 'CUSTOM',
+          style: styleToSave
+        })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const customList = registerCustomPresets(data.custom || [data.preset, ...(get().customPresets || [])]);
+        saveCachedCustomPresets(customList);
+        set({ customPresets: customList, activePresetId: data.preset?.id || get().activePresetId });
+        get().triggerAutoSave();
+        if (typeof get().showStudioToast === 'function') {
+          get().showStudioToast(`Saved preset "${cleanName}"`, { type: 'success' });
+        }
+        return { success: true, preset: data.preset };
+      }
+      const errData = await res.json().catch(() => ({}));
+      const errMsg = errData.detail || `Failed to save custom preset (HTTP ${res.status})`;
+      if (typeof get().showStudioToast === 'function') {
+        get().showStudioToast(errMsg, { type: 'error' });
+      }
+      return { success: false, error: errMsg };
+    } catch (err) {
+      // Offline fallback to localStorage cache (network error only)
+      const localPreset = normalizeCustomPreset({
+        id: `custom_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'style'}_${Date.now().toString(36)}`,
+        name: cleanName,
+        description: String(description || '').trim(),
+        badge: String(badge || 'CUSTOM').trim().toUpperCase() || 'CUSTOM',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        style: styleToSave
+      });
+      const updated = registerCustomPresets([localPreset, ...(get().customPresets || [])]);
+      saveCachedCustomPresets(updated);
+      set({ customPresets: updated, activePresetId: localPreset.id });
+      get().triggerAutoSave();
+      if (typeof get().showStudioToast === 'function') {
+        get().showStudioToast(`Saved preset "${cleanName}" locally (backend offline)`, { type: 'warning' });
+      }
+      return { success: true, preset: localPreset, offline: true, error: err.message };
+    }
+  },
+  updateCustomPreset: async (presetId, { name, description, badge, style } = {}) => {
+    if (!presetId) return { success: false, error: 'Preset ID required' };
+    const payload = {};
+    if (name !== undefined) payload.name = String(name).trim();
+    if (description !== undefined) payload.description = String(description).trim();
+    if (badge !== undefined) payload.badge = String(badge).trim().toUpperCase() || 'CUSTOM';
+    if (style !== undefined) payload.style = sanitizeStyle(style);
+    try {
+      const res = await fetch(`http://127.0.0.1:8000/api/presets/custom/${encodeURIComponent(presetId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const customList = registerCustomPresets(data.custom || []);
+        saveCachedCustomPresets(customList);
+        set({ customPresets: customList });
+        if (typeof get().showStudioToast === 'function') {
+          get().showStudioToast(`Updated preset "${data.preset?.name || presetId}"`, { type: 'success' });
+        }
+        return { success: true, preset: data.preset };
+      }
+      const errData = await res.json().catch(() => ({}));
+      const errMsg = errData.detail || `Failed to update custom preset (HTTP ${res.status})`;
+      if (typeof get().showStudioToast === 'function') {
+        get().showStudioToast(errMsg, { type: 'error' });
+      }
+      return { success: false, error: errMsg };
+    } catch (err) {
+      const updatedList = registerCustomPresets((get().customPresets || []).map((p) => {
+        if (p.id !== presetId) return p;
+        return {
+          ...p,
+          ...payload,
+          updatedAt: new Date().toISOString()
+        };
+      }));
+      saveCachedCustomPresets(updatedList);
+      set({ customPresets: updatedList });
+      return { success: true, offline: true, error: err.message };
+    }
+  },
+  duplicateCustomPreset: async (sourcePresetId, newName = null) => {
+    if (!sourcePresetId) return { success: false, error: 'Preset ID required' };
+    try {
+      const res = await fetch(`http://127.0.0.1:8000/api/presets/${encodeURIComponent(sourcePresetId)}/duplicate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newName ? { name: newName } : {})
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const customList = registerCustomPresets(data.custom || []);
+        saveCachedCustomPresets(customList);
+        set({ customPresets: customList });
+        if (typeof get().showStudioToast === 'function') {
+          get().showStudioToast(`Duplicated as "${data.preset?.name}"`, { type: 'success' });
+        }
+        return { success: true, preset: data.preset };
+      }
+    } catch (err) {
+      console.warn('Duplicate preset error:', err);
+    }
+    const source = getPresetById(sourcePresetId, get().customPresets);
+    if (source) {
+      return get().saveCurrentStyleAsPreset({
+        name: newName || `${source.name} (Copy)`,
+        description: source.description || '',
+        badge: 'CUSTOM',
+        styleOverride: source.style
+      });
+    }
+    return { success: false };
+  },
+  deleteCustomPreset: async (presetId) => {
+    if (!presetId) return { success: false };
+    try {
+      const res = await fetch(`http://127.0.0.1:8000/api/presets/custom/${encodeURIComponent(presetId)}`, {
+        method: 'DELETE'
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const customList = registerCustomPresets(data.custom || []);
+        saveCachedCustomPresets(customList);
+        set((state) => ({
+          customPresets: customList,
+          activePresetId: state.activePresetId === presetId ? PRESETS[0].id : state.activePresetId
+        }));
+        if (typeof get().showStudioToast === 'function') {
+          get().showStudioToast('Deleted custom preset', { type: 'info' });
+        }
+        return { success: true };
+      }
+    } catch (err) {
+      console.warn('Delete custom preset error:', err);
+    }
+    const remaining = registerCustomPresets((get().customPresets || []).filter((p) => p.id !== presetId));
+    saveCachedCustomPresets(remaining);
+    set((state) => ({
+      customPresets: remaining,
+      activePresetId: state.activePresetId === presetId ? PRESETS[0].id : state.activePresetId
+    }));
+    return { success: true };
+  },
+  importCustomPresets: async (jsonPayload, overwriteExisting = false) => {
+    try {
+      const body = (jsonPayload && typeof jsonPayload === 'object' && !Array.isArray(jsonPayload))
+        ? { ...jsonPayload, overwrite_existing: overwriteExisting }
+        : { presets: Array.isArray(jsonPayload) ? jsonPayload : [], overwrite_existing: overwriteExisting };
+      const res = await fetch('http://127.0.0.1:8000/api/presets/custom/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const customList = registerCustomPresets(data.custom || []);
+        saveCachedCustomPresets(customList);
+        set({ customPresets: customList });
+        if (typeof get().showStudioToast === 'function') {
+          get().showStudioToast(`Imported ${data.imported_count || 0} custom preset(s)`, { type: 'success' });
+        }
+        return { success: true, ...data };
+      }
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || 'Import failed');
+    } catch (err) {
+      if (typeof get().showStudioToast === 'function') {
+        get().showStudioToast(`Preset import failed: ${err.message}`, { type: 'error' });
+      }
+      return { success: false, error: err.message };
+    }
+  },
+  exportCustomPresets: async (presetIds = null) => {
+    const customList = get().customPresets || [];
+    const selected = Array.isArray(presetIds) && presetIds.length > 0
+      ? customList.filter((p) => presetIds.includes(p.id))
+      : customList;
+    const bundle = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      count: selected.length,
+      presets: selected
+    };
+    if (typeof document !== 'undefined') {
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `AutoCaption_Custom_Presets_${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }, 5000);
+    }
+    return bundle;
+  },
+
+  // Saved Transcript Cleanup Rules (Disk-backed via /api/cleanup-rules)
+  cleanupRules: loadCachedCleanupRules(),
+  autoApplyCleanupRules: true,
+  setAutoApplyCleanupRules: (val) => set({ autoApplyCleanupRules: Boolean(val) }),
+  keywordLibraryInitialTab: 'keywords', // 'keywords' | 'cleanup'
+  setKeywordLibraryInitialTab: (tab) => set({ keywordLibraryInitialTab: tab || 'keywords' }),
+  fetchCleanupRules: async () => {
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/cleanup-rules');
+      if (res.ok) {
+        const data = await res.json();
+        const rules = (data.rules || []).map(normalizeCleanupRule).filter(Boolean);
+        saveCachedCleanupRules(rules);
+        set({ cleanupRules: rules });
+        return { success: true, rules };
+      }
+    } catch (err) {
+      console.warn('Failed to fetch cleanup rules:', err);
+    }
+    return { success: false, rules: get().cleanupRules };
+  },
+  addCleanupRule: async ({ type = 'remove', pattern, replacement = '', matchMode = 'word', position = 'any', caseSensitive = false, enabled = true }) => {
+    const cleanPattern = String(pattern || '').trim();
+    if (!cleanPattern) return { success: false, error: 'Pattern is required' };
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/cleanup-rules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type, pattern: cleanPattern, replacement, matchMode, position, caseSensitive, enabled })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const rules = (data.rules || []).map(normalizeCleanupRule).filter(Boolean);
+        saveCachedCleanupRules(rules);
+        set({ cleanupRules: rules });
+        return { success: true, rule: data.rule, rules };
+      }
+    } catch (err) {
+      console.warn('Add cleanup rule offline fallback:', err);
+    }
+    const localRule = normalizeCleanupRule({ type, pattern: cleanPattern, replacement, matchMode, position, caseSensitive, enabled });
+    const nextRules = [localRule, ...(get().cleanupRules || [])];
+    saveCachedCleanupRules(nextRules);
+    set({ cleanupRules: nextRules });
+    return { success: true, rule: localRule, rules: nextRules };
+  },
+  updateCleanupRule: async (ruleId, patch) => {
+    if (!ruleId) return { success: false };
+    try {
+      const res = await fetch(`http://127.0.0.1:8000/api/cleanup-rules/${encodeURIComponent(ruleId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch || {})
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const rules = (data.rules || []).map(normalizeCleanupRule).filter(Boolean);
+        saveCachedCleanupRules(rules);
+        set({ cleanupRules: rules });
+        return { success: true, rule: data.rule, rules };
+      }
+    } catch (err) {
+      console.warn('Update cleanup rule offline fallback:', err);
+    }
+    const nextRules = (get().cleanupRules || []).map((r) => (r.id === ruleId ? normalizeCleanupRule({ ...r, ...patch, id: ruleId }) : r)).filter(Boolean);
+    saveCachedCleanupRules(nextRules);
+    set({ cleanupRules: nextRules });
+    return { success: true, rules: nextRules };
+  },
+  deleteCleanupRule: async (ruleId) => {
+    if (!ruleId) return { success: false };
+    try {
+      const res = await fetch(`http://127.0.0.1:8000/api/cleanup-rules/${encodeURIComponent(ruleId)}`, {
+        method: 'DELETE'
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const rules = (data.rules || []).map(normalizeCleanupRule).filter(Boolean);
+        saveCachedCleanupRules(rules);
+        set({ cleanupRules: rules });
+        return { success: true, rules };
+      }
+    } catch (err) {
+      console.warn('Delete cleanup rule offline fallback:', err);
+    }
+    const nextRules = (get().cleanupRules || []).filter((r) => r.id !== ruleId);
+    saveCachedCleanupRules(nextRules);
+    set({ cleanupRules: nextRules });
+    return { success: true, rules: nextRules };
+  },
+  applyCleanupRulesToCaptions: (overrideRules = null) => {
+    const { segments, cleanupRules, showStudioToast } = get();
+    const rules = Array.isArray(overrideRules) ? overrideRules : cleanupRules;
+    if (!segments || segments.length === 0) return { success: false, stats: { removedWords: 0, replacedWords: 0, rulesApplied: 0 } };
+    const { segments: cleaned, stats } = applyCleanupRulesToSegments(segments, rules);
+    if (stats.removedWords > 0 || stats.replacedWords > 0) {
+      get().pushHistoryState();
+      set({ segments: cleaned });
+      get().triggerAutoSave();
+      if (typeof showStudioToast === 'function') {
+        showStudioToast(
+          `Cleanup applied: removed ${stats.removedWords} word(s), replaced ${stats.replacedWords} word(s)`,
+          { type: 'success' }
+        );
+      }
+    } else if (typeof showStudioToast === 'function') {
+      showStudioToast('No matching words found for active cleanup rules.', { type: 'info' });
+    }
+    return { success: true, segments: cleaned, stats };
+  },
+
+  // PC & Adobe Creative Cloud Font Library State
+  fontLibrary: BUILT_IN_FONTS,
+  fontLibraryCounts: { builtin: BUILT_IN_FONTS.length, adobe_cc: 0, pc_system: 0, total: BUILT_IN_FONTS.length },
+  fontLibraryLoading: false,
+  fetchFontLibrary: async (refresh = false) => {
+    set({ fontLibraryLoading: true });
+    try {
+      const res = await fetch(`http://127.0.0.1:8000/api/fonts/library${refresh ? '?refresh=true' : ''}`);
+      if (res.ok) {
+        const data = await res.json();
+        const families = Array.isArray(data.families) && data.families.length > 0 ? data.families : BUILT_IN_FONTS;
+        registerSystemFontLibrary(families);
+        const currentStyle = get().style;
+        if (currentStyle?.fontFamily) {
+          ensureFontLoaded(currentStyle.fontFamily, currentStyle.fontWeight || '900', currentStyle.fontStyle || 'normal').catch(() => {});
+        }
+        set({
+          fontLibrary: families,
+          fontLibraryCounts: data.counts || { builtin: BUILT_IN_FONTS.length, adobe_cc: 0, pc_system: 0, total: families.length }
+        });
+        return { success: true, families, counts: data.counts };
+      }
+    } catch (err) {
+      console.warn('Failed to fetch font library:', err);
+    } finally {
+      set({ fontLibraryLoading: false });
+    }
+    return { success: false, families: get().fontLibrary, counts: get().fontLibraryCounts };
+  },
+
   // Project Management & Media Linking State
   currentView: (typeof window !== 'undefined' && window.location.hash === '#editor') ? 'editor' : 'hub', // 'hub' | 'editor'
   activeProjectId: null,
@@ -375,16 +833,18 @@ export const useEditorStore = create((set, get) => ({
   setVideoSnapshotUrl: (videoSnapshotUrl) => set({ videoSnapshotUrl }),
 
   triggerAutoSave: () => {
-    const { activeProjectId, autoSaveTimer } = get();
+    const { activeProjectId, saveStatus } = get();
     if (!activeProjectId) return;
-    if (autoSaveTimer) {
-      clearTimeout(autoSaveTimer);
+    if (_autoSaveTimer) {
+      clearTimeout(_autoSaveTimer);
     }
-    set({ saveStatus: 'unsaved' });
-    const timer = setTimeout(() => {
+    if (saveStatus !== 'unsaved') {
+      set({ saveStatus: 'unsaved' });
+    }
+    _autoSaveTimer = setTimeout(() => {
+      _autoSaveTimer = null;
       get().saveCurrentProject();
     }, 1500);
-    set({ autoSaveTimer: timer });
   },
 
   // UI State
@@ -396,28 +856,31 @@ export const useEditorStore = create((set, get) => ({
   batchQueue: [],
   setBatchQueue: (batchQueue) => set({ batchQueue }),
   batchGlobalSettings: {
-    presetId: 'mrbeast',
+    presetId: 'default',
     whisperModel: 'base',
     language: 'auto',
     maxWordsPerLine: 3,
     removePunctuation: false,
-    autoEmojiEnabled: true,
+    autoTranscribeOnUpload: true,
+    applyCleanupRules: true,
+    autoEmojiEnabled: false,
     autoEmojiStyle: 'apple', // 'apple' | 'native'
-    autoEmphasisEnabled: true,
-    activeHighlightEnabled: true,
+    autoEmphasisEnabled: false,
+    activeHighlightEnabled: null,
+    inactiveOpacity: null,
     resolution: 'original',
-    engineType: 'client_canvas',
+    engineType: 'hybrid',
     encoderMode: 'gpu_nvenc',
     videoQuality: 'crf18',
     targetFps: 'source',
     filenamePattern: '{name}_captioned',
     fontSizeMultiplier: 1.0,
-    positionY: 74,
+    positionY: null,
     preserveProjectStyles: true,
     fontFamily: null,
     fontWeight: null,
     textTransform: null,
-    textAlign: 'center',
+    textAlign: null,
     primaryColor: null,
     activeColor: null,
     strokeColor: null,
@@ -429,7 +892,7 @@ export const useEditorStore = create((set, get) => ({
     batchGlobalSettings: typeof patch === 'function' ? patch(prev.batchGlobalSettings) : { ...prev.batchGlobalSettings, ...patch }
   })),
 
-  autoCreateProjectForBatchItem: async ({ file, linkedPath, filename, duration, width, height, presetId, thumbnail }) => {
+  autoCreateProjectForBatchItem: async ({ file, linkedPath, filename, videoFilename, duration, width, height, fps, presetId, thumbnail }) => {
     try {
       const effectiveLinkedPath = linkedPath || (file && file.path) || null;
       const cleanTitle = (filename || (file ? file.name : (effectiveLinkedPath ? effectiveLinkedPath.split(/[/\\]/).pop() : 'Untitled Video')))
@@ -444,28 +907,39 @@ export const useEditorStore = create((set, get) => ({
       const origFilename = (file ? file.name : null) || (effectiveLinkedPath ? effectiveLinkedPath.split(/[/\\]/).pop() : null) || (!isTempOrGeneratedName(filename) ? filename : null) || cleanTitle;
 
       const newId = 'proj-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
-      let streamUrl = effectiveLinkedPath ? getStreamUrl(effectiveLinkedPath) : (file ? URL.createObjectURL(file) : '');
-      let resolvedFilename = origFilename;
-      const selectedPreset = getPresetById(presetId || 'mrbeast') || PRESETS[0];
-
       const BACKEND_URL = 'http://127.0.0.1:8000';
+      const resolvedBackendFilename = videoFilename || (effectiveLinkedPath ? origFilename : null);
+      const streamUrl = effectiveLinkedPath
+        ? getStreamUrl(effectiveLinkedPath)
+        : (videoFilename ? `${BACKEND_URL}/static/uploads/${encodeURIComponent(videoFilename)}` : '');
+      const selectedPreset = getPresetById(presetId || 'default', get().customPresets) || PRESETS[0];
 
       let thumbUrl = thumbnail || null;
-      if (!thumbUrl && (effectiveLinkedPath || resolvedFilename)) {
-        thumbUrl = `${BACKEND_URL}/api/media/thumbnail?path=${encodeURIComponent(effectiveLinkedPath || '')}&filename=${encodeURIComponent(resolvedFilename || '')}&time_offset=0`;
+      if (!thumbUrl && (effectiveLinkedPath || videoFilename)) {
+        thumbUrl = `${BACKEND_URL}/api/media/thumbnail?path=${encodeURIComponent(effectiveLinkedPath || '')}&filename=${encodeURIComponent(videoFilename || origFilename || '')}&time_offset=0`;
       }
+
+      const resolvedWidth = width || 1080;
+      const resolvedHeight = height || 1920;
+      const resolvedFps = fps || 30;
 
       const newProj = {
         id: newId,
         title: cleanTitle,
         aspectRatio: aspect,
+        width: resolvedWidth,
+        height: resolvedHeight,
+        videoWidth: resolvedWidth,
+        videoHeight: resolvedHeight,
+        fps: resolvedFps,
+        videoFps: resolvedFps,
         duration: duration || 0,
         linesCount: 0,
         wordsCount: 0,
         segments: [],
         style: { ...selectedPreset.style },
         activePresetId: selectedPreset.id,
-        videoFilename: resolvedFilename,
+        videoFilename: resolvedBackendFilename,
         originalFilename: origFilename,
         videoUrl: streamUrl,
         linkedSourcePath: effectiveLinkedPath || null,
@@ -484,7 +958,7 @@ export const useEditorStore = create((set, get) => ({
     }
   },
 
-  syncBatchItemToProject: async (projectId, { segments, style, duration, thumbnailUrl, captionSnippet }) => {
+  syncBatchItemToProject: async (projectId, { segments, style, activePresetId, videoFilename, width, height, fps, duration, thumbnailUrl, captionSnippet }) => {
     if (!projectId) return;
     try {
       const proj = await getProjectById(projectId);
@@ -500,6 +974,27 @@ export const useEditorStore = create((set, get) => ({
       }
       if (style) {
         proj.style = sanitizeStyle(style);
+      }
+      if (activePresetId) {
+        proj.activePresetId = activePresetId;
+      }
+      if (videoFilename) {
+        proj.videoFilename = videoFilename;
+        if (!proj.isMediaLinked && (!proj.videoUrl || proj.videoUrl.startsWith('blob:'))) {
+          proj.videoUrl = `http://127.0.0.1:8000/static/uploads/${encodeURIComponent(videoFilename)}`;
+        }
+      }
+      if (width && width > 0) {
+        proj.width = width;
+        proj.videoWidth = width;
+      }
+      if (height && height > 0) {
+        proj.height = height;
+        proj.videoHeight = height;
+      }
+      if (fps && fps > 0) {
+        proj.fps = fps;
+        proj.videoFps = fps;
       }
       if (duration && duration > 0) {
         proj.duration = duration;
@@ -523,13 +1018,16 @@ export const useEditorStore = create((set, get) => ({
     if (!projectsToAdd || projectsToAdd.length === 0) return;
     const BACKEND_URL = 'http://127.0.0.1:8000';
     const currentQueue = get().batchQueue || [];
+    const activeSessionUrl = get().videoUrl;
     const newItems = [];
 
     for (const proj of projectsToAdd) {
       if (!proj) continue;
       if (currentQueue.some(i => i.projectId === proj.id)) continue;
 
-      let streamUrl = proj.videoUrl || '';
+      let streamUrl = (proj.videoUrl && (!proj.videoUrl.startsWith('blob:') || proj.videoUrl === activeSessionUrl))
+        ? proj.videoUrl
+        : '';
       if (proj.isMediaLinked && proj.linkedSourcePath) {
         streamUrl = getStreamUrl(proj.linkedSourcePath);
       }
@@ -543,8 +1041,8 @@ export const useEditorStore = create((set, get) => ({
       }
 
       const hasCaptions = proj.segments && Array.isArray(proj.segments) && proj.segments.length > 0;
-      const projPresetId = proj.activePresetId || proj.presetId || proj.preset || (proj.style?.presetId) || 'mrbeast';
-      const presetDef = getPresetById(projPresetId) || PRESETS[0];
+      const projPresetId = proj.activePresetId || proj.presetId || proj.preset || (proj.style?.presetId) || 'default';
+      const presetDef = getPresetById(projPresetId, get().customPresets) || PRESETS[0];
       const resolvedStyle = proj.style ? sanitizeStyle(proj.style) : sanitizeStyle({ ...presetDef.style });
       const hasCustomStyle = Boolean(proj.style || proj.activePresetId || proj.presetId || proj.preset);
 
@@ -560,12 +1058,17 @@ export const useEditorStore = create((set, get) => ({
         videoUrl: streamUrl,
         name: originalName,
         originalFilename: originalName,
+        backendFilename: proj.videoFilename || null,
         videoFilename: proj.videoFilename || null,
         size: 0,
         duration: proj.duration || 10,
-        width: proj.width || 1080,
-        height: proj.height || 1920,
-        fps: proj.fps || 30,
+        sourceDuration: proj.sourceDuration || proj.duration || 10,
+        videoClips: Array.isArray(proj.videoClips) && proj.videoClips.length > 0 ? proj.videoClips : null,
+        width: proj.width || proj.videoWidth || 1080,
+        height: proj.height || proj.videoHeight || 1920,
+        fps: proj.fps || proj.videoFps || 30,
+        brightness: typeof proj.videoBrightness === 'number' ? proj.videoBrightness : 100,
+        contrast: typeof proj.videoContrast === 'number' ? proj.videoContrast : 100,
         thumbnail: thumb,
         status: 'pending',
         progress: 0,
@@ -595,10 +1098,18 @@ export const useEditorStore = create((set, get) => ({
   theme: initialTheme,
   removePunctuation: false,
   lastExportResult: null,
-  setLastExportResult: (lastExportResult) => set({ lastExportResult }),
+  setLastExportResult: (lastExportResult) => {
+    const prevUrl = get().lastExportResult?.exportResultUrl;
+    const nextUrl = lastExportResult?.exportResultUrl;
+    if (prevUrl && prevUrl !== nextUrl && prevUrl !== get().videoUrl) {
+      safeRevokeBlobUrl(prevUrl);
+    }
+    set({ lastExportResult });
+  },
 
-  replaceProjectVideo: async ({ videoFile, videoFilename, videoUrl, linkedSourcePath, width, height, fps }) => {
+  replaceProjectVideo: async ({ videoFile, videoFilename, videoUrl, linkedSourcePath, width, height, fps, newDuration, resetClips = false }) => {
     const { activeProjectId } = get();
+    const hasNewDur = Number(newDuration) > 0;
     const update = {
       videoFile: videoFile !== undefined ? videoFile : (videoUrl ? null : get().videoFile),
       videoFilename: videoFilename || get().videoFilename,
@@ -606,7 +1117,15 @@ export const useEditorStore = create((set, get) => ({
       linkedSourcePath: linkedSourcePath !== undefined ? linkedSourcePath : get().linkedSourcePath,
       videoWidth: width || get().videoWidth,
       videoHeight: height || get().videoHeight,
-      videoFps: fps || get().videoFps
+      videoFps: fps || get().videoFps,
+      ...(resetClips && hasNewDur
+        ? {
+            sourceDuration: Number(newDuration),
+            duration: Number(newDuration),
+            videoClips: createDefaultVideoClips(Number(newDuration)),
+            selectedClipId: null
+          }
+        : {})
     };
     set(update);
     if (activeProjectId) {
@@ -666,12 +1185,19 @@ export const useEditorStore = create((set, get) => ({
       const proj = await getProjectById(projectId);
       if (!proj) return;
       
-      const preset = getPresetById(proj.activePresetId);
+      const preset = getPresetById(proj.activePresetId, get().customPresets);
       const projectStyle = proj.style ? sanitizeStyle(proj.style) : { ...preset.style };
 
       let streamUrl = proj.videoUrl || '';
-      if (proj.isMediaLinked && proj.linkedSourcePath) {
+      if (proj.linkedSourcePath && (proj.isMediaLinked || !streamUrl || streamUrl.startsWith('blob:'))) {
         streamUrl = getStreamUrl(proj.linkedSourcePath);
+      } else if (typeof streamUrl === 'string' && streamUrl.startsWith('blob:')) {
+        // Previous browser session blob: URLs are invalid after page reload
+        streamUrl = '';
+      }
+      if (!streamUrl && proj.videoFilename) {
+        const BACKEND_URL = 'http://127.0.0.1:8000';
+        streamUrl = `${BACKEND_URL}/static/uploads/${encodeURIComponent(proj.videoFilename)}`;
       }
 
       const loadedRules = (proj.customKeywordRules && Array.isArray(proj.customKeywordRules) && proj.customKeywordRules.length > 0)
@@ -695,10 +1221,46 @@ export const useEditorStore = create((set, get) => ({
 
       const origFilename = proj.originalFilename || (proj.linkedSourcePath ? proj.linkedSourcePath.split(/[/\\]/).pop() : null) || (!isTempOrGeneratedName(proj.videoFilename) ? proj.videoFilename : null) || proj.title || 'Untitled Project';
 
+      if (_autoSaveTimer) {
+        clearTimeout(_autoSaveTimer);
+        _autoSaveTimer = null;
+      }
+      if (_waveformAbortController) {
+        _waveformAbortController.abort();
+        _waveformAbortController = null;
+      }
+      _waveformReqId++;
+
+      const prevVideoUrl = get().videoUrl;
+      if (prevVideoUrl && prevVideoUrl !== streamUrl) {
+        safeRevokeBlobUrl(prevVideoUrl);
+      }
+      const prevExportUrl = get().lastExportResult?.exportResultUrl;
+      if (prevExportUrl && prevExportUrl !== streamUrl) {
+        safeRevokeBlobUrl(prevExportUrl);
+      }
+      videoSourceCache.clear();
+
+      const rawSegMax = Array.isArray(proj.segments) && proj.segments.length > 0
+        ? proj.segments.reduce((m, s) => Math.max(m, Number(s?.end) || 0), 0)
+        : 0;
+      const restoredSourceDuration = Math.max(
+        Number(proj.sourceDuration) || 0,
+        Number(proj.duration) || 0,
+        rawSegMax
+      );
+      const restoredClips = Array.isArray(proj.videoClips) && proj.videoClips.length > 0
+        ? normalizeVideoClips(proj.videoClips, restoredSourceDuration || 10)
+        : (restoredSourceDuration > 0 ? createDefaultVideoClips(restoredSourceDuration) : []);
+      const restoredDuration = restoredClips.length > 0
+        ? getEditedDuration(restoredClips, restoredSourceDuration)
+        : Math.max(Number(proj.duration) || 0, rawSegMax);
+
       set({
         activeProjectId: proj.id,
         activeProjectTitle: proj.title || 'Untitled Project',
         currentView: 'editor',
+        videoFile: null,
         videoUrl: streamUrl,
         videoFilename: proj.videoFilename || (proj.linkedSourcePath ? proj.linkedSourcePath.split(/[/\\]/).pop() : null),
         originalFilename: origFilename,
@@ -706,19 +1268,44 @@ export const useEditorStore = create((set, get) => ({
         isMediaLinked: Boolean(proj.isMediaLinked),
         mediaOffline: isOffline,
         aspectRatio: proj.aspectRatio || '9:16',
-        duration: proj.duration || 0,
+        duration: restoredDuration,
+        sourceDuration: restoredSourceDuration,
+        videoClips: restoredClips,
+        selectedClipId: null,
+        linkCaptionsToVideo: proj.linkCaptionsToVideo !== undefined ? Boolean(proj.linkCaptionsToVideo) : true,
+        videoWidth: proj.videoWidth || 1080,
+        videoHeight: proj.videoHeight || 1920,
+        videoFps: proj.videoFps || 30,
+        videoSnapshotUrl: proj.thumbnailUrl || null,
+        lastExportResult: null,
+        audioPeaks: null,
+        isExtractingAudio: false,
+        selectedSegmentId: null,
+        selectedWordId: null,
+        historyPast: [],
+        historyFuture: [],
         segments: proj.segments || [],
         style: projectStyle,
         activePresetId: proj.activePresetId || preset.id,
         customKeywordRules: loadedRules,
-        videoBrightness: typeof proj.videoBrightness === 'number' ? proj.videoBrightness : 100,
-        videoContrast: typeof proj.videoContrast === 'number' ? proj.videoContrast : 100,
+        videoBrightness: typeof proj.videoBrightness === 'number'
+          ? (proj.videoBrightness > 0 && proj.videoBrightness <= 3 ? Math.round(proj.videoBrightness * 100) : proj.videoBrightness)
+          : 100,
+        videoContrast: typeof proj.videoContrast === 'number'
+          ? (proj.videoContrast > 0 && proj.videoContrast <= 3 ? Math.round(proj.videoContrast * 100) : proj.videoContrast)
+          : 100,
         videoColorSpace: proj.videoColorSpace || 'rec709',
         currentTime: 0,
         isPlaying: false,
         saveStatus: 'saved',
         lastSavedTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       });
+
+      ensureFontLoaded(projectStyle.fontFamily, projectStyle.fontWeight || '900', projectStyle.fontStyle || 'normal').catch(() => {});
+
+      if (streamUrl) {
+        get().extractAudioWaveform();
+      }
 
       if (typeof window !== 'undefined') {
         localStorage.setItem('autocaption_last_active_project_id', proj.id);
@@ -730,19 +1317,19 @@ export const useEditorStore = create((set, get) => ({
   },
 
   saveCurrentProject: async () => {
-    const { activeProjectId, activeProjectTitle, aspectRatio, duration, segments, style, activePresetId, videoFilename, videoUrl, linkedSourcePath, isMediaLinked, customKeywordRules, autoSaveTimer, mediaElement, videoSnapshotUrl, videoBrightness, videoContrast } = get();
+    const { activeProjectId, activeProjectTitle, aspectRatio, duration, sourceDuration, videoClips, linkCaptionsToVideo, segments, style, activePresetId, videoFilename, videoUrl, linkedSourcePath, isMediaLinked, customKeywordRules, mediaElement, videoSnapshotUrl, videoBrightness, videoContrast } = get();
     if (!activeProjectId) return;
-    if (autoSaveTimer) {
-      clearTimeout(autoSaveTimer);
-      set({ autoSaveTimer: null });
+    if (_autoSaveTimer) {
+      clearTimeout(_autoSaveTimer);
+      _autoSaveTimer = null;
     }
 
     set({ saveStatus: 'saving' });
     try {
       const BACKEND_URL = 'http://127.0.0.1:8000';
-      let calculatedThumb = captureVideoSnapshot(mediaElement);
-      if (!calculatedThumb && videoSnapshotUrl && !videoSnapshotUrl.includes('unsplash.com')) {
-        calculatedThumb = videoSnapshotUrl;
+      let calculatedThumb = (videoSnapshotUrl && !videoSnapshotUrl.includes('unsplash.com')) ? videoSnapshotUrl : null;
+      if (!calculatedThumb) {
+        calculatedThumb = captureVideoSnapshot(mediaElement);
       }
       if (!calculatedThumb && (linkedSourcePath || videoFilename)) {
         calculatedThumb = `${BACKEND_URL}/api/media/thumbnail?path=${encodeURIComponent(linkedSourcePath || '')}&filename=${encodeURIComponent(videoFilename || '')}&time_offset=0`;
@@ -750,11 +1337,14 @@ export const useEditorStore = create((set, get) => ({
 
       const origToSave = get().originalFilename || (linkedSourcePath ? linkedSourcePath.split(/[/\\]/).pop() : null) || (get().videoFile ? get().videoFile.name : null) || (!isTempOrGeneratedName(videoFilename) ? videoFilename : null) || activeProjectTitle;
 
-      await saveProject({
+      const savedRecord = await saveProject({
         id: activeProjectId,
         title: activeProjectTitle,
         aspectRatio,
         duration,
+        sourceDuration,
+        videoClips,
+        linkCaptionsToVideo,
         linesCount: segments.length,
         wordsCount: segments.reduce((sum, s) => sum + (s.words?.length || 0), 0),
         segments,
@@ -772,20 +1362,56 @@ export const useEditorStore = create((set, get) => ({
         captionSnippet: segments[0]?.text || '',
         thumbnailUrl: calculatedThumb || null
       });
-      set({ saveStatus: 'saved', lastSavedTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) });
-      get().fetchProjectsList();
+
+      const currentList = get().projectsList || [];
+      const existingIdx = currentList.findIndex((p) => p.id === activeProjectId);
+      let updatedList = currentList;
+      if (savedRecord) {
+        if (existingIdx >= 0) {
+          updatedList = currentList.map((p) => (p.id === activeProjectId ? { ...p, ...savedRecord } : p));
+        } else {
+          updatedList = [savedRecord, ...currentList];
+        }
+      }
+
+      set({
+        saveStatus: 'saved',
+        lastSavedTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        videoSnapshotUrl: calculatedThumb || videoSnapshotUrl || null,
+        projectsList: updatedList
+      });
     } catch (e) {
       console.warn('Project save failed:', e);
       set({ saveStatus: 'unsaved' });
     }
   },
 
-  createNewProject: async ({ aspect = '9:16', title = '', linkedPath = null, videoFile = null, videoFilename = null, videoUrl = null, presetId = 'mrbeast' } = {}) => {
+  createNewProject: async ({ aspect = '9:16', title = '', linkedPath = null, videoFile = null, videoFilename = null, videoUrl = null, presetId = 'default' } = {}) => {
     const newId = 'proj-' + Date.now();
     const effectiveLinkedPath = linkedPath || (videoFile && videoFile.path) || null;
     let streamUrl = videoUrl || '';
     let filename = videoFilename || null;
     let isLinked = Boolean(effectiveLinkedPath);
+
+    if (_autoSaveTimer) {
+      clearTimeout(_autoSaveTimer);
+      _autoSaveTimer = null;
+    }
+    if (_waveformAbortController) {
+      _waveformAbortController.abort();
+      _waveformAbortController = null;
+    }
+    _waveformReqId++;
+
+    const prevVideoUrl = get().videoUrl;
+    if (prevVideoUrl && prevVideoUrl !== streamUrl) {
+      safeRevokeBlobUrl(prevVideoUrl);
+    }
+    const prevExportUrl = get().lastExportResult?.exportResultUrl;
+    if (prevExportUrl && prevExportUrl !== streamUrl) {
+      safeRevokeBlobUrl(prevExportUrl);
+    }
+    videoSourceCache.clear();
 
     if (effectiveLinkedPath) {
       streamUrl = getStreamUrl(effectiveLinkedPath);
@@ -804,7 +1430,7 @@ export const useEditorStore = create((set, get) => ({
       newThumb = `${BACKEND_URL}/api/media/thumbnail?path=${encodeURIComponent(linkedPath || '')}&filename=${encodeURIComponent(filename || '')}&time_offset=0`;
     }
 
-    const selectedPreset = getPresetById(presetId);
+    const selectedPreset = getPresetById(presetId, get().customPresets);
     const defaultStyle = { ...selectedPreset.style };
     const projectTitle = title || `New ${aspect} Project`;
     const newProj = {
@@ -827,14 +1453,17 @@ export const useEditorStore = create((set, get) => ({
       isActive: true
     };
 
-    await saveProject(newProj);
+    const savedProj = await saveProject(newProj);
 
-    set({
+    set((state) => ({
       activeProjectId: newId,
       activeProjectTitle: projectTitle,
       currentView: 'editor',
       aspectRatio: aspect,
       duration: 0,
+      sourceDuration: 0,
+      videoClips: [],
+      selectedClipId: null,
       currentTime: 0,
       isPlaying: false,
       videoFile: videoFile,
@@ -844,13 +1473,24 @@ export const useEditorStore = create((set, get) => ({
       linkedSourcePath: linkedPath,
       isMediaLinked: isLinked,
       mediaOffline: false,
+      videoSnapshotUrl: newThumb,
+      lastExportResult: null,
+      audioPeaks: null,
+      isExtractingAudio: false,
+      selectedSegmentId: null,
+      selectedWordId: null,
+      historyPast: [],
+      historyFuture: [],
       segments: [],
       style: defaultStyle,
-      activePresetId: PRESETS[0].id,
-      saveStatus: 'saved'
-    });
+      activePresetId: selectedPreset.id,
+      saveStatus: 'saved',
+      projectsList: savedProj ? [savedProj, ...(state.projectsList || []).filter((p) => p.id !== newId)] : state.projectsList
+    }));
 
-    get().fetchProjectsList();
+    if (streamUrl || videoFile) {
+      get().extractAudioWaveform();
+    }
     if (typeof window !== 'undefined') {
       window.location.hash = 'editor';
     }
@@ -1055,33 +1695,85 @@ export const useEditorStore = create((set, get) => ({
 
   pushHistoryState: () => {
     set((state) => ({
-      historyPast: [...state.historyPast.slice(-30), JSON.parse(JSON.stringify(state.segments))],
+      historyPast: [
+        ...state.historyPast.slice(-30),
+        {
+          segments: JSON.parse(JSON.stringify(state.segments || [])),
+          videoClips: JSON.parse(JSON.stringify(state.videoClips || [])),
+          duration: state.duration,
+          sourceDuration: state.sourceDuration
+        }
+      ],
       historyFuture: []
     }));
   },
 
   undo: () => {
-    const { historyPast, historyFuture, segments } = get();
+    const { historyPast, historyFuture, segments, videoClips, duration, sourceDuration, currentTime } = get();
     if (historyPast.length === 0) return;
     const previous = historyPast[historyPast.length - 1];
     const newPast = historyPast.slice(0, -1);
-    set({
-      segments: previous,
-      historyPast: newPast,
-      historyFuture: [JSON.parse(JSON.stringify(segments)), ...historyFuture]
-    });
+    const currentSnapshot = {
+      segments: JSON.parse(JSON.stringify(segments || [])),
+      videoClips: JSON.parse(JSON.stringify(videoClips || [])),
+      duration,
+      sourceDuration
+    };
+    if (Array.isArray(previous)) {
+      set({
+        segments: previous,
+        historyPast: newPast,
+        historyFuture: [currentSnapshot, ...historyFuture]
+      });
+    } else {
+      const restoredDur = previous.duration ?? duration;
+      const nextClips = Array.isArray(previous.videoClips) ? previous.videoClips : videoClips;
+      const nextSrcDur = previous.sourceDuration ?? sourceDuration;
+      set({
+        segments: Array.isArray(previous.segments) ? previous.segments : segments,
+        videoClips: nextClips,
+        duration: restoredDur,
+        sourceDuration: nextSrcDur,
+        currentTime: Math.max(0, Math.min(restoredDur > 0 ? restoredDur : Infinity, currentTime || 0)),
+        historyPast: newPast,
+        historyFuture: [currentSnapshot, ...historyFuture]
+      });
+    }
+    get().triggerAutoSave();
   },
 
   redo: () => {
-    const { historyPast, historyFuture, segments } = get();
+    const { historyPast, historyFuture, segments, videoClips, duration, sourceDuration, currentTime } = get();
     if (historyFuture.length === 0) return;
     const next = historyFuture[0];
     const newFuture = historyFuture.slice(1);
-    set({
-      segments: next,
-      historyPast: [...historyPast, JSON.parse(JSON.stringify(segments))],
-      historyFuture: newFuture
-    });
+    const currentSnapshot = {
+      segments: JSON.parse(JSON.stringify(segments || [])),
+      videoClips: JSON.parse(JSON.stringify(videoClips || [])),
+      duration,
+      sourceDuration
+    };
+    if (Array.isArray(next)) {
+      set({
+        segments: next,
+        historyPast: [...historyPast, currentSnapshot],
+        historyFuture: newFuture
+      });
+    } else {
+      const restoredDur = next.duration ?? duration;
+      const nextClips = Array.isArray(next.videoClips) ? next.videoClips : videoClips;
+      const nextSrcDur = next.sourceDuration ?? sourceDuration;
+      set({
+        segments: Array.isArray(next.segments) ? next.segments : segments,
+        videoClips: nextClips,
+        duration: restoredDur,
+        sourceDuration: nextSrcDur,
+        currentTime: Math.max(0, Math.min(restoredDur > 0 ? restoredDur : Infinity, currentTime || 0)),
+        historyPast: [...historyPast, currentSnapshot],
+        historyFuture: newFuture
+      });
+    }
+    get().triggerAutoSave();
   },
 
   setBackendAvailable: (available) => set({ backendAvailable: available }),
@@ -1095,20 +1787,32 @@ export const useEditorStore = create((set, get) => ({
   },
   
   extractAudioWaveform: async () => {
-    const { videoFile, videoUrl, duration, segments, isExtractingAudio } = get();
-    if (isExtractingAudio || (!videoFile && !videoUrl)) return;
+    const { videoFile, videoUrl, sourceDuration, duration, segments } = get();
+    if (!videoFile && !videoUrl) return;
+
+    const reqId = ++_waveformReqId;
+    if (_waveformAbortController) {
+      _waveformAbortController.abort();
+    }
+    const controller = new AbortController();
+    _waveformAbortController = controller;
 
     set({ isExtractingAudio: true });
     try {
       const res = await extractAudioPeaks({
         file: videoFile,
         url: videoUrl,
-        duration: duration || 10,
+        duration: sourceDuration || duration || 10,
         segments: segments || [],
-        samplesPerSecond: 80
+        samplesPerSecond: 80,
+        signal: controller.signal
       });
+      if (reqId !== _waveformReqId) return;
       set({ audioPeaks: res.peaks, isExtractingAudio: false });
     } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted || reqId !== _waveformReqId) {
+        return;
+      }
       console.warn('Audio waveform extraction failed:', err);
       set({ isExtractingAudio: false });
     }
@@ -1132,12 +1836,17 @@ export const useEditorStore = create((set, get) => ({
       get().pushHistoryState();
     }
     const origFilename = (file ? file.name : null) || (!isTempOrGeneratedName(filename) ? filename : null) || get().originalFilename;
+    const rawDur = Number(duration) || 0;
+    const nextClips = rawDur > 0 ? createDefaultVideoClips(rawDur) : [];
     set((state) => ({
       videoFile: file,
       videoUrl: url,
       videoFilename: filename || (file ? file.name : null),
       originalFilename: origFilename || state.originalFilename || (file ? file.name : null),
-      duration: duration || state.duration || 0,
+      duration: rawDur > 0 ? rawDur : (state.duration || 0),
+      sourceDuration: rawDur,
+      videoClips: nextClips,
+      selectedClipId: null,
       currentTime: 0.0,
       isPlaying: false,
       isMediaLinked: file ? false : state.isMediaLinked,
@@ -1174,13 +1883,14 @@ export const useEditorStore = create((set, get) => ({
 
   importVideoFile: async (file, keepCaptions = false) => {
     if (!file) return;
-    const importId = (get().latestImportId || 0) + 1;
-    set({ latestImportId: importId, originalFilename: file.name });
+    const reqId = ++_importReqId;
+    set({ latestImportId: reqId, originalFilename: file.name });
 
     // If local path is directly accessible, link zero-copy without copying
     if (file.path && get().backendAvailable) {
       try {
         const linked = await linkLocalPath(file.path);
+        if (reqId !== _importReqId) return;
         if (linked && !linked.cancelled) {
           get().setVideo(null, linked.streamUrl, linked.filename, linked.duration || 0, keepCaptions);
           set({
@@ -1197,17 +1907,52 @@ export const useEditorStore = create((set, get) => ({
           return;
         }
       } catch (err) {
+        if (reqId !== _importReqId) return;
         console.warn('Direct zero-copy linking failed, falling back to local blob:', err);
       }
     }
 
+    if (reqId !== _importReqId) return;
     const localBlobUrl = URL.createObjectURL(file);
     get().setVideo(file, localBlobUrl, file.name, 0, keepCaptions);
     get().saveCurrentProject();
   },
 
   setDuration: (duration) => {
-    set({ duration: Math.max(0.1, duration) });
+    const safe = Math.max(0.1, Number(duration) || 0);
+    const { videoClips, sourceDuration } = get();
+    if (!isTimelineEdited(videoClips, sourceDuration)) {
+      set({
+        duration: safe,
+        sourceDuration: safe,
+        videoClips: createDefaultVideoClips(safe)
+      });
+    } else {
+      set({ duration: safe });
+    }
+    if (!get().audioPeaks) {
+      get().extractAudioWaveform();
+    }
+  },
+
+  setSourceDuration: (rawDuration) => {
+    const safeRaw = Math.max(0.1, Number(rawDuration) || 0);
+    const { videoClips, sourceDuration } = get();
+    if (!isTimelineEdited(videoClips, sourceDuration)) {
+      set({
+        sourceDuration: safeRaw,
+        duration: safeRaw,
+        videoClips: createDefaultVideoClips(safeRaw)
+      });
+    } else {
+      const clampedClips = normalizeVideoClips(videoClips, safeRaw);
+      const editedDur = getEditedDuration(clampedClips, safeRaw);
+      set({
+        sourceDuration: safeRaw,
+        duration: Math.max(0.1, editedDur),
+        videoClips: clampedClips
+      });
+    }
     if (!get().audioPeaks) {
       get().extractAudioWaveform();
     }
@@ -1216,21 +1961,15 @@ export const useEditorStore = create((set, get) => ({
   setCurrentTime: (currentTime) => set({ currentTime }),
   
   seekTo: (time) => {
-    const safeTime = Math.max(0, Math.min(get().duration || 1000, time));
-    let media = get().mediaElement;
-    if (!media && typeof document !== 'undefined') {
-      media = document.querySelector('video, audio');
-      if (media) {
-        set({ mediaElement: media });
-      }
-    }
-    if (media) {
-      try {
-        media.currentTime = safeTime;
-      } catch (err) {
-        console.warn('Direct media seek error:', err);
-      }
-    }
+    const state = get();
+    const segs = state.segments || [];
+    const maxSegEnd = segs.length > 0 ? segs.reduce((m, s) => Math.max(m, Number(s?.end) || 0), 0) : 0;
+    const hasClips = Array.isArray(state.videoClips) && state.videoClips.length > 0 && (state.videoUrl || state.videoFile);
+    const maxDur = hasClips
+      ? Math.max(Number(state.duration) || 0, 0.1)
+      : Math.max(Number(state.duration) || 0, maxSegEnd, 0.1);
+    const safeTime = Math.max(0, Math.min(maxDur, Number(time) || 0));
+    // Update store timeline & enqueue a single coalesced seek in VideoPlayer
     set({ currentTime: safeTime, seekRequestTime: safeTime });
   },
 
@@ -1240,50 +1979,96 @@ export const useEditorStore = create((set, get) => ({
   togglePlay: () => {
     const state = get();
     let media = state.mediaElement;
-    if (!media && typeof document !== 'undefined') {
-      media = document.querySelector('video, audio');
+    if ((!media || !media.isConnected) && typeof document !== 'undefined') {
+      media = document.getElementById('studio-main-media') || document.querySelector('video, audio');
       if (media) {
         set({ mediaElement: media });
       }
     }
-    const { videoUrl, duration, isPlaying, currentTime } = state;
+    const { videoUrl, duration, isPlaying, currentTime, segments, isMediaLinked, mediaOffline } = state;
+    const maxSegEnd = Array.isArray(segments) && segments.length > 0
+      ? segments.reduce((m, s) => Math.max(m, Number(s?.end) || 0), 0)
+      : 0;
+    const hasMediaSource = Boolean(media && videoUrl && !(isMediaLinked && mediaOffline));
 
-    if (media && videoUrl) {
-      if (media.paused) {
-        // Guarantee media element is aligned with timeline playhead before starting
-        if (Math.abs(media.currentTime - currentTime) > 0.05) {
+    if (hasMediaSource) {
+      const playPending = Boolean(media.__acPlayPending);
+      const shouldPause = !media.paused || (isPlaying && playPending);
+      if (shouldPause) {
+        media.pause();
+        set({ isPlaying: false });
+      } else {
+        const hasClips = Array.isArray(state.videoClips) && state.videoClips.length > 0;
+        const effectiveEnd = hasClips
+          ? Math.max(0.1, Number(duration) || getEditedDuration(state.videoClips, state.sourceDuration))
+          : ((Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0) || duration || maxSegEnd || 0);
+        let targetStart = Math.max(0, Number(currentTime) || 0);
+        if (effectiveEnd > 0 && targetStart >= effectiveEnd - 0.05) {
+          targetStart = 0;
+          set({ currentTime: 0, seekRequestTime: 0 });
+        }
+        const rawDurForMap = Number(state.sourceDuration) || (Number.isFinite(media.duration) ? media.duration : 0) || effectiveEnd;
+        const targetSourceTime = timelineToSourceTime(targetStart, state.videoClips, rawDurForMap).sourceTime;
+
+        // If media decoder hit an error or unloaded source, reload first and let onCanPlay resume playback cleanly
+        if (media.error || media.networkState === 3 || media.networkState === 0) {
+          set({
+            isPlaying: true,
+            ...(targetStart > 0 ? { seekRequestTime: targetStart } : {})
+          });
           try {
-            media.currentTime = currentTime;
+            media.load();
+          } catch (err) {
+            console.warn('Media recovery load() error:', err);
+          }
+          return;
+        }
+
+        // Guarantee media element is aligned with underlying source position before starting
+        if (media.readyState >= 1 && Math.abs(media.currentTime - targetSourceTime) > 0.05) {
+          try {
+            media.currentTime = targetSourceTime;
           } catch (err) {
             console.warn('Sync media currentTime before play error:', err);
           }
+        } else if (media.readyState < 1 && targetStart > 0) {
+          set({ seekRequestTime: targetStart });
         }
-        if (media.currentTime >= (media.duration || duration || 0) - 0.05) {
-          media.currentTime = 0;
-          set({ currentTime: 0 });
-        }
+        set({ isPlaying: true });
+        media.__acPlayPending = true;
         const playPromise = media.play();
         if (playPromise !== undefined) {
           playPromise
             .then(() => {
+              media.__acPlayPending = false;
               set({ isPlaying: true });
             })
             .catch((err) => {
+              media.__acPlayPending = false;
+              if (err?.name === 'AbortError') {
+                // Only preserve isPlaying=true while actively seeking or waiting on initial media buffer
+                if (!media.seeking && media.readyState >= 2) {
+                  set({ isPlaying: !media.paused });
+                }
+                return;
+              }
               console.warn('Direct media playback play() error:', err);
-              if (err.name === 'NotAllowedError') {
+              if (err?.name === 'NotAllowedError') {
                 media.muted = true;
                 set({ isMuted: true, isPlaying: true });
-                media.play().catch(() => {});
+                media.play().catch(() => {
+                  set({ isPlaying: false });
+                });
+              } else {
+                set({ isPlaying: false });
               }
             });
+        } else {
+          media.__acPlayPending = false;
         }
-        set({ isPlaying: true });
-      } else {
-        media.pause();
-        set({ isPlaying: false });
       }
     } else {
-      // Software playback mode (no videoUrl loaded, previews timings)
+      // Software playback mode (offline or no video loaded, still previews caption timing)
       set({ isPlaying: !isPlaying });
     }
   },
@@ -1375,8 +2160,184 @@ export const useEditorStore = create((set, get) => ({
     }
   },
   
-  setSelectedSegmentId: (selectedSegmentId) => set({ selectedSegmentId }),
+  setSelectedSegmentId: (selectedSegmentId) => set((state) => ({
+    selectedSegmentId,
+    ...(selectedSegmentId ? { selectedClipId: null } : {})
+  })),
   setSelectedWordId: (selectedWordId) => set({ selectedWordId }),
+  setSelectedClipId: (selectedClipId) => set((state) => ({
+    selectedClipId,
+    ...(selectedClipId ? { selectedSegmentId: null, selectedWordId: null } : {})
+  })),
+  toggleLinkCaptionsToVideo: () => {
+    set((state) => ({ linkCaptionsToVideo: !state.linkCaptionsToVideo }));
+    get().triggerAutoSave();
+  },
+
+  // Multi-Clip Video Trimmer Actions (V1 + Linked Captions C1)
+  applyClipTrimSnapshot: ({ baseVideoClips, baseSegments, clipId, edge, targetSourceTime }) => {
+    const state = get();
+    const rawDur = state.sourceDuration || state.duration || 0.1;
+    const res = applyClipSourceTrim({
+      baseVideoClips,
+      baseSegments,
+      clipId,
+      edge,
+      targetSourceTime,
+      sourceDuration: rawDur,
+      linkCaptions: state.linkCaptionsToVideo
+    });
+    set({
+      videoClips: res.videoClips,
+      segments: res.segments,
+      duration: Math.max(0.1, res.editedDuration)
+    });
+    get().triggerAutoSave();
+    return res;
+  },
+
+  trimClipStart: (clipId, targetSourceStart) => {
+    const state = get();
+    get().pushHistoryState();
+    return get().applyClipTrimSnapshot({
+      baseVideoClips: state.videoClips,
+      baseSegments: state.segments,
+      clipId,
+      edge: 'start',
+      targetSourceTime: targetSourceStart
+    });
+  },
+
+  trimClipEnd: (clipId, targetSourceEnd) => {
+    const state = get();
+    get().pushHistoryState();
+    return get().applyClipTrimSnapshot({
+      baseVideoClips: state.videoClips,
+      baseSegments: state.segments,
+      clipId,
+      edge: 'end',
+      targetSourceTime: targetSourceEnd
+    });
+  },
+
+  trimActiveClipToPlayhead: (edge) => {
+    const state = get();
+    const rawDur = state.sourceDuration || state.duration || 0;
+    const normClips = normalizeVideoClips(state.videoClips, rawDur);
+    if (normClips.length === 0) return false;
+
+    const t = Math.max(0, Number(state.currentTime) || 0);
+    let targetClip = normClips.find(
+      (c) => c.id === state.selectedClipId && t >= c.start && t <= c.end
+    );
+    if (!targetClip) {
+      targetClip = normClips.find((c) => t >= c.start && t <= c.end) || normClips[0];
+    }
+    if (!targetClip) return false;
+
+    const { sourceTime } = timelineToSourceTime(t, normClips, rawDur);
+    get().pushHistoryState();
+    const res = get().applyClipTrimSnapshot({
+      baseVideoClips: normClips,
+      baseSegments: state.segments,
+      clipId: targetClip.id,
+      edge,
+      targetSourceTime: sourceTime
+    });
+    const updatedClip = res.videoClips.find((c) => c.id === targetClip.id);
+    if (updatedClip) {
+      set({ selectedClipId: updatedClip.id, selectedSegmentId: null });
+      get().seekTo(edge === 'start' ? updatedClip.start : Math.max(updatedClip.start, updatedClip.end - 0.02));
+    }
+    return true;
+  },
+
+  splitClipAtPlayhead: (preferredClipId = null) => {
+    const state = get();
+    const rawDur = state.sourceDuration || state.duration || 0;
+    if (!(rawDur > 0)) return false;
+    const normClips = normalizeVideoClips(state.videoClips, rawDur);
+    const res = splitVideoClipAtTime({
+      videoClips: normClips,
+      segments: state.segments,
+      timelineTime: state.currentTime,
+      clipId: preferredClipId || state.selectedClipId,
+      sourceDuration: rawDur,
+      linkCaptions: state.linkCaptionsToVideo
+    });
+    if (!res.didSplit) {
+      if (typeof state.showStudioToast === 'function') {
+        state.showStudioToast('Move playhead inside a clip (at least 0.2s from edges) to split.', { type: 'warning', duration: 2200 });
+      }
+      return false;
+    }
+    get().pushHistoryState();
+    set({
+      videoClips: res.videoClips,
+      segments: res.segments,
+      duration: Math.max(0.1, res.editedDuration),
+      selectedClipId: res.newClipId,
+      selectedSegmentId: null
+    });
+    get().triggerAutoSave();
+    return true;
+  },
+
+  deleteClip: (clipId) => {
+    const state = get();
+    const rawDur = state.sourceDuration || state.duration || 0;
+    const normClips = normalizeVideoClips(state.videoClips, rawDur);
+    const targetId = clipId || state.selectedClipId;
+    if (!targetId) return false;
+
+    if (normClips.length <= 1) {
+      if (typeof state.showStudioToast === 'function') {
+        state.showStudioToast('Cannot delete the only remaining video clip — drag its trim handles instead.', { type: 'warning' });
+      }
+      return false;
+    }
+
+    const res = deleteVideoClip({
+      videoClips: normClips,
+      segments: state.segments,
+      clipId: targetId,
+      sourceDuration: rawDur,
+      linkCaptions: state.linkCaptionsToVideo
+    });
+    if (res.blocked) return false;
+
+    get().pushHistoryState();
+    set({
+      videoClips: res.videoClips,
+      segments: res.segments,
+      duration: Math.max(0.1, res.editedDuration),
+      selectedClipId: res.nextSelectedClipId,
+      selectedSegmentId: null
+    });
+    get().seekTo(Math.min(state.currentTime || 0, res.editedDuration));
+    get().triggerAutoSave();
+    return true;
+  },
+
+  resetVideoClips: () => {
+    const state = get();
+    const rawDur = state.sourceDuration || state.duration || 0;
+    if (!(rawDur > 0) || !isTimelineEdited(state.videoClips, rawDur)) return;
+
+    get().pushHistoryState();
+    const nextSegments = state.linkCaptionsToVideo
+      ? unprojectTimelineSegmentsToSource(state.segments, state.videoClips, rawDur)
+      : state.segments;
+
+    set({
+      videoClips: createDefaultVideoClips(rawDur),
+      segments: nextSegments,
+      duration: rawDur,
+      sourceDuration: rawDur,
+      selectedClipId: null
+    });
+    get().triggerAutoSave();
+  },
 
   deleteSegment: (segmentId) => {
     get().pushHistoryState();
@@ -1489,55 +2450,102 @@ export const useEditorStore = create((set, get) => ({
   },
 
   splitSegmentAtPlayhead: (segmentId) => {
-    get().pushHistoryState();
-    set((state) => {
-      const segIndex = state.segments.findIndex((s) => s.id === segmentId);
-      if (segIndex === -1) return state;
+    const state = get();
+    const segIndex = state.segments.findIndex((s) => s.id === segmentId);
+    if (segIndex === -1) return;
 
-      const seg = state.segments[segIndex];
-      const t = state.currentTime;
-      if (t <= seg.start + 0.1 || t >= seg.end - 0.1) return state;
+    const seg = state.segments[segIndex];
+    const t = state.currentTime;
+    if (t <= seg.start + 0.05 || t >= seg.end - 0.05) return;
 
-      const words1 = [];
-      const words2 = [];
+    const words1 = [];
+    const words2 = [];
 
-      for (const w of seg.words || []) {
-        if (w.end <= t) {
-          words1.push(w);
-        } else if (w.start >= t) {
-          words2.push(w);
+    for (const w of seg.words || []) {
+      if (w.end <= t) {
+        words1.push(w);
+      } else if (w.start >= t) {
+        words2.push(w);
+      } else {
+        // Playhead is in the middle of a word: assign to the side with greater duration
+        if ((t - w.start) >= (w.end - t)) {
+          words1.push({ ...w, end: t });
         } else {
-          // Playhead is in the middle of a word: assign to the side with greater duration
-          if ((t - w.start) >= (w.end - t)) {
-            words1.push({ ...w, end: t });
-          } else {
-            words2.push({ ...w, start: t });
-          }
+          words2.push({ ...w, start: t });
         }
       }
+    }
 
-      if (words1.length === 0 || words2.length === 0) return state;
+    if (words1.length === 0 || words2.length === 0) return;
 
-      const seg1 = {
-        ...seg,
-        id: seg.id,
-        start: seg.start,
-        end: t,
-        text: words1.map((w) => w.word.trim()).join(' '),
-        words: words1
-      };
+    get().pushHistoryState();
 
-      const seg2 = {
-        ...seg,
-        id: `seg-${Math.random().toString(36).substring(2, 9)}`,
-        start: t,
-        end: words2[words2.length - 1].end,
-        text: words2.map((w) => w.word.trim()).join(' '),
-        words: words2
-      };
+    const seg1 = {
+      ...seg,
+      id: seg.id,
+      start: seg.start,
+      end: Math.round(t * 1000) / 1000,
+      text: words1.map((w) => w.word.trim()).join(' '),
+      emoji: words1.find((w) => w.emoji)?.emoji || null,
+      words: words1
+    };
 
-      const newSegments = [...state.segments];
-      newSegments.splice(segIndex, 1, seg1, seg2);
+    const seg2 = {
+      ...seg,
+      id: `seg-${Math.random().toString(36).substring(2, 9)}`,
+      start: Math.round(t * 1000) / 1000,
+      end: words2[words2.length - 1].end,
+      text: words2.map((w) => w.word.trim()).join(' '),
+      emoji: words2.find((w) => w.emoji)?.emoji || null,
+      words: words2
+    };
+
+    set((curr) => {
+      const idx = curr.segments.findIndex((s) => s.id === segmentId);
+      if (idx === -1) return curr;
+      const newSegments = [...curr.segments];
+      newSegments.splice(idx, 1, seg1, seg2);
+      return { segments: newSegments, selectedSegmentId: seg2.id };
+    });
+    get().triggerAutoSave();
+  },
+
+  splitSegmentAtWord: (segmentId, wordIndex) => {
+    const state = get();
+    const seg = state.segments.find((s) => s.id === segmentId);
+    if (!seg || !Array.isArray(seg.words) || wordIndex <= 0 || wordIndex >= seg.words.length) {
+      return;
+    }
+
+    get().pushHistoryState();
+    const words1 = seg.words.slice(0, wordIndex);
+    const words2 = seg.words.slice(wordIndex);
+
+    const seg1 = {
+      ...seg,
+      id: seg.id,
+      start: words1[0].start,
+      end: words1[words1.length - 1].end,
+      text: words1.map((w) => w.word.trim()).join(' '),
+      emoji: words1.find((w) => w.emoji)?.emoji || null,
+      words: words1
+    };
+
+    const seg2 = {
+      ...seg,
+      id: `seg-${Math.random().toString(36).substring(2, 9)}`,
+      start: words2[0].start,
+      end: words2[words2.length - 1].end,
+      text: words2.map((w) => w.word.trim()).join(' '),
+      emoji: words2.find((w) => w.emoji)?.emoji || null,
+      words: words2
+    };
+
+    set((curr) => {
+      const idx = curr.segments.findIndex((s) => s.id === segmentId);
+      if (idx === -1) return curr;
+      const newSegments = [...curr.segments];
+      newSegments.splice(idx, 1, seg1, seg2);
       return { segments: newSegments, selectedSegmentId: seg2.id };
     });
     get().triggerAutoSave();
@@ -1876,44 +2884,55 @@ export const useEditorStore = create((set, get) => ({
   },
 
   mergeSegmentWithNext: (segmentId) => {
+    const currentSegments = get().segments;
+    const index = currentSegments.findIndex((s) => s.id === segmentId);
+    if (index === -1 || index >= currentSegments.length - 1) return;
+
     get().pushHistoryState();
     set((state) => {
-      const index = state.segments.findIndex(s => s.id === segmentId);
-      if (index === -1 || index >= state.segments.length - 1) return state;
+      const idx = state.segments.findIndex((s) => s.id === segmentId);
+      if (idx === -1 || idx >= state.segments.length - 1) return state;
 
-      const seg1 = state.segments[index];
-      const seg2 = state.segments[index + 1];
+      const seg1 = state.segments[idx];
+      const seg2 = state.segments[idx + 1];
 
       const combinedWords = [...(seg1.words || []), ...(seg2.words || [])]
         .sort((a, b) => a.start - b.start);
-      const text = combinedWords.map(w => (w.word || '').trim()).join(' ');
+      const text = combinedWords.map((w) => (w.word || '').trim()).join(' ');
 
       const merged = {
+        ...seg1,
         id: seg1.id,
         start: seg1.start,
         end: seg2.end,
         text,
+        emoji: seg1.emoji || seg2.emoji || combinedWords.find((w) => w.emoji)?.emoji || null,
         words: combinedWords
       };
 
       const newSegments = [...state.segments];
-      newSegments.splice(index, 2, merged);
+      newSegments.splice(idx, 2, merged);
       return { segments: newSegments, selectedSegmentId: merged.id };
     });
+    get().triggerAutoSave();
   },
 
   duplicateSegment: (segmentId) => {
+    const currentSegments = get().segments;
+    const index = currentSegments.findIndex((s) => s.id === segmentId);
+    if (index === -1) return;
+
     get().pushHistoryState();
     set((state) => {
-      const index = state.segments.findIndex(s => s.id === segmentId);
-      if (index === -1) return state;
+      const idx = state.segments.findIndex((s) => s.id === segmentId);
+      if (idx === -1) return state;
 
-      const seg = state.segments[index];
+      const seg = state.segments[idx];
       const dur = seg.end - seg.start;
       const newStart = seg.end + 0.1;
       const newEnd = newStart + dur;
 
-      const shiftedWords = (seg.words || []).map(w => {
+      const shiftedWords = (seg.words || []).map((w) => {
         const delta = newStart - seg.start;
         return {
           ...w,
@@ -1924,16 +2943,19 @@ export const useEditorStore = create((set, get) => ({
       });
 
       const newSeg = {
+        ...seg,
         id: `seg-${Math.random().toString(36).substring(2, 9)}`,
         start: Math.round(newStart * 1000) / 1000,
         end: Math.round(newEnd * 1000) / 1000,
         text: seg.text,
+        emoji: seg.emoji || null,
         words: shiftedWords
       };
 
       const newSegments = [...state.segments, newSeg].sort((a, b) => a.start - b.start);
       return { segments: newSegments, selectedSegmentId: newSeg.id };
     });
+    get().triggerAutoSave();
   },
 
   updateWordTimestamp: (segmentId, wordId, newStart, newEnd) => {
@@ -1966,14 +2988,20 @@ export const useEditorStore = create((set, get) => ({
   },
 
   applyPreset: (presetId) => {
-    const found = PRESETS.find((p) => p.id === presetId);
+    const customList = get().customPresets || [];
+    const norm = String(presetId || '').trim().toLowerCase();
+    const targetId = norm === 'beast' ? 'mrbeast' : norm;
+    const found =
+      customList.find((p) => p.id === presetId || p.id.toLowerCase() === targetId) ||
+      PRESETS.find((p) => p.id === presetId || p.id.toLowerCase() === targetId);
     if (found) {
       const newStyle = sanitizeStyle(found.style);
       const prevMax = get().style.maxWordsPerSegment || 3;
       set({
-        activePresetId: presetId,
+        activePresetId: found.id,
         style: newStyle
       });
+      ensureFontLoaded(newStyle.fontFamily, newStyle.fontWeight || '900', newStyle.fontStyle || 'normal').catch(() => {});
       get().triggerAutoSave();
       if (newStyle.maxWordsPerSegment && newStyle.maxWordsPerSegment !== prevMax) {
         get().rechunkSegments(newStyle.maxWordsPerSegment);
@@ -1983,9 +3011,17 @@ export const useEditorStore = create((set, get) => ({
 
   updateStyle: (partialStyle) => {
     const prevMax = get().style.maxWordsPerSegment || 3;
-    set((state) => ({
-      style: sanitizeStyle({ ...state.style, ...partialStyle })
-    }));
+    const nextStyle = sanitizeStyle({ ...get().style, ...partialStyle });
+    set({
+      style: nextStyle
+    });
+    if (
+      partialStyle.fontFamily !== undefined ||
+      partialStyle.fontWeight !== undefined ||
+      partialStyle.fontStyle !== undefined
+    ) {
+      ensureFontLoaded(nextStyle.fontFamily, nextStyle.fontWeight || '900', nextStyle.fontStyle || 'normal').catch(() => {});
+    }
     get().triggerAutoSave();
 
     if (partialStyle.maxWordsPerSegment !== undefined && Number(partialStyle.maxWordsPerSegment) !== prevMax) {
@@ -2061,10 +3097,16 @@ export const useEditorStore = create((set, get) => ({
         throw new Error('Download request failed');
       }
 
+      if (_modelPollTimers.has(modelName)) {
+        clearInterval(_modelPollTimers.get(modelName));
+      }
+      let pollErrorCount = 0;
+      const MAX_POLL_ERRORS = 12;
       const pollInterval = setInterval(async () => {
         try {
           const pollRes = await fetch(`http://127.0.0.1:8000/api/models/download-progress/${modelName}`);
           if (pollRes.ok) {
+            pollErrorCount = 0;
             const statusData = await pollRes.json();
             set((state) => ({
               modelDownloadStates: {
@@ -2075,13 +3117,31 @@ export const useEditorStore = create((set, get) => ({
 
             if (statusData.status === 'completed' || statusData.status === 'error') {
               clearInterval(pollInterval);
+              _modelPollTimers.delete(modelName);
               get().fetchModelsStatus();
+            }
+          } else {
+            pollErrorCount++;
+            if (pollErrorCount >= MAX_POLL_ERRORS) {
+              clearInterval(pollInterval);
+              _modelPollTimers.delete(modelName);
             }
           }
         } catch {
-          // ignore poll errors
+          pollErrorCount++;
+          if (pollErrorCount >= MAX_POLL_ERRORS) {
+            clearInterval(pollInterval);
+            _modelPollTimers.delete(modelName);
+            set((state) => ({
+              modelDownloadStates: {
+                ...state.modelDownloadStates,
+                [modelName]: { status: 'error', percent: 0, error: 'Connection lost while polling model download' }
+              }
+            }));
+          }
         }
       }, 500);
+      _modelPollTimers.set(modelName, pollInterval);
     } catch (err) {
       set((state) => ({
         modelDownloadStates: {
@@ -2236,25 +3296,42 @@ export const useEditorStore = create((set, get) => ({
   },
 
   trackDependencyTask: (taskId) => {
+    if (_depTaskPollTimer) {
+      clearInterval(_depTaskPollTimer);
+      _depTaskPollTimer = null;
+    }
     set({ activeInstallTask: { id: taskId, status: 'running', percent: 10, logs: ['Starting background task...'] } });
+    let pollErrorCount = 0;
+    const MAX_POLL_ERRORS = 12;
     const pollInterval = setInterval(async () => {
       try {
         const res = await fetch(`http://127.0.0.1:8000/api/dependencies/task/${taskId}`);
         if (res.ok) {
+          pollErrorCount = 0;
           const task = await res.json();
           set({ activeInstallTask: task });
           if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
             clearInterval(pollInterval);
+            if (_depTaskPollTimer === pollInterval) _depTaskPollTimer = null;
             get().fetchDependenciesStatus(false);
             get().fetchVocalModelsStatus();
           }
         } else {
           clearInterval(pollInterval);
+          if (_depTaskPollTimer === pollInterval) _depTaskPollTimer = null;
         }
       } catch {
-        // ignore intermittent connection issues
+        pollErrorCount++;
+        if (pollErrorCount >= MAX_POLL_ERRORS) {
+          clearInterval(pollInterval);
+          if (_depTaskPollTimer === pollInterval) _depTaskPollTimer = null;
+          set((state) => ({
+            activeInstallTask: state.activeInstallTask ? { ...state.activeInstallTask, status: 'failed', error: 'Connection lost while polling task' } : null
+          }));
+        }
       }
     }, 750);
+    _depTaskPollTimer = pollInterval;
   },
 
   cancelDependencyTask: async (taskId) => {
@@ -2354,19 +3431,37 @@ export const useEditorStore = create((set, get) => ({
       chosenUrl = fallbackAudioUrl;
     }
 
+    const prevVideoUrl = get().videoUrl;
+    if (prevVideoUrl && prevVideoUrl !== chosenUrl) {
+      safeRevokeBlobUrl(prevVideoUrl);
+    }
+    const prevExportUrl = get().lastExportResult?.exportResultUrl;
+    if (prevExportUrl && prevExportUrl !== chosenUrl) {
+      safeRevokeBlobUrl(prevExportUrl);
+    }
+    videoSourceCache.clear();
+
     set({
       videoFile: null,
       videoUrl: chosenUrl,
       videoFilename: 'demo_audio.wav',
       duration: 14.52,
+      sourceDuration: 14.52,
+      videoClips: createDefaultVideoClips(14.52),
+      selectedClipId: null,
       currentTime: 0.0,
       isPlaying: false,
       isMuted: false,
       volume: 1.0,
       segments: DEMO_SEGMENTS,
-      activePresetId: 'hormozi',
+      activePresetId: 'default',
       style: sanitizeStyle(PRESETS[0].style),
-      audioPeaks: null
+      lastExportResult: null,
+      audioPeaks: null,
+      selectedSegmentId: null,
+      selectedWordId: null,
+      historyPast: [],
+      historyFuture: []
     });
     get().extractAudioWaveform();
   }

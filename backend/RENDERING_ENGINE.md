@@ -1,212 +1,52 @@
-# Rendering Engine Documentation
+# Rendering Engine Architecture
 
-## Problem: Preview vs Export Mismatch
+AutoCaption is built for **1:1 visual fidelity** between the live browser preview and exported MP4 videos across every aspect ratio (`9:16`, `16:9`, `1:1`, `4:5`) and output resolution.
 
-The original implementation had significant visual differences between the browser preview and final video export:
+---
 
-### Issues Identified:
-1. **Stroke Width Inflation (2x Over-stroking)**
-   - CSS `-webkit-text-stroke` with `paint-order: stroke fill` exposes only 50% of stroke outward
-   - ASS Outline expands 100% outward, doubling visible border thickness
-   - Result: Adjacent letters fuse into black blobs, sealing glyph counters (R, E, O, A, B)
+## 1. Canonical Scale & Dimension Rules
 
-2. **Missing Shadows on 0px Stroke**
-   - When `strokeWidth = 0px`, ASS `\xshad0\yshad0` disabled shadow layer entirely
-   - Text shadows disappeared in video export even when `shadowBlur` was active
+All typography, stroke widths, shadow offsets, border radii, and line metrics share a single canonical reference height of `1920px`:
 
-3. **Multi-line Vertical Drift**
-   - Different line-height distributions between CSS and ASS
-   - Bounding box center calculations differed
-   - Captions drifted lower in video export vs preview
-
-4. **Preview Thumbnails Clipped/Jagged**
-   - Mini-previews lacked `paint-order: stroke fill`
-   - Missing `display: inline-block` on thumbnail spans
-
-## Solution: CapCut-Style Browser Rendering Approach
-
-CapCut renders captions directly on HTML5 Canvas in the browser, then burns them into video. We've implemented two approaches:
-
-### Approach A: Improved ASS Renderer (Fast, Default)
-
-**File**: `backend/renderer.py`
-
-Key fixes applied:
-```python
-# CRITICAL: Halve stroke width to match CSS paint-order behavior
-ass_stroke_width = max(0, int(round((raw_stroke / 2.0) * scale)))
-
-# CRITICAL: Always include blur tag for shadows, independent of stroke
-blur_tag = f"\\blur{ass_blur}" if ass_blur > 0 else ""
-
-# Use measured line heights from preview for accurate positioning
-effective_line_h = int(round(measured_line_height * scale)) if measured_line_height else fallback_line_h
+```
+scale = target_height / 1920.0
 ```
 
-**Pros:**
-- Very fast (uses libass filter in FFmpeg)
-- Good enough for most use cases
-- Already integrated into existing pipeline
+- **Frontend Preview & Export**: `captionScene.js`, `captionCanvasRenderer.js`, and `layoutMeasurer.js` all compute geometry and typography in `height / 1920.0` units.
+- **Backend Engines**: Both `backend/renderer.py` (`ASS`) and `backend/dom_renderer.py` (`Chromium`) scale CSS typography parameters using `video_height / 1920.0` instead of width-only scaling.
+- **Even Dimensions**: Every render pipeline enforces even dimensions (`(dim // 2) * 2`, minimum `2`) so `yuv420p` encoders (`h264_nvenc`, `libx264`) never fail on odd frame sizes.
 
-**Cons:**
-- Still uses ASS which has inherent limitations
-- Slight differences in font kerning
-- Shadow blur is approximation, not true Gaussian
+---
 
-### Approach B: Canvas-Based Renderer (CapCut-Style, Exact Match)
+## 2. Three Export Pipelines
 
-**File**: `backend/canvas_renderer.py`
+### A. Hybrid Hardware Pipeline (`/api/render-hybrid` + `captionCanvasRenderer.js`) — Default
+1. The browser renders a transparent caption overlay track (Canvas 2D + Mediabunny / WebCodecs + preloaded Apple emojis) at exact project resolution and FPS.
+2. `App`/`ExportModal` streams the transparent overlay alongside project settings to `POST /api/render-hybrid`.
+3. FFmpeg hardware-composites the crisp browser-rendered caption overlay directly over the full-resolution source video using GPU (`h264_nvenc`) with automatic fallback to `libx264`.
 
-This approach replicates CapCut's method by:
-1. Extracting video frames
-2. Drawing captions with Pillow (Python Imaging Library)
-3. Matching CSS rendering exactly:
-   - Stroke drawn at 50% outward via careful compositing
-   - True Gaussian blur for shadows (`ImageFilter.GaussianBlur`)
-   - Identical line spacing and positioning
-   - Same font kerning as browser
+### B. Pure Browser Pipeline (`sceneExporter.js` + `captionCanvasRenderer.js`)
+- Zero-backend client-side video export using Canvas 2D compositing (`renderCompositeFrame`) and WebCodecs hardware encoding.
+- Supports audio-only sources via solid canvas background fill (`fillBackground`) and preloads all Apple emoji bitmaps via `preloadSceneEmojis` prior to encoding.
+- Automatically recycles and disposes WebCodecs encoders, canvases, and `VideoSourceCache` decoders in `finally` blocks.
 
-**Key Implementation Details:**
+### C. Backend Rendering Engines (`POST /api/render`)
 
-```python
-def create_text_with_stroke_and_shadow(...):
-    """
-    Replicate CSS paint-order: stroke fill
-    
-    CSS behavior:
-    - Stroke drawn first, centered on glyph edge (50% in, 50% out)
-    - Fill drawn on top, covering inner 50% of stroke
-    
-    Our implementation:
-    1. Draw shadow layer with Gaussian blur
-    2. Draw stroke at 2x width (full stroke)
-    3. Draw fill on top (covers inner half)
-    """
-    # Step 1: Shadow with true Gaussian blur
-    shadow_img = shadow_img.filter(ImageFilter.GaussianBlur(radius=shadow_blur / 2.0))
-    
-    # Step 2: Stroke (will be partially covered)
-    draw.text(..., stroke_width=int(stroke_width * 2))
-    
-    # Step 3: Fill on top
-    draw.text(..., fill=primary_color)
-```
+#### 1. Multi-Layer ASS Burn-In (`backend/renderer.py`)
+Used when `engine_type = "ass"` for high-speed FFmpeg `ass=...` filter burning:
+- **Layer 0 (Background Pill)**: Cubic-Bezier rounded-rectangle `\p1` vector path (`_build_rounded_rect_ass_path`) emitted when `backgroundEnabled` and `measured_word_boxes` are present, respecting `backgroundOpacity` and `rgba(...)` CSS alpha.
+- **Layer 1 (Outer Neon Glow & Base Words)**: Gaussian halo (`\blur` + `\1c` with `\bord0\shad0`) isolated behind the main glyph stroke, plus non-active word tokens in anchored-box mode.
+- **Layer 2 (Stroke Silhouette, Drop Shadow & Active Word)**: Matching CSS `paint-order: stroke fill`, `\bord` expands outward by `strokeWidth * scale * 0.5`. Independent `\xshad` / `\yshad` and `\blur` remain active even when `strokeWidth == 0` so drop shadows never vanish, paired with per-word micro-pause hold (`<= 150ms`) and ASS override tags (`pop`, `bounce`, `fade`, `scale`, `slide_up`, `glow`).
 
-**Pros:**
-- **Exact visual match** to browser preview
-- True Gaussian blur (not geometric offset)
-- Proper stroke rendering (50% outward)
-- Identical font kerning and subpixel rendering
-- Works with any CSS-compatible style
+#### 2. Headless DOM Renderer (`backend/dom_renderer.py`)
+Used when `engine_type = "dom"`:
+- Renders frame-accurate DOM overlays via headless browser/Playwright without external network font fetches.
+- Embeds local `.ttf` fonts from `backend/storage/fonts/` as an `@lru_cache` base64 `@font-face` stylesheet covering weights `400`, `700`, `800`, and `900`.
+- Escapes `ffconcat` file paths and runs clean FFmpeg NVENC/CPU video encoding with tree-level process termination on cancellation.
 
-**Cons:**
-- Slower than ASS (frame-by-frame rendering)
-- Larger intermediate files (PNG frames)
-- More CPU-intensive
+---
 
-**Usage:**
-```python
-from canvas_renderer import render_captioned_video_canvas
+## 3. Color Space & Aspect Ratio Framing
 
-render_captioned_video_canvas(
-    source_video_path="input.mp4",
-    output_video_path="output.mp4",
-    segments=segments,
-    style=style,
-    video_width=1080,
-    video_height=1920,
-    encoder_mode="cpu",  # or "gpu_nvenc"
-    progress_callback=on_progress
-)
-```
-
-### Frontend Fixes
-
-**File**: `frontend/src/components/VideoPlayer.jsx`
-```jsx
-// Halve stroke width to match CSS paint-order: stroke fill (50% outward)
-WebkitTextStroke: style.strokeWidth 
-  ? `${(style.strokeWidth / 2)}px ${style.strokeColor}` 
-  : 'none'
-```
-
-**File**: `frontend/src/engine/layoutMeasurer.js`
-```javascript
-// Halve stroke width in measurement to match preview
-if (strokeWidth > 0) {
-  span.style.webkitTextStroke = `${(strokeWidth / 2)}px ${strokeColor}`;
-}
-```
-
-**File**: `frontend/src/components/StyleInspector.jsx`
-```jsx
-// Preset thumbnails now use halved stroke width
-WebkitTextStroke: preset.style.strokeWidth 
-  ? `${(preset.style.strokeWidth / 2)}px ${preset.style.strokeColor}` 
-  : 'none'
-```
-
-## API Changes
-
-**File**: `backend/app.py`
-
-New optional parameter for render requests:
-```python
-class RenderRequest(BaseModel):
-    use_canvas_renderer: Optional[bool] = False  # CapCut-style exact matching
-```
-
-When `use_canvas_renderer=true`, the system uses the canvas-based approach for pixel-perfect preview matching.
-
-## Recommendations
-
-### For Most Users (Default):
-Use **Approach A (ASS)** with the fixes applied:
-- Fast rendering (< 1x video duration)
-- Good visual quality
-- Minor differences only noticeable on close inspection
-
-### For Perfectionists / Professional Output:
-Use **Approach B (Canvas)** when:
-- Exact preview match is critical
-- Client demands pixel-perfect results
-- Working with high-value content where quality matters more than speed
-- Testing new styles to verify they render correctly
-
-### Future Optimization:
-Consider hybrid approach:
-1. Use canvas renderer for first frame only to generate reference
-2. Compare ASS output to reference
-3. If difference < threshold, use ASS (fast path)
-4. If difference > threshold, use canvas (quality path)
-
-## Testing Checklist
-
-- [ ] Stroke width matches preview at 0px, 6px, 12px settings
-- [ ] Shadows appear with 0px stroke + shadowBlur > 0
-- [ ] Multi-line captions don't drift vertically
-- [ ] Active word animations match preview timing
-- [ ] Font kerning identical between preview and export
-- [ ] Glyph counters (holes in R, E, O, A, B) remain open
-- [ ] Preset thumbnails show accurate representation
-
-## Technical Comparison Table
-
-| Feature | CSS Preview | ASS (Old) | ASS (Fixed) | Canvas (CapCut) |
-|---------|-------------|-----------|-------------|-----------------|
-| Stroke Outward % | 50% | 100% | 50% (halved) | 50% (composited) |
-| Shadow Type | Gaussian Blur | Geometric + Blur | Geometric + Blur | True Gaussian |
-| Line Height | CSS 1.15 | ASS Default | Measured from Preview | CSS 1.15 |
-| Font Kerning | Browser Subpixel | libass Approximate | libass Approximate | Pillow (Close) |
-| Render Speed | N/A | **Fast** | **Fast** | Slow |
-| Visual Accuracy | Reference | Poor | Good | **Excellent** |
-
-## Conclusion
-
-The canvas-based approach (Approach B) is the closest to CapCut's method because it:
-1. Renders captions as images (not vector subtitles)
-2. Uses proper layer compositing (shadow → stroke → fill)
-3. Applies true Gaussian blur (not geometric approximation)
-4. Maintains full control over every pixel
-
-However, the improved ASS renderer (Approach A) is sufficient for most use cases and provides excellent speed/quality tradeoff.
+- **Color Preservation**: Sources are normalized toward **Rec.709** (`bt709`) color metadata (`color_primaries`, `color_trc`, `colorspace`) to match browser CSS color rendering and prevent washed-out gamma shifts.
+- **Cover-Fill Scaling**: Aspect ratio conversion uses `scale=W:H:force_original_aspect_ratio=increase,crop=W:H` to fill the target frame cleanly without unintended letterboxing.

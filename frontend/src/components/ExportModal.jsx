@@ -15,14 +15,18 @@ import {
   Ban,
   Sparkles,
   Film,
-  RefreshCw
+  RefreshCw,
+  FileText
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 import { ClientSceneExporter, exportTransparentCaptionTrack } from '../engine/sceneExporter';
 import { sanitizeStyle } from '../engine/presets';
 import { measureAllSegmentsLayout } from '../engine/layoutMeasurer';
 import { videoSourceCache } from '../engine/videoSourceCache';
 import { isTempOrGeneratedName } from '../engine/mediaLinker';
+import { isTimelineEdited } from '../engine/clipTimeline';
+import { downloadSubtitleFile } from '../engine/subtitleExporter';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
 
@@ -38,6 +42,8 @@ export const ExportModal = () => {
     videoWidth,
     videoHeight,
     duration,
+    sourceDuration,
+    videoClips,
     segments,
     style,
     backendAvailable,
@@ -51,8 +57,49 @@ export const ExportModal = () => {
     lastExportResult,
     setLastExportResult,
     videoBrightness,
-    videoContrast
-  } = useEditorStore();
+    videoContrast,
+    customKeywordRules,
+    getCustomDictionary,
+    getCustomEmphasisKeywords
+  } = useEditorStore(useShallow((state) => ({
+    isExportModalOpen: state.isExportModalOpen,
+    setExportModalOpen: state.setExportModalOpen,
+    videoFile: state.videoFile,
+    videoUrl: state.videoUrl,
+    videoFilename: state.videoFilename,
+    originalFilename: state.originalFilename,
+    videoFps: state.videoFps,
+    videoWidth: state.videoWidth,
+    videoHeight: state.videoHeight,
+    duration: state.duration,
+    sourceDuration: state.sourceDuration,
+    videoClips: state.videoClips,
+    segments: state.segments,
+    style: state.style,
+    backendAvailable: state.backendAvailable,
+    aspectRatio: state.aspectRatio,
+    linkedSourcePath: state.linkedSourcePath,
+    isMediaLinked: state.isMediaLinked,
+    activeProjectId: state.activeProjectId,
+    activeProjectTitle: state.activeProjectTitle,
+    replaceProjectVideo: state.replaceProjectVideo,
+    setUpscaleModalOpen: state.setUpscaleModalOpen,
+    lastExportResult: state.lastExportResult,
+    setLastExportResult: state.setLastExportResult,
+    videoBrightness: state.videoBrightness,
+    videoContrast: state.videoContrast,
+    customKeywordRules: state.customKeywordRules,
+    getCustomDictionary: state.getCustomDictionary,
+    getCustomEmphasisKeywords: state.getCustomEmphasisKeywords
+  })));
+
+  const isAudioOnly = Boolean(
+    (videoFile && videoFile.type && videoFile.type.startsWith('audio/')) ||
+    (videoFilename && /\.(wav|mp3|m4a|aac|flac)$/i.test(videoFilename)) ||
+    (videoUrl && (/\.(wav|mp3|m4a|aac|flac)$/i.test(videoUrl) || videoUrl.includes('demo_audio')))
+  );
+  const resolvedCustomDict = typeof getCustomDictionary === 'function' ? getCustomDictionary() : {};
+  const resolvedCustomKeywords = typeof getCustomEmphasisKeywords === 'function' ? getCustomEmphasisKeywords() : [];
 
   const getCleanProjectBase = () => {
     let raw = originalFilename || (videoFile && videoFile.name) || (linkedSourcePath && linkedSourcePath.split(/[/\\]/).pop());
@@ -248,8 +295,6 @@ export const ExportModal = () => {
     }
   }, [isExportModalOpen, activeProjectId, activeProjectTitle, videoFilename, isAlreadyUpscaled, nativeW, nativeH, aspectRatio]);
 
-  if (!isExportModalOpen) return null;
-
   const handleCancelExport = async () => {
     overlayCancelledRef.current = true;
     if (clientExporterRef.current) {
@@ -287,6 +332,24 @@ export const ExportModal = () => {
     setErrorMessage('Export cancelled by user.');
   };
 
+  useEffect(() => {
+    if (!isExportModalOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (isExporting) {
+          handleCancelExport();
+        }
+        setExportModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isExportModalOpen, isExporting]);
+
+  if (!isExportModalOpen) return null;
+
   const handleClose = () => {
     if (isExporting) {
       handleCancelExport();
@@ -309,15 +372,22 @@ export const ExportModal = () => {
     setExportResultUrl(null);
     setCleanResultUrl(null);
 
-    const [w, h] = resolution.split('x').map(Number);
+    const [rawW, rawH] = resolution.split('x').map(Number);
+    const w = Math.max(2, (Math.round(rawW) || 1080) & ~1);
+    const h = Math.max(2, (Math.round(rawH) || 1920) & ~1);
     let effectiveVideoUrl = videoUrl || (linkedSourcePath ? `${BACKEND_URL}/api/media/stream?path=${encodeURIComponent(linkedSourcePath)}` : '');
     let effectiveVideoFile = videoFile;
+    let tempUpscaledBlobUrl = null;
+
+    let effectiveFilename = videoFilename || (linkedSourcePath ? linkedSourcePath.split(/[/\\]/).pop() : (videoFile ? videoFile.name : ''));
+    const hasClipEdits = isTimelineEdited(videoClips, sourceDuration || duration);
+    const serializedClips = hasClipEdits
+      ? videoClips.map(({ sourceStart, sourceEnd }) => ({ sourceStart, sourceEnd }))
+      : null;
 
     try {
       let upscaledData = null;
       let upscaledCleanUrl = null;
-
-      let effectiveFilename = videoFilename || (linkedSourcePath ? linkedSourcePath.split(/[/\\]/).pop() : (videoFile ? videoFile.name : ''));
 
       // If user loaded a file in memory and it is not on backend disk, auto-upload first
       if (backendAvailable && videoFile instanceof File && !linkedSourcePath) {
@@ -364,7 +434,8 @@ export const ExportModal = () => {
           model_name: aiModel || 'realesr-animevideov3',
           target_width: w,
           target_height: h,
-          encoder_mode: encoderMode || 'gpu_nvenc'
+          encoder_mode: encoderMode || 'gpu_nvenc',
+          ...(serializedClips ? { video_clips: serializedClips } : {})
         };
 
         const res = await fetch(`${BACKEND_URL}/api/upscale`, {
@@ -457,6 +528,7 @@ export const ExportModal = () => {
         let upscaledBlobUrl = upscaledCleanUrl;
         if (upscaledBlob) {
           upscaledBlobUrl = URL.createObjectURL(upscaledBlob);
+          tempUpscaledBlobUrl = upscaledBlobUrl;
           upscaledFile = new File([upscaledBlob], upscaledData.output_filename, { type: 'video/mp4' });
         }
 
@@ -470,7 +542,8 @@ export const ExportModal = () => {
             linkedSourcePath: null,
             width: upscaledData.width || w,
             height: upscaledData.height || h,
-            fps: upscaledData.fps || videoFps || 30
+            fps: upscaledData.fps || videoFps || 30,
+            ...(hasClipEdits ? { newDuration: upscaledData.duration || duration, resetClips: true } : {})
           });
         }
 
@@ -508,6 +581,7 @@ export const ExportModal = () => {
       }
 
       const targetDuration = (upscaledData && upscaledData.duration) ? upscaledData.duration : (duration || 10);
+      const phase2Clips = (aiUpscale && upscaledData) ? null : serializedClips;
 
       if (renderEngine === 'hybrid' && backendAvailable && effectiveFilename) {
         // Hybrid Studio Overlay Pipeline (100% Original Video Color + 100% Previewer Caption Animation & Emojis)
@@ -530,6 +604,9 @@ export const ExportModal = () => {
           duration: targetDuration,
           segments,
           style: sanitizeStyle(style),
+          customDictionary: resolvedCustomDict,
+          customEmphasisKeywords: resolvedCustomKeywords,
+          isAudioOnly,
           onProgress: (stats) => {
             const basePct = aiUpscale ? 73 : 6;
             const pctRange = aiUpscale ? 12 : 36;
@@ -574,6 +651,9 @@ export const ExportModal = () => {
         formData.append('brightness', String((videoBrightness || 100) / 100));
         formData.append('contrast', String((videoContrast || 100) / 100));
         formData.append('video_duration', String(targetDuration));
+        if (phase2Clips) {
+          formData.append('video_clips', JSON.stringify(phase2Clips));
+        }
 
         const renderRes = await fetch(`${BACKEND_URL}/api/render-hybrid`, {
           method: 'POST',
@@ -686,7 +766,8 @@ export const ExportModal = () => {
           fps: calculatedFps,
           video_quality: quality === 'very_high' ? 'crf18' : quality === 'medium' ? 'crf26' : 'crf20',
           brightness: (videoBrightness || 100) / 100,
-          contrast: (videoContrast || 100) / 100
+          contrast: (videoContrast || 100) / 100,
+          ...(phase2Clips ? { video_clips: phase2Clips } : {})
         };
 
         const renderRes = await fetch(`${BACKEND_URL}/api/render`, {
@@ -800,10 +881,15 @@ export const ExportModal = () => {
           videoFile: effectiveVideoFile,
           videoUrl: effectiveVideoUrl,
           duration: targetDuration,
+          sourceDuration: sourceDuration || duration,
+          videoClips: phase2Clips ? videoClips : null,
           segments,
           style: sanitizeStyle(style),
           brightness: videoBrightness || 100,
           contrast: videoContrast || 100,
+          customDictionary: resolvedCustomDict,
+          customEmphasisKeywords: resolvedCustomKeywords,
+          isAudioOnly,
           onProgress: (stats) => {
             const basePct = aiUpscale ? 72 : 5;
             const pctRange = aiUpscale ? 27 : 94;
@@ -852,6 +938,10 @@ export const ExportModal = () => {
         setErrorMessage(err.message || 'Export failed.');
       }
       setIsExporting(false);
+    } finally {
+      if (tempUpscaledBlobUrl) {
+        try { URL.revokeObjectURL(tempUpscaledBlobUrl); } catch (_) {}
+      }
     }
   };
 
@@ -1415,6 +1505,65 @@ export const ExportModal = () => {
                   60 FPS (Ultra Smooth 60Hz)
                 </option>
               </select>
+            </div>
+          </div>
+
+
+          {/* Instant Subtitle Export (.SRT / .VTT) */}
+          <div style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+            padding: '8px 10px',
+            borderRadius: 'var(--radius-md)',
+            background: 'var(--bg-surface)',
+            border: '1px solid var(--border-subtle)'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+              <FileText size={13} color="var(--accent-bright-blue)" />
+              <div>
+                <div style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)' }}>
+                  Subtitle Track Export ({(segments || []).length} cues)
+                </div>
+                <div style={{ fontSize: '9.5px', color: 'var(--text-tertiary)' }}>
+                  Instant download honoring edited words &amp; video trims
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+              <button
+                type="button"
+                disabled={!segments || segments.length === 0}
+                onClick={() => downloadSubtitleFile({
+                  segments,
+                  format: 'srt',
+                  baseName: finalBaseName,
+                  maxDuration: duration > 0 ? duration : null
+                })}
+                className="btn-secondary"
+                style={{ fontSize: '10.5px', padding: '4px 9px', opacity: (!segments || segments.length === 0) ? 0.45 : 1 }}
+                title="Download SubRip (.srt) subtitle file"
+              >
+                <Download size={11} />
+                <span>.SRT</span>
+              </button>
+              <button
+                type="button"
+                disabled={!segments || segments.length === 0}
+                onClick={() => downloadSubtitleFile({
+                  segments,
+                  format: 'vtt',
+                  baseName: finalBaseName,
+                  maxDuration: duration > 0 ? duration : null
+                })}
+                className="btn-secondary"
+                style={{ fontSize: '10.5px', padding: '4px 9px', opacity: (!segments || segments.length === 0) ? 0.45 : 1 }}
+                title="Download WebVTT (.vtt) subtitle file"
+              >
+                <Download size={11} />
+                <span>.VTT</span>
+              </button>
             </div>
           </div>
 

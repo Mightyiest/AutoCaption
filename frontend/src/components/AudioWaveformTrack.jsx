@@ -1,31 +1,45 @@
 import React, { useRef, useEffect, useCallback } from 'react';
 import { Volume2, Loader2, Music } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 import { contentXToTime, snapTime } from '../engine/timelineGeometry';
+import { timelineToSourceTime, getCutMarkerTimes } from '../engine/clipTimeline';
+
+const MAX_CANVAS_BACKING_PX = 8192;
 
 export const AudioWaveformTrack = ({
   totalDuration,
   pps,
-  currentTime,
   onSeek
 }) => {
   const canvasRef = useRef(null);
   const trackRef = useRef(null);
+  const progressOverlayRef = useRef(null);
 
   const {
     audioPeaks,
     isExtractingAudio,
-    videoFilename,
     videoFps,
     timelineSnapEnabled,
     segments,
+    videoClips,
+    sourceDuration,
     theme
-  } = useEditorStore();
+  } = useEditorStore(useShallow((state) => ({
+    audioPeaks: state.audioPeaks,
+    isExtractingAudio: state.isExtractingAudio,
+    videoFps: state.videoFps,
+    timelineSnapEnabled: state.timelineSnapEnabled,
+    segments: state.segments,
+    videoClips: state.videoClips,
+    sourceDuration: state.sourceDuration,
+    theme: state.theme
+  })));
 
   const trackWidth = Math.max(10, totalDuration * pps);
   const trackHeight = 36;
 
-  // Draw Audio Waveform on Canvas
+  // Draw static Audio Waveform on Canvas (independent of currentTime so 60fps playback never redraws)
   const drawWaveform = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -33,30 +47,33 @@ export const AudioWaveformTrack = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const width = Math.floor(trackWidth);
+    const width = Math.max(10, Math.floor(trackWidth));
     const height = trackHeight;
 
-    // Handle high DPI crisp rendering
-    const dpr = window.devicePixelRatio || 1;
-    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-      canvas.width = width * dpr;
-      canvas.height = height * dpr;
+    // Cap backing store to browser-safe limit (8192px) so ultra-zoomed long timelines never go blank
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const desiredBackingW = width * dpr;
+    const scaleRatio = desiredBackingW > MAX_CANVAS_BACKING_PX ? (MAX_CANVAS_BACKING_PX / desiredBackingW) : 1;
+    const backingW = Math.max(1, Math.floor(desiredBackingW * scaleRatio));
+    const backingH = Math.max(1, Math.floor(height * dpr));
+
+    if (canvas.width !== backingW || canvas.height !== backingH) {
+      canvas.width = backingW;
+      canvas.height = backingH;
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
     }
 
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.scale(dpr * scaleRatio, dpr);
     ctx.clearRect(0, 0, width, height);
 
     const centerY = height / 2;
-    const playheadPx = currentTime * pps;
 
     // Read theme styling from computed style
     const computed = window.getComputedStyle(canvas);
     const themeBg = computed.getPropertyValue('--bg-surface').trim() || (theme === 'light' ? '#F8F8FA' : '#1c1c1e');
-    const playedColor = computed.getPropertyValue('--accent-primary').trim() || (theme === 'light' ? '#0F172A' : '#E2E8F0');
-    const unplayedColor = theme === 'light' ? 'rgba(0, 0, 0, 0.22)' : 'rgba(255, 255, 255, 0.32)';
+    const barColor = theme === 'light' ? 'rgba(15, 23, 42, 0.34)' : 'rgba(226, 232, 240, 0.42)';
     const placeholderColor = theme === 'light' ? 'rgba(0, 0, 0, 0.10)' : 'rgba(255, 255, 255, 0.12)';
     const centerLineColor = theme === 'light' ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.06)';
 
@@ -75,7 +92,8 @@ export const AudioWaveformTrack = ({
     if (!audioPeaks || audioPeaks.length === 0) {
       // Empty or loading state placeholder bars
       ctx.fillStyle = placeholderColor;
-      for (let x = 0; x < width; x += 4) {
+      const step = Math.max(4, Math.ceil(width / 2048));
+      for (let x = 0; x < width; x += step) {
         const h = 4 + Math.sin(x * 0.05) * 3;
         ctx.fillRect(x, centerY - h / 2, 2, h);
       }
@@ -84,41 +102,62 @@ export const AudioWaveformTrack = ({
     }
 
     const totalSamples = audioPeaks.length;
-    const samplesPerSec = totalSamples / Math.max(0.1, totalDuration);
+    const rawDuration = Math.max(0.1, sourceDuration || totalDuration);
+    const samplesPerSec = totalSamples / rawDuration;
 
-    // Render bar-by-bar (step = 2px or 3px depending on density)
+    // Render bar-by-bar mapped through active Video V1 clips so cut sections ripple seamlessly
     const barWidth = pps > 100 ? 2 : pps > 40 ? 1.5 : 1;
-    const barSpacing = barWidth <= 1 ? 1 : 2;
+    const minStep = Math.max(barWidth + (barWidth <= 1 ? 1 : 2), width / 4096);
 
-    for (let x = 0; x < width; x += (barWidth + barSpacing)) {
+    ctx.fillStyle = barColor;
+    for (let x = 0; x < width; x += minStep) {
       const timeAtX = x / pps;
-      const sampleIdx = Math.floor(timeAtX * samplesPerSec);
+      const { sourceTime } = timelineToSourceTime(timeAtX, videoClips, rawDuration);
+      const sampleIdx = Math.floor(sourceTime * samplesPerSec);
 
       if (sampleIdx >= 0 && sampleIdx < totalSamples) {
         const amp = audioPeaks[sampleIdx] || 0.05;
-        // Symmetrical wave height with a minimum of 2px
         const barHeight = Math.max(2, amp * (height - 6));
         const topY = centerY - barHeight / 2;
-
-        const isPlayed = x <= playheadPx;
-
-        if (isPlayed) {
-          ctx.fillStyle = playedColor;
-        } else {
-          ctx.fillStyle = unplayedColor;
-        }
-
-        // Draw rounded/clean vertical bar
         ctx.fillRect(x, topY, barWidth, barHeight);
       }
     }
 
+    // Draw vertical cut-seam dividers matching V1 clip boundaries
+    const cutTimes = getCutMarkerTimes(videoClips);
+    if (cutTimes.length > 0) {
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+      ctx.lineWidth = 1.5;
+      for (const ct of cutTimes) {
+        const seamX = Math.round(ct * pps);
+        ctx.beginPath();
+        ctx.moveTo(seamX, 1);
+        ctx.lineTo(seamX, height - 1);
+        ctx.stroke();
+      }
+    }
+
     ctx.restore();
-  }, [trackWidth, trackHeight, currentTime, pps, totalDuration, audioPeaks, theme]);
+  }, [trackWidth, trackHeight, pps, totalDuration, sourceDuration, videoClips, audioPeaks, theme]);
 
   useEffect(() => {
     drawWaveform();
   }, [drawWaveform]);
+
+  // Lightweight 60fps played-progress overlay via direct store subscription (zero React re-renders)
+  useEffect(() => {
+    const updateProgressOverlay = (timeVal) => {
+      if (!progressOverlayRef.current) return;
+      const px = Math.max(0, Math.min(trackWidth, (Number(timeVal) || 0) * pps));
+      progressOverlayRef.current.style.width = `${px}px`;
+    };
+    updateProgressOverlay(useEditorStore.getState().currentTime);
+    return useEditorStore.subscribe((state, prevState) => {
+      if (state.currentTime !== prevState.currentTime) {
+        updateProgressOverlay(state.currentTime);
+      }
+    });
+  }, [pps, trackWidth]);
 
   // Direct Click/Drag Scrub on Waveform
   const handlePointerDown = (e) => {
@@ -132,7 +171,7 @@ export const AudioWaveformTrack = ({
       let targetTime = contentXToTime(x, pps);
 
       if (timelineSnapEnabled) {
-        targetTime = snapTime({ targetTime, currentTime, segments, fps: videoFps || 30, enabled: true });
+        targetTime = snapTime({ targetTime, currentTime: -999, segments, fps: videoFps || 30, enabled: true });
       }
 
       onSeek(Math.max(0, Math.min(totalDuration, targetTime)));
@@ -141,10 +180,14 @@ export const AudioWaveformTrack = ({
     const handleUp = () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      window.removeEventListener('blur', handleUp);
     };
 
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+    window.addEventListener('blur', handleUp);
     handleMove(e);
   };
 
@@ -173,6 +216,21 @@ export const AudioWaveformTrack = ({
           position: 'absolute',
           inset: 0,
           pointerEvents: 'none'
+        }}
+      />
+
+      {/* Lightweight GPU-friendly Played Region Tint */}
+      <div
+        ref={progressOverlayRef}
+        style={{
+          position: 'absolute',
+          left: 0,
+          top: 0,
+          bottom: 0,
+          width: '0px',
+          backgroundColor: theme === 'light' ? 'rgba(15, 23, 42, 0.10)' : 'rgba(56, 189, 248, 0.14)',
+          pointerEvents: 'none',
+          willChange: 'width'
         }}
       />
 

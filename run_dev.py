@@ -23,20 +23,18 @@ def colorize(text: str, color_code: str) -> str:
 
 def stream_logs(pipe, prefix: str, color_code: str):
     """Stream subprocess stdout/stderr line-by-line with colored prefix."""
-    try:
-        for line in iter(pipe.readline, ''):
+    while True:
+        try:
+            line = pipe.readline()
             if not line:
                 break
             line_str = line.rstrip('\r\n')
             if line_str:
                 print(f"{colorize(f'[{prefix}]', color_code)} {line_str}", flush=True)
-    except Exception:
-        pass
-    finally:
-        try:
-            pipe.close()
+        except OSError:
+            break
         except Exception:
-            pass
+            continue
 
 def kill_process_tree(proc: subprocess.Popen):
     """Cleanly terminate a process and all of its spawned child processes."""
@@ -84,6 +82,7 @@ def main():
 
     # Prepare execution environment and resolve PATH
     candidate_dirs = [
+        os.path.join(backend_dir, "venv", "Scripts"),
         os.path.expandvars(r"%LOCALAPPDATA%\Programs\nodejs"),
         os.path.expandvars(r"%ProgramFiles%\nodejs"),
         os.path.expandvars(r"%ProgramFiles(x86)%\nodejs"),
@@ -101,10 +100,14 @@ def main():
     env = os.environ.copy()
     env["PATH"] = augmented_path
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     env["FORCE_COLOR"] = "1"
 
     # Start FastAPI Backend
-    backend_cmd = [sys.executable, "-u", "app.py"]
+    venv_py = os.path.join(backend_dir, "venv", "Scripts", "python.exe")
+    py_exec = venv_py if os.path.exists(venv_py) else sys.executable
+    backend_cmd = [py_exec, "-u", "app.py"]
     try:
         backend_proc = subprocess.Popen(
             backend_cmd,
@@ -112,6 +115,8 @@ def main():
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             env=env
         )
@@ -139,6 +144,8 @@ def main():
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             env=env,
             shell=(sys.platform == "win32")

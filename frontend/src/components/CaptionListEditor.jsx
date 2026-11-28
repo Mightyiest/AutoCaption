@@ -19,20 +19,176 @@ import {
   Smile,
   Flame,
   Star,
-  Wand2
+  Wand2,
+  Filter,
+  Download
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
-import { formatTimecode } from '../engine/animator';
+import { formatTimecode, findActiveSegmentId } from '../engine/animator';
 import { isPowerKeyword } from '../engine/emphasisEngine';
 import { FullEmojiPicker } from './FullEmojiPicker';
 import { getAppleEmojiUrl } from '../engine/appleEmojiHelper';
+import { downloadSubtitleFile } from '../engine/subtitleExporter';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
+
+const ExpandedWordBadges = React.memo(({
+  seg,
+  style,
+  seekTo,
+  splitSegmentAtWord,
+  setActiveEmojiPicker,
+  toggleWordEmphasis
+}) => {
+  const currentTime = useEditorStore((s) => s.currentTime);
+  const wordCount = seg.words?.length || 0;
+
+  return (
+    <div style={{
+      marginTop: '4px',
+      padding: '5px',
+      background: 'var(--bg-canvas)',
+      border: '1px solid var(--border-subtle)',
+      borderRadius: 'var(--radius-sm)',
+      display: 'flex',
+      flexWrap: 'wrap',
+      gap: '4px',
+      position: 'relative'
+    }}>
+      {(seg.words || []).map((w, wIdx) => {
+        const isWordActive = currentTime >= w.start && currentTime <= w.end;
+        const isEmphasized = (style?.autoEmphasisEnabled !== false) && (w.isEmphasized !== undefined ? Boolean(w.isEmphasized) : isPowerKeyword(w.word));
+
+        return (
+          <div
+            key={w.id || wIdx}
+            style={{ position: 'relative', display: 'inline-flex' }}
+          >
+            <div
+              onClick={(e) => {
+                e.stopPropagation();
+                seekTo(w.start);
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '3px',
+                padding: '2px 5px',
+                borderRadius: '4px',
+                background: isWordActive
+                  ? 'var(--accent-primary)'
+                  : isEmphasized
+                  ? 'var(--accent-subtle)'
+                  : 'var(--bg-panel)',
+                border: isEmphasized ? '1px solid var(--border-hover)' : '1px solid var(--border-subtle)',
+                color: isWordActive ? '#FFFFFF' : isEmphasized ? (style?.emphasisColor || 'var(--text-primary)') : 'var(--text-secondary)',
+                fontSize: '10px',
+                fontWeight: isEmphasized ? '700' : '500',
+                cursor: 'pointer',
+                transition: 'all var(--transition-fast)'
+              }}
+              title={`Jump to ${formatTimecode(w.start)}`}
+            >
+              <span>{w.word}</span>
+
+              {/* Emoji Badge / Trigger */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setActiveEmojiPicker({ segId: seg.id, wordId: w.id, currentEmoji: w.emoji });
+                }}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  padding: 0,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  opacity: w.emoji ? 1 : 0.4
+                }}
+                title={w.emoji ? `Emoji: ${w.emoji}` : 'Add Apple emoji'}
+              >
+                {w.emoji ? (
+                  <img
+                    src={getAppleEmojiUrl(w.emoji)}
+                    alt={w.emoji}
+                    style={{ width: '13px', height: '13px', objectFit: 'contain' }}
+                    onError={(evt) => {
+                      evt.currentTarget.style.display = 'none';
+                      if (evt.currentTarget.nextSibling) {
+                        evt.currentTarget.nextSibling.style.display = 'inline';
+                      }
+                    }}
+                  />
+                ) : (
+                  <Smile size={10} />
+                )}
+                {w.emoji && (
+                  <span style={{ display: 'none', fontSize: '11px', lineHeight: 1 }}>{w.emoji}</span>
+                )}
+              </button>
+
+              {wIdx > 0 && wIdx < wordCount && splitSegmentAtWord && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    splitSegmentAtWord(seg.id, w.id);
+                  }}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    padding: 0,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    color: isWordActive ? '#FFFFFF' : 'var(--text-tertiary)',
+                    opacity: 0.7
+                  }}
+                  title="Split caption line before this word"
+                >
+                  <Scissors size={9} />
+                </button>
+              )}
+
+              {/* Emphasis 1-Click Toggle */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleWordEmphasis(seg.id, w.id);
+                }}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  padding: 0,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  color: isEmphasized ? (style?.emphasisColor || 'var(--accent-primary)') : 'var(--text-tertiary)',
+                  opacity: isEmphasized ? 1 : 0.4
+                }}
+                title={isEmphasized ? 'Remove emphasis' : 'Add keyword punch emphasis'}
+              >
+                <Zap size={9} fill={isEmphasized ? (style?.emphasisColor || 'var(--accent-primary)') : 'none'} />
+              </button>
+
+              <span style={{ fontSize: '8px', opacity: 0.5, fontFamily: 'SF Mono, monospace' }}>
+                {w.start.toFixed(1)}s
+              </span>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
 
 export const CaptionListEditor = () => {
   const {
     segments,
-    currentTime,
     seekTo,
     selectedSegmentId,
     setSelectedSegmentId,
@@ -41,6 +197,7 @@ export const CaptionListEditor = () => {
     mergeSegmentWithNext,
     duplicateSegment,
     splitSegmentAtPlayhead,
+    splitSegmentAtWord,
     setSegments,
     isTranscribing,
     setIsTranscribing,
@@ -56,8 +213,46 @@ export const CaptionListEditor = () => {
     clearAllSegments,
     autoEnhanceWithAI,
     toggleWordEmphasis,
-    setWordEmoji
-  } = useEditorStore();
+    setWordEmoji,
+    duration,
+    activeProjectTitle,
+    cleanupRules,
+    setKeywordLibraryInitialTab,
+    setKeywordLibraryModalOpen
+  } = useEditorStore(useShallow((s) => ({
+    segments: s.segments,
+    seekTo: s.seekTo,
+    selectedSegmentId: s.selectedSegmentId,
+    setSelectedSegmentId: s.setSelectedSegmentId,
+    updateSegmentText: s.updateSegmentText,
+    deleteSegment: s.deleteSegment,
+    mergeSegmentWithNext: s.mergeSegmentWithNext,
+    duplicateSegment: s.duplicateSegment,
+    splitSegmentAtPlayhead: s.splitSegmentAtPlayhead,
+    splitSegmentAtWord: s.splitSegmentAtWord,
+    setSegments: s.setSegments,
+    isTranscribing: s.isTranscribing,
+    setIsTranscribing: s.setIsTranscribing,
+    videoFile: s.videoFile,
+    videoFilename: s.videoFilename,
+    style: s.style,
+    pushHistoryState: s.pushHistoryState,
+    selectedModel: s.selectedModel,
+    ensureModelDownloaded: s.ensureModelDownloaded,
+    backendAvailable: s.backendAvailable,
+    triggerVideoPicker: s.triggerVideoPicker,
+    setTranscribeModalOpen: s.setTranscribeModalOpen,
+    clearAllSegments: s.clearAllSegments,
+    autoEnhanceWithAI: s.autoEnhanceWithAI,
+    toggleWordEmphasis: s.toggleWordEmphasis,
+    setWordEmoji: s.setWordEmoji,
+    duration: s.duration,
+    activeProjectTitle: s.activeProjectTitle,
+    cleanupRules: s.cleanupRules,
+    setKeywordLibraryInitialTab: s.setKeywordLibraryInitialTab,
+    setKeywordLibraryModalOpen: s.setKeywordLibraryModalOpen
+  })));
+  const activeSegmentId = useEditorStore((s) => findActiveSegmentId(s.segments, s.currentTime));
 
   const [editingSegmentId, setEditingSegmentId] = useState(null);
   const [draftText, setDraftText] = useState('');
@@ -99,7 +294,7 @@ export const CaptionListEditor = () => {
 
   const handleAddNewSegment = () => {
     pushHistoryState();
-    const newStart = Math.round(Math.max(0, currentTime) * 100) / 100;
+    const newStart = Math.round(Math.max(0, useEditorStore.getState().currentTime) * 100) / 100;
     const newEnd = Math.round((newStart + 1.5) * 100) / 100;
     const newSeg = {
       id: `seg-${Math.random().toString(36).substring(2, 9)}`,
@@ -267,6 +462,70 @@ export const CaptionListEditor = () => {
             </button>
           )}
         </div>
+
+        {/* Quick Tools Row: Cleanup Rules + SRT / VTT Export */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', marginTop: '6px' }}>
+          <button
+            type="button"
+            onClick={() => {
+              setKeywordLibraryInitialTab('cleanup');
+              setKeywordLibraryModalOpen(true);
+            }}
+            className="btn-secondary"
+            style={{ fontSize: '10px', padding: '3px 7px', gap: '4px' }}
+            title="Manage saved auto-replace & word-removal cleanup rules"
+          >
+            <Filter size={10} />
+            <span>Cleanup Rules{(cleanupRules || []).filter((r) => r.enabled).length > 0 ? ` (${(cleanupRules || []).filter((r) => r.enabled).length})` : ''}</span>
+          </button>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+            <button
+              type="button"
+              disabled={!segments || segments.length === 0}
+              onClick={() => downloadSubtitleFile({
+                segments,
+                format: 'srt',
+                baseName: activeProjectTitle || videoFilename || 'subtitles',
+                maxDuration: duration > 0 ? duration : null
+              })}
+              className="btn-ghost"
+              style={{
+                fontSize: '10px',
+                padding: '3px 6px',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 'var(--radius-sm)',
+                opacity: (!segments || segments.length === 0) ? 0.4 : 1
+              }}
+              title="Export edited captions as .SRT"
+            >
+              <Download size={9} />
+              <span>SRT</span>
+            </button>
+            <button
+              type="button"
+              disabled={!segments || segments.length === 0}
+              onClick={() => downloadSubtitleFile({
+                segments,
+                format: 'vtt',
+                baseName: activeProjectTitle || videoFilename || 'subtitles',
+                maxDuration: duration > 0 ? duration : null
+              })}
+              className="btn-ghost"
+              style={{
+                fontSize: '10px',
+                padding: '3px 6px',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 'var(--radius-sm)',
+                opacity: (!segments || segments.length === 0) ? 0.4 : 1
+              }}
+              title="Export edited captions as .VTT"
+            >
+              <Download size={9} />
+              <span>VTT</span>
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Caption Cards List */}
@@ -341,7 +600,7 @@ export const CaptionListEditor = () => {
           </div>
         ) : (
           filteredSegments.map((seg, sIdx) => {
-            const isCurrentlyPlaying = currentTime >= seg.start && currentTime <= seg.end;
+            const isCurrentlyPlaying = activeSegmentId === seg.id;
             const isSelected = selectedSegmentId === seg.id;
             const isEditing = editingSegmentId === seg.id;
             const isWordsExpanded = expandedWordSegmentIds.has(seg.id);
@@ -630,122 +889,14 @@ export const CaptionListEditor = () => {
                   </button>
 
                   {isWordsExpanded && (
-                    <div style={{
-                      marginTop: '4px',
-                      padding: '5px',
-                      background: 'var(--bg-canvas)',
-                      border: '1px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-sm)',
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      gap: '4px',
-                      position: 'relative'
-                    }}>
-                      {(seg.words || []).map((w, wIdx) => {
-                        const isWordActive = currentTime >= w.start && currentTime <= w.end;
-                        const isEmphasized = (style?.autoEmphasisEnabled !== false) && (w.isEmphasized !== undefined ? Boolean(w.isEmphasized) : isPowerKeyword(w.word));
-                        const isPickerOpen = activeEmojiPicker?.segId === seg.id && activeEmojiPicker?.wordId === w.id;
-
-                        return (
-                          <div
-                            key={w.id || wIdx}
-                            style={{ position: 'relative', display: 'inline-flex' }}
-                          >
-                            <div
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                seekTo(w.start);
-                              }}
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '3px',
-                                padding: '2px 5px',
-                                borderRadius: '4px',
-                                background: isWordActive 
-                                  ? 'var(--accent-primary)' 
-                                  : isEmphasized 
-                                  ? 'var(--accent-subtle)' 
-                                  : 'var(--bg-panel)',
-                                border: isEmphasized ? '1px solid var(--border-hover)' : '1px solid var(--border-subtle)',
-                                color: isWordActive ? '#FFFFFF' : isEmphasized ? (style?.emphasisColor || 'var(--text-primary)') : 'var(--text-secondary)',
-                                fontSize: '10px',
-                                fontWeight: isEmphasized ? '700' : '500',
-                                cursor: 'pointer',
-                                transition: 'all var(--transition-fast)'
-                              }}
-                              title={`Jump to ${formatTimecode(w.start)}`}
-                            >
-                              <span>{w.word}</span>
-
-                              {/* Emoji Badge / Trigger */}
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setActiveEmojiPicker({ segId: seg.id, wordId: w.id, currentEmoji: w.emoji });
-                                }}
-                                style={{
-                                  background: 'none',
-                                  border: 'none',
-                                  padding: 0,
-                                  cursor: 'pointer',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  opacity: w.emoji ? 1 : 0.4
-                                }}
-                                title={w.emoji ? `Emoji: ${w.emoji}` : 'Add Apple emoji'}
-                              >
-                                {w.emoji ? (
-                                  <img
-                                    src={getAppleEmojiUrl(w.emoji)}
-                                    alt={w.emoji}
-                                    style={{ width: '13px', height: '13px', objectFit: 'contain' }}
-                                    onError={(evt) => {
-                                      evt.currentTarget.style.display = 'none';
-                                      if (evt.currentTarget.nextSibling) {
-                                        evt.currentTarget.nextSibling.style.display = 'inline';
-                                      }
-                                    }}
-                                  />
-                                ) : (
-                                  <Smile size={10} />
-                                )}
-                                {w.emoji && (
-                                  <span style={{ display: 'none', fontSize: '11px', lineHeight: 1 }}>{w.emoji}</span>
-                                )}
-                              </button>
-
-                              {/* Emphasis 1-Click Toggle */}
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleWordEmphasis(seg.id, w.id);
-                                }}
-                                style={{
-                                  background: 'none',
-                                  border: 'none',
-                                  padding: 0,
-                                  cursor: 'pointer',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  color: isEmphasized ? (style.emphasisColor || 'var(--accent-primary)') : 'var(--text-tertiary)',
-                                  opacity: isEmphasized ? 1 : 0.4
-                                }}
-                                title={isEmphasized ? 'Remove emphasis' : 'Add keyword punch emphasis'}
-                              >
-                                <Zap size={9} fill={isEmphasized ? (style.emphasisColor || 'var(--accent-primary)') : 'none'} />
-                              </button>
-
-                              <span style={{ fontSize: '8px', opacity: 0.5, fontFamily: 'SF Mono, monospace' }}>
-                                {w.start.toFixed(1)}s
-                              </span>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <ExpandedWordBadges
+                      seg={seg}
+                      style={style}
+                      seekTo={seekTo}
+                      splitSegmentAtWord={splitSegmentAtWord}
+                      setActiveEmojiPicker={setActiveEmojiPicker}
+                      toggleWordEmphasis={toggleWordEmphasis}
+                    />
                   )}
                 </div>
               </div>

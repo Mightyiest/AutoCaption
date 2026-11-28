@@ -9,17 +9,51 @@ import {
   Maximize2, 
   Undo2, 
   Redo2, 
-  Navigation 
+  Navigation,
+  Link2,
+  RotateCcw,
+  Film
 } from 'lucide-react';
 import { formatTimecode } from '../engine/animator';
+import { useEditorStore } from '../store/useEditorStore';
+
+const TimecodeBadge = React.memo(({ propCurrentTime, totalDuration }) => {
+  const storeCurrentTime = useEditorStore((s) => s.currentTime);
+  const currentTime = propCurrentTime !== undefined ? propCurrentTime : storeCurrentTime;
+  return (
+    <div style={{
+      display: 'flex',
+      alignItems: 'center',
+      gap: '5px',
+      background: 'var(--bg-surface)',
+      padding: '2px 8px',
+      borderRadius: 'var(--radius-sm)',
+      border: '1px solid var(--border-subtle)',
+      fontFamily: 'SF Mono, Menlo, monospace'
+    }}>
+      <span style={{ color: 'var(--accent-primary)', fontWeight: '700', fontSize: '11px' }}>
+        {formatTimecode(currentTime)}
+      </span>
+      <span style={{ color: 'var(--text-tertiary)', fontSize: '10px' }}>/</span>
+      <span style={{ color: 'var(--text-secondary)', fontWeight: '600', fontSize: '11px' }}>
+        {formatTimecode(totalDuration)}
+      </span>
+    </div>
+  );
+});
 
 export const TimelineToolbar = ({
-  currentTime = 0,
+  currentTime,
   totalDuration = 10,
   historyPast = [],
   historyFuture = [],
   selectedSegment = null,
+  selectedClip = null,
+  selectedClipIndex = -1,
   segmentsCount = 0,
+  clipsCount = 1,
+  isVideoEdited = false,
+  linkCaptionsToVideo = true,
   timelineSnapEnabled = true,
   followPlayhead = false,
   timelineZoom = 1.0,
@@ -28,6 +62,12 @@ export const TimelineToolbar = ({
   onSplitSelected,
   onDeleteSelected,
   onFocusSelected,
+  onSplitClip,
+  onTrimClipIn,
+  onTrimClipOut,
+  onDeleteClip,
+  onResetVideoClips,
+  onToggleLinkCaptions,
   onToggleSnap,
   onToggleFollowPlayhead,
   onZoomIn,
@@ -55,24 +95,7 @@ export const TimelineToolbar = ({
         </div>
 
         {/* Prominent Timecode Badge */}
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '5px',
-          background: 'var(--bg-surface)',
-          padding: '2px 8px',
-          borderRadius: 'var(--radius-sm)',
-          border: '1px solid var(--border-subtle)',
-          fontFamily: 'SF Mono, Menlo, monospace'
-        }}>
-          <span style={{ color: 'var(--accent-primary)', fontWeight: '700', fontSize: '11px' }}>
-            {formatTimecode(currentTime)}
-          </span>
-          <span style={{ color: 'var(--text-tertiary)', fontSize: '10px' }}>/</span>
-          <span style={{ color: 'var(--text-secondary)', fontWeight: '600', fontSize: '11px' }}>
-            {formatTimecode(totalDuration)}
-          </span>
-        </div>
+        <TimecodeBadge propCurrentTime={currentTime} totalDuration={totalDuration} />
 
         {/* Undo / Redo */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '1px', marginLeft: '4px' }}>
@@ -97,8 +120,66 @@ export const TimelineToolbar = ({
         </div>
       </div>
 
-      {/* Center: Selected Block Controls */}
-      {selectedSegment ? (
+      {/* Center: Context-Aware Clip / Caption Controls */}
+      {selectedClip ? (
+        <div style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '5px',
+          background: 'rgba(245, 158, 11, 0.14)',
+          padding: '2px 8px',
+          borderRadius: 'var(--radius-sm)',
+          border: '1px solid rgba(245, 158, 11, 0.4)'
+        }}>
+          <Film size={11} color="#F59E0B" />
+          <span style={{ fontSize: '11px', color: 'var(--text-primary)', fontWeight: '600' }}>
+            Clip #{selectedClipIndex >= 0 ? selectedClipIndex + 1 : 1} ({(selectedClip.end - selectedClip.start).toFixed(2)}s)
+          </span>
+          <button
+            onClick={(e) => { e.currentTarget.blur(); onSplitClip?.(); }}
+            className="btn-ghost"
+            style={{ padding: '1px 5px', fontSize: '10px', height: '18px' }}
+            title="Split clip at playhead (S / B)"
+          >
+            <Scissors size={10} /> Split
+          </button>
+          <button
+            onClick={(e) => { e.currentTarget.blur(); onTrimClipIn?.(); }}
+            className="btn-ghost"
+            style={{ padding: '1px 5px', fontSize: '10px', height: '18px', fontFamily: 'SF Mono, monospace' }}
+            title="Trim clip start to playhead ([)"
+          >
+            [ In
+          </button>
+          <button
+            onClick={(e) => { e.currentTarget.blur(); onTrimClipOut?.(); }}
+            className="btn-ghost"
+            style={{ padding: '1px 5px', fontSize: '10px', height: '18px', fontFamily: 'SF Mono, monospace' }}
+            title="Trim clip end to playhead (])"
+          >
+            Out ]
+          </button>
+          <button
+            onClick={(e) => { e.currentTarget.blur(); onDeleteClip?.(); }}
+            disabled={clipsCount <= 1}
+            className="btn-ghost"
+            style={{ padding: '1px 4px', fontSize: '10px', height: '18px', color: 'var(--system-error)', opacity: clipsCount <= 1 ? 0.35 : 1 }}
+            title={clipsCount <= 1 ? 'Drag handles to trim single clip' : 'Ripple delete selected clip (Del)'}
+          >
+            <Trash2 size={10} /> Delete
+          </button>
+          {isVideoEdited && (
+            <button
+              onClick={(e) => { e.currentTarget.blur(); onResetVideoClips?.(); }}
+              className="btn-ghost"
+              style={{ padding: '1px 5px', fontSize: '10px', height: '18px', color: '#F59E0B' }}
+              title="Restore full untrimmed video"
+            >
+              <RotateCcw size={10} /> Reset
+            </button>
+          )}
+        </div>
+      ) : selectedSegment ? (
         <div style={{
           display: 'flex',
           alignItems: 'center',
@@ -112,7 +193,7 @@ export const TimelineToolbar = ({
             Selected: "{selectedSegment.text.slice(0, 18)}..."
           </span>
           <button
-            onClick={onSplitSelected}
+            onClick={(e) => { e.currentTarget.blur(); onSplitSelected?.(); }}
             className="btn-ghost"
             style={{ padding: '1px 4px', fontSize: '10px', height: '18px' }}
             title="Split at playhead (S)"
@@ -120,7 +201,7 @@ export const TimelineToolbar = ({
             <Scissors size={10} /> Split
           </button>
           <button
-            onClick={onDeleteSelected}
+            onClick={(e) => { e.currentTarget.blur(); onDeleteSelected?.(); }}
             className="btn-ghost"
             style={{ padding: '1px 4px', fontSize: '10px', height: '18px', color: 'var(--system-error)' }}
             title="Delete block (Del)"
@@ -128,7 +209,7 @@ export const TimelineToolbar = ({
             <Trash2 size={10} /> Delete
           </button>
           <button
-            onClick={onFocusSelected}
+            onClick={(e) => { e.currentTarget.blur(); onFocusSelected?.(); }}
             className="btn-ghost"
             style={{ padding: '1px 4px', fontSize: '10px', height: '18px', color: 'var(--text-primary)' }}
             title="Zoom & focus block"
@@ -137,13 +218,56 @@ export const TimelineToolbar = ({
           </button>
         </div>
       ) : (
-        <div style={{ fontSize: '11px', fontWeight: '500', color: 'var(--text-secondary)' }}>
-          {segmentsCount} Captions
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '11px', fontWeight: '500', color: 'var(--text-secondary)' }}>
+          <button
+            onClick={(e) => { e.currentTarget.blur(); onSplitClip?.(); }}
+            className="btn-ghost"
+            style={{
+              padding: '2px 7px',
+              fontSize: '10.5px',
+              height: '20px',
+              color: 'var(--text-primary)',
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)'
+            }}
+            title="Split video clip at playhead (S / B)"
+          >
+            <Scissors size={10} color="#F59E0B" /> Split Clip
+          </button>
+          <span>{clipsCount} {clipsCount === 1 ? 'Clip' : 'Clips'} • {segmentsCount} Captions</span>
+          {isVideoEdited && (
+            <button
+              onClick={(e) => { e.currentTarget.blur(); onResetVideoClips?.(); }}
+              className="btn-ghost"
+              style={{ padding: '2px 6px', fontSize: '10px', height: '20px', color: '#F59E0B' }}
+              title="Reset all video trim/split edits"
+            >
+              <RotateCcw size={10} /> Reset Trim
+            </button>
+          )}
         </div>
       )}
 
-      {/* Right: Snapping, Follow Playhead, & Zoom Toolbar */}
+      {/* Right: Link Captions, Snapping, Follow Playhead, & Zoom Toolbar */}
       <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+        {/* Link Captions Toggle */}
+        <button
+          onClick={(e) => { e.currentTarget.blur(); onToggleLinkCaptions?.(); }}
+          className="btn-ghost"
+          style={{
+            padding: '2px 6px',
+            fontSize: '10px',
+            color: linkCaptionsToVideo ? '#F59E0B' : 'var(--text-tertiary)',
+            background: linkCaptionsToVideo ? 'rgba(245, 158, 11, 0.14)' : 'transparent',
+            border: linkCaptionsToVideo ? '1px solid rgba(245, 158, 11, 0.35)' : '1px solid transparent'
+          }}
+          title={linkCaptionsToVideo
+            ? 'Captions Linked: Video trims & cuts auto-ripple captions (Click to unlink)'
+            : 'Captions Unlinked: Video trims & cuts keep captions fixed in place'}
+        >
+          <Link2 size={11} /> Link Captions
+        </button>
+
         {/* Snapping Toggle */}
         <button
           onClick={onToggleSnap}

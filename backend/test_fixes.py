@@ -3,6 +3,9 @@ import sys
 import unittest
 import json
 import io
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 from fastapi.testclient import TestClient
 from app import app, EXPORTS_DIR, BASE_DIR
 

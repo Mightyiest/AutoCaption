@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Palette, 
   Type, 
@@ -18,11 +18,23 @@ import {
   Flame,
   Wand2,
   Star,
-  BookOpen
+  BookOpen,
+  Search,
+  RefreshCw,
+  BookmarkPlus,
+  Copy,
+  Trash2,
+  Edit3,
+  Download,
+  Upload,
+  Save,
+  X
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
-import { PRESETS } from '../engine/presets';
+import { PRESETS, colorWithOpacity } from '../engine/presets';
 import { getAppleEmojiUrl } from '../engine/appleEmojiHelper';
+import { BUILT_IN_FONTS, ensureFontLoaded } from '../engine/fontLoader';
 
 const FONTS = [
   { 
@@ -87,6 +99,17 @@ const FONT_WEIGHTS = [
 export const StyleInspector = () => {
   const [activeTab, setActiveTab] = useState('presets'); // 'presets' | 'typography' | 'colors' | 'animation' | 'ai_effects'
   const [enhancedResult, setEnhancedResult] = useState(null);
+  const [fontSourceFilter, setFontSourceFilter] = useState('all'); // 'all' | 'builtin' | 'adobe_cc' | 'pc_system'
+  const [fontSearchQuery, setFontSearchQuery] = useState('');
+
+  // Custom Preset Creator / Manager UI state
+  const [isCreatingPreset, setIsCreatingPreset] = useState(false);
+  const [newPresetName, setNewPresetName] = useState('');
+  const [newPresetDesc, setNewPresetDesc] = useState('');
+  const [newPresetBadge, setNewPresetBadge] = useState('CUSTOM');
+  const [renamingPresetId, setRenamingPresetId] = useState(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const importPresetsInputRef = useRef(null);
 
   const { 
     style, 
@@ -100,11 +123,169 @@ export const StyleInspector = () => {
     setRemovePunctuation,
     autoEnhanceWithAI,
     customKeywordRules,
-    setKeywordLibraryModalOpen
-  } = useEditorStore();
+    setKeywordLibraryModalOpen,
+    fontLibrary,
+    fontLibraryCounts,
+    fontLibraryLoading,
+    fetchFontLibrary,
+    customPresets,
+    fetchCustomPresets,
+    saveCurrentStyleAsPreset,
+    updateCustomPreset,
+    duplicateCustomPreset,
+    deleteCustomPreset,
+    importCustomPresets,
+    exportCustomPresets,
+    showStudioToast
+  } = useEditorStore(useShallow((s) => ({
+    style: s.style,
+    activePresetId: s.activePresetId,
+    updateStyle: s.updateStyle,
+    applyPreset: s.applyPreset,
+    pushHistoryState: s.pushHistoryState,
+    stripAllPunctuation: s.stripAllPunctuation,
+    rechunkSegments: s.rechunkSegments,
+    removePunctuation: s.removePunctuation,
+    setRemovePunctuation: s.setRemovePunctuation,
+    autoEnhanceWithAI: s.autoEnhanceWithAI,
+    customKeywordRules: s.customKeywordRules,
+    setKeywordLibraryModalOpen: s.setKeywordLibraryModalOpen,
+    fontLibrary: s.fontLibrary,
+    fontLibraryCounts: s.fontLibraryCounts,
+    fontLibraryLoading: s.fontLibraryLoading,
+    fetchFontLibrary: s.fetchFontLibrary,
+    customPresets: s.customPresets,
+    fetchCustomPresets: s.fetchCustomPresets,
+    saveCurrentStyleAsPreset: s.saveCurrentStyleAsPreset,
+    updateCustomPreset: s.updateCustomPreset,
+    duplicateCustomPreset: s.duplicateCustomPreset,
+    deleteCustomPreset: s.deleteCustomPreset,
+    importCustomPresets: s.importCustomPresets,
+    exportCustomPresets: s.exportCustomPresets,
+    showStudioToast: s.showStudioToast
+  })));
+
+  useEffect(() => {
+    if ((fontLibrary || []).length <= BUILT_IN_FONTS.length && !fontLibraryLoading) {
+      fetchFontLibrary(false);
+    }
+    fetchCustomPresets();
+  }, []);
+
+  const filteredFonts = useMemo(() => {
+    const list = Array.isArray(fontLibrary) && fontLibrary.length > 0 ? fontLibrary : BUILT_IN_FONTS;
+    const q = fontSearchQuery.trim().toLowerCase();
+    return list.filter((f) => {
+      if (fontSourceFilter !== 'all' && (f.source || 'builtin') !== fontSourceFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        String(f.name || '').toLowerCase().includes(q) ||
+        String(f.badge || '').toLowerCase().includes(q)
+      );
+    });
+  }, [fontLibrary, fontSourceFilter, fontSearchQuery]);
+
+  // Preload built-in & custom preset fonts so cards preview in their true typeface (including Adobe CC & PC fonts)
+  useEffect(() => {
+    if (activeTab === 'presets') {
+      BUILT_IN_FONTS.forEach((f) => {
+        ensureFontLoaded(f.name, '600', 'normal').catch(() => {});
+        ensureFontLoaded(f.name, '700', 'normal').catch(() => {});
+        ensureFontLoaded(f.name, '800', 'normal').catch(() => {});
+      });
+      (customPresets || []).forEach((p) => {
+        if (p?.style?.fontFamily) {
+          ensureFontLoaded(p.style.fontFamily, p.style.fontWeight || '900', p.style.fontStyle || 'normal').catch(() => {});
+        }
+      });
+      return;
+    }
+    if (activeTab !== 'typography') return;
+    filteredFonts.slice(0, 18).forEach((f) => {
+      ensureFontLoaded(f.value || f.name, style?.fontWeight || '900', style?.fontStyle || 'normal').catch(() => {});
+    });
+  }, [activeTab, filteredFonts, customPresets, style?.fontWeight, style?.fontStyle]);
+
+  const activeCustomPreset = useMemo(
+    () => (customPresets || []).find((p) => p.id === activePresetId) || null,
+    [customPresets, activePresetId]
+  );
+
+  const handleSaveNewPreset = async (e) => {
+    if (e) e.preventDefault();
+    const trimmed = newPresetName.trim();
+    if (!trimmed) return;
+    const res = await saveCurrentStyleAsPreset({
+      name: trimmed,
+      description: newPresetDesc.trim() || `${style.fontFamily} ${style.fontSize}px custom style`,
+      badge: newPresetBadge.trim() || 'CUSTOM'
+    });
+    if (res?.success) {
+      setNewPresetName('');
+      setNewPresetDesc('');
+      setNewPresetBadge('CUSTOM');
+      setIsCreatingPreset(false);
+    }
+  };
+
+  const handleImportPresetsFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      await importCustomPresets(parsed, false);
+    } catch (err) {
+      if (typeof showStudioToast === 'function') {
+        showStudioToast(`Invalid preset JSON file: ${err.message}`, { type: 'error' });
+      }
+    }
+  };
+
+  const handleCommitPresetRename = async (presetId) => {
+    const nextName = renameDraft.trim();
+    setRenamingPresetId(null);
+    setRenameDraft('');
+    if (!nextName) return;
+    await updateCustomPreset(presetId, { name: nextName });
+  };
+
+  const handleSyncFonts = async () => {
+    const res = await fetchFontLibrary(true);
+    if (res?.success && typeof showStudioToast === 'function') {
+      const c = res.counts || {};
+      showStudioToast(
+        `Synced ${c.adobe_cc || 0} Adobe CC & ${c.pc_system || 0} PC fonts`,
+        { type: 'success' }
+      );
+    }
+  };
 
   const handleStyleChange = (key, value) => {
     updateStyle({ [key]: value });
+  };
+
+  const isPillEnabled = Boolean(style.backgroundEnabled && style.backgroundColor && style.backgroundColor !== 'transparent');
+  const currentRadius = Number(style.borderRadius ?? 0);
+  const safeShadowPickerHex = /^#[0-9a-f]{6}$/i.test(String(style.shadowColor || ''))
+    ? style.shadowColor
+    : '#000000';
+
+  const enablePillWithColor = (colorHex) => {
+    const nextColor = colorHex && colorHex !== 'transparent' ? colorHex : '#1C1C1E';
+    const hasPadding = (Number(style.backgroundPaddingX || 0) > 0) || (Number(style.backgroundPaddingY || 0) > 0) || (Number(style.backgroundPadding || 0) > 0);
+    updateStyle({
+      backgroundEnabled: true,
+      backgroundColor: nextColor,
+      backgroundOpacity: Number(style.backgroundOpacity ?? 85) > 0 ? Number(style.backgroundOpacity ?? 85) : 85,
+      backgroundPadding: hasPadding ? style.backgroundPadding : 12,
+      backgroundPaddingX: Number(style.backgroundPaddingX || 0) > 0 ? style.backgroundPaddingX : 18,
+      backgroundPaddingY: Number(style.backgroundPaddingY || 0) > 0 ? style.backgroundPaddingY : 10,
+      borderRadius: currentRadius > 0 ? currentRadius : 999
+    });
   };
 
   const handleRunAIEnhance = (e) => {
@@ -186,8 +367,357 @@ export const StyleInspector = () => {
             TAB 1: PRESETS
            ========================================================================= */}
         {activeTab === 'presets' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <span style={{ fontSize: '10px', fontWeight: '600', color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            {/* Custom Preset Creator & Actions Bar */}
+            <div style={{
+              padding: '9px 10px',
+              borderRadius: 'var(--radius-md)',
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--bg-surface)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                <span style={{ fontSize: '10px', fontWeight: '700', color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                  My Custom Presets ({(customPresets || []).length})
+                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                  <button
+                    type="button"
+                    onClick={() => importPresetsInputRef.current?.click()}
+                    className="btn-ghost"
+                    style={{ padding: '3px 6px', fontSize: '9.5px', color: 'var(--text-secondary)' }}
+                    title="Import custom presets JSON"
+                  >
+                    <Upload size={10} />
+                    <span>Import</span>
+                  </button>
+                  {(customPresets || []).length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => exportCustomPresets()}
+                      className="btn-ghost"
+                      style={{ padding: '3px 6px', fontSize: '9.5px', color: 'var(--text-secondary)' }}
+                      title="Export all custom presets to JSON"
+                    >
+                      <Download size={10} />
+                      <span>Export</span>
+                    </button>
+                  )}
+                  <input
+                    ref={importPresetsInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    style={{ display: 'none' }}
+                    onChange={handleImportPresetsFile}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: '5px' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsCreatingPreset(!isCreatingPreset);
+                    if (!isCreatingPreset && !newPresetName) {
+                      setNewPresetName(`${style.fontFamily || 'Custom'} Style`);
+                    }
+                  }}
+                  className="btn-primary"
+                  style={{ flex: 1, justifyContent: 'center', padding: '6px 8px', fontSize: '11px', gap: '5px' }}
+                  title="Save current editor font, spacing, placement, colors, pill & animation as a reusable preset"
+                >
+                  <BookmarkPlus size={12} />
+                  <span>{isCreatingPreset ? 'Cancel' : 'Save Current Style'}</span>
+                </button>
+
+                {activeCustomPreset && !isCreatingPreset && (
+                  <button
+                    type="button"
+                    onClick={() => updateCustomPreset(activeCustomPreset.id, { style })}
+                    className="btn-secondary"
+                    style={{ padding: '6px 9px', fontSize: '10.5px', gap: '4px' }}
+                    title={`Overwrite "${activeCustomPreset.name}" with current style settings`}
+                  >
+                    <Save size={11} />
+                    <span>Update</span>
+                  </button>
+                )}
+              </div>
+
+              {isCreatingPreset && (
+                <form onSubmit={handleSaveNewPreset} style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '4px', borderTop: '1px solid var(--border-subtle)' }}>
+                  <input
+                    type="text"
+                    value={newPresetName}
+                    onChange={(e) => setNewPresetName(e.target.value)}
+                    placeholder="Preset name (e.g. Alphabet Soup Viral)"
+                    autoFocus
+                    style={{
+                      width: '100%',
+                      padding: '6px 8px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: '1px solid var(--border-hover)',
+                      background: 'var(--bg-panel)',
+                      color: 'var(--text-primary)',
+                      fontSize: '11.5px',
+                      outline: 'none'
+                    }}
+                  />
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px', gap: '5px' }}>
+                    <input
+                      type="text"
+                      value={newPresetDesc}
+                      onChange={(e) => setNewPresetDesc(e.target.value)}
+                      placeholder="Short description (optional)"
+                      style={{
+                        width: '100%',
+                        padding: '5px 8px',
+                        borderRadius: 'var(--radius-sm)',
+                        border: '1px solid var(--border-subtle)',
+                        background: 'var(--bg-panel)',
+                        color: 'var(--text-primary)',
+                        fontSize: '10.5px',
+                        outline: 'none'
+                      }}
+                    />
+                    <input
+                      type="text"
+                      value={newPresetBadge}
+                      onChange={(e) => setNewPresetBadge(e.target.value.slice(0, 14))}
+                      placeholder="Badge"
+                      style={{
+                        width: '100%',
+                        padding: '5px 7px',
+                        borderRadius: 'var(--radius-sm)',
+                        border: '1px solid var(--border-subtle)',
+                        background: 'var(--bg-panel)',
+                        color: 'var(--text-primary)',
+                        fontSize: '10px',
+                        textTransform: 'uppercase',
+                        outline: 'none'
+                      }}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '9.5px', color: 'var(--text-tertiary)' }}>
+                    <span>Captures {style.fontFamily} • {style.fontSize}px • Y:{style.positionY}%</span>
+                    <button
+                      type="submit"
+                      disabled={!newPresetName.trim()}
+                      className="btn-primary"
+                      style={{ padding: '4px 10px', fontSize: '10.5px', opacity: !newPresetName.trim() ? 0.5 : 1 }}
+                    >
+                      <Check size={11} />
+                      <span>Save Preset</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+
+            {/* Saved Custom Presets List */}
+            {(customPresets || []).length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
+                {customPresets.map((preset) => {
+                  const isSelected = activePresetId === preset.id;
+                  const isRenaming = renamingPresetId === preset.id;
+
+                  return (
+                    <div
+                      key={preset.id}
+                      onClick={() => !isRenaming && applyPreset(preset.id)}
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 'var(--radius-md)',
+                        cursor: isRenaming ? 'default' : 'pointer',
+                        border: isSelected ? '1.5px solid var(--accent-primary)' : '1px solid var(--border-subtle)',
+                        background: isSelected ? 'var(--bg-active)' : 'var(--bg-panel)',
+                        boxShadow: isSelected ? '0 1px 4px rgba(0, 0, 0, 0.1)' : 'var(--shadow-subtle)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '6px',
+                        transition: 'all var(--transition-fast)'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                        {isRenaming ? (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            style={{ display: 'flex', alignItems: 'center', gap: '4px', flex: 1 }}
+                          >
+                            <input
+                              type="text"
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') handleCommitPresetRename(preset.id);
+                                if (e.key === 'Escape') {
+                                  setRenamingPresetId(null);
+                                  setRenameDraft('');
+                                }
+                              }}
+                              autoFocus
+                              style={{
+                                flex: 1,
+                                padding: '3px 6px',
+                                fontSize: '11.5px',
+                                borderRadius: '4px',
+                                border: '1px solid var(--accent-primary)',
+                                background: 'var(--bg-surface)',
+                                color: 'var(--text-primary)',
+                                outline: 'none'
+                              }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleCommitPresetRename(preset.id)}
+                              className="btn-primary"
+                              style={{ padding: '3px 6px', fontSize: '10px' }}
+                            >
+                              <Check size={10} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRenamingPresetId(null);
+                                setRenameDraft('');
+                              }}
+                              className="btn-ghost"
+                              style={{ padding: '3px' }}
+                            >
+                              <X size={10} />
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <span style={{ fontSize: '12px', fontWeight: isSelected ? '700' : '600', color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {preset.name}
+                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '3px', flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+                              <span style={{
+                                fontSize: '8px',
+                                fontWeight: '700',
+                                padding: '1px 5px',
+                                borderRadius: '3px',
+                                background: isSelected ? 'var(--accent-primary)' : 'rgba(168, 85, 247, 0.14)',
+                                color: isSelected ? '#FFFFFF' : '#A855F7',
+                                border: isSelected ? 'none' : '1px solid rgba(168, 85, 247, 0.3)'
+                              }}>
+                                {preset.badge || 'CUSTOM'}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => updateCustomPreset(preset.id, { style })}
+                                className="btn-ghost"
+                                style={{ padding: '3px', color: 'var(--text-tertiary)' }}
+                                title="Update this preset with current editor style"
+                              >
+                                <Save size={10} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRenamingPresetId(preset.id);
+                                  setRenameDraft(preset.name);
+                                }}
+                                className="btn-ghost"
+                                style={{ padding: '3px', color: 'var(--text-tertiary)' }}
+                                title="Rename preset"
+                              >
+                                <Edit3 size={10} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => duplicateCustomPreset(preset.id)}
+                                className="btn-ghost"
+                                style={{ padding: '3px', color: 'var(--text-tertiary)' }}
+                                title="Duplicate preset"
+                              >
+                                <Copy size={10} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => deleteCustomPreset(preset.id)}
+                                className="btn-ghost"
+                                style={{ padding: '3px', color: 'var(--system-error)' }}
+                                title="Delete custom preset"
+                              >
+                                <Trash2 size={10} />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+
+                      {/* Visual Style Mini Preview */}
+                      <div style={{
+                        padding: '10px 10px',
+                        borderRadius: 'var(--radius-sm)',
+                        backgroundColor: '#0A0B0F',
+                        display: 'flex',
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        overflow: 'hidden'
+                      }}>
+                        <div style={{
+                          padding: preset.style.backgroundEnabled ? '5px 12px' : '2px 4px',
+                          borderRadius: preset.style.backgroundEnabled ? `${Math.min(14, preset.style.borderRadius || 10)}px` : '0px',
+                          backgroundColor: (preset.style.backgroundEnabled && preset.style.backgroundColor !== 'transparent')
+                            ? colorWithOpacity(preset.style.backgroundColor, preset.style.backgroundOpacity ?? 85)
+                            : 'transparent',
+                          border: (preset.style.backgroundEnabled && preset.style.backgroundBorderEnabled)
+                            ? `1px solid ${preset.style.backgroundBorderColor || 'rgba(255,255,255,0.18)'}`
+                            : 'none',
+                          textAlign: preset.style.textAlign || 'center',
+                          fontFamily: `"${preset.style.fontFamily}", sans-serif`,
+                          fontSize: '15px',
+                          fontWeight: preset.style.fontWeight,
+                          fontStyle: preset.style.fontStyle || 'normal',
+                          textTransform: preset.style.textTransform,
+                          letterSpacing: `${preset.style.letterSpacing ?? 0}px`,
+                          lineHeight: preset.style.lineHeight || 1.15,
+                          textShadow: preset.style.shadowEnabled
+                            ? `0 2px ${Math.max(4, Math.round((preset.style.shadowBlur || 8) / 2))}px ${preset.style.shadowColor || 'rgba(0,0,0,0.6)'}`
+                            : 'none'
+                        }}>
+                          <span style={{
+                            color: preset.style.primaryColor,
+                            opacity: (preset.style.inactiveOpacity ?? 100) / 100,
+                            WebkitTextStroke: (preset.style.strokeEnabled && preset.style.strokeWidth)
+                              ? `${(preset.style.strokeWidth / 2)}px ${preset.style.strokeColor}`
+                              : 'none',
+                            paintOrder: 'stroke fill'
+                          }}>
+                            Caption{' '}
+                          </span>
+                          <span style={{
+                            color: preset.style.activeHighlightEnabled !== false ? preset.style.activeColor : preset.style.primaryColor,
+                            WebkitTextStroke: (preset.style.strokeEnabled && preset.style.strokeWidth)
+                              ? `${(preset.style.strokeWidth / 2)}px ${preset.style.strokeColor}`
+                              : 'none',
+                            paintOrder: 'stroke fill'
+                          }}>
+                            Style
+                          </span>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', fontSize: '9.5px', color: 'var(--text-tertiary)' }}>
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {preset.description || `${preset.style.fontFamily} • ${preset.style.fontSize}px`}
+                        </span>
+                        <span style={{ flexShrink: 0, fontFamily: 'SF Mono, monospace', opacity: 0.8 }}>
+                          {preset.style.fontFamily}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <span style={{ fontSize: '10px', fontWeight: '600', color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.04em', marginTop: '2px' }}>
               Built-in Styles
             </span>
 
@@ -215,48 +745,84 @@ export const StyleInspector = () => {
                     <span style={{ fontSize: '12px', fontWeight: isSelected ? '700' : '600', color: 'var(--text-primary)' }}>
                       {preset.name}
                     </span>
-                    <span style={{
-                      fontSize: '8px',
-                      fontWeight: '600',
-                      padding: '1px 5px',
-                      borderRadius: '3px',
-                      background: isSelected ? 'var(--accent-primary)' : 'var(--bg-surface)',
-                      color: isSelected ? '#FFFFFF' : 'var(--text-secondary)',
-                      border: isSelected ? 'none' : '1px solid var(--border-subtle)'
-                    }}>
-                      {preset.badge}
-                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          duplicateCustomPreset(preset.id);
+                        }}
+                        className="btn-ghost"
+                        style={{ padding: '2px 4px', color: 'var(--text-tertiary)' }}
+                        title={`Duplicate "${preset.name}" into My Custom Presets`}
+                      >
+                        <Copy size={10} />
+                      </button>
+                      <span style={{
+                        fontSize: '8px',
+                        fontWeight: '600',
+                        padding: '1px 5px',
+                        borderRadius: '3px',
+                        background: isSelected ? 'var(--accent-primary)' : 'var(--bg-surface)',
+                        color: isSelected ? '#FFFFFF' : 'var(--text-secondary)',
+                        border: isSelected ? 'none' : '1px solid var(--border-subtle)'
+                      }}>
+                        {preset.badge}
+                      </span>
+                    </div>
                   </div>
 
                   {/* Visual Style Mini Preview */}
                   <div style={{
-                    padding: '8px 10px',
+                    padding: '10px 10px',
                     borderRadius: 'var(--radius-sm)',
-                    backgroundColor: preset.style.backgroundColor || '#000000',
-                    textAlign: preset.style.textAlign || 'center',
-                    fontFamily: preset.style.fontFamily,
-                    fontSize: '16px',
-                    fontWeight: preset.style.fontWeight,
-                    fontStyle: preset.style.fontStyle || 'normal',
-                    textTransform: preset.style.textTransform,
-                    letterSpacing: `${preset.style.letterSpacing ?? 0}px`,
-                    overflow: 'hidden',
-                    lineHeight: preset.style.lineHeight || 1.15
+                    backgroundColor: '#0A0B0F',
+                    display: 'flex',
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                    overflow: 'hidden'
                   }}>
-                    <span style={{
-                      color: preset.style.primaryColor,
-                      WebkitTextStroke: preset.style.strokeWidth ? `${(preset.style.strokeWidth / 2)}px ${preset.style.strokeColor}` : 'none',
-                      paintOrder: 'stroke fill'
+                    <div style={{
+                      padding: preset.style.backgroundEnabled ? '5px 12px' : '2px 4px',
+                      borderRadius: preset.style.backgroundEnabled ? `${Math.min(14, preset.style.borderRadius || 10)}px` : '0px',
+                      backgroundColor: (preset.style.backgroundEnabled && preset.style.backgroundColor !== 'transparent')
+                        ? colorWithOpacity(preset.style.backgroundColor, preset.style.backgroundOpacity ?? 85)
+                        : 'transparent',
+                      border: (preset.style.backgroundEnabled && preset.style.backgroundBorderEnabled)
+                        ? `1px solid ${preset.style.backgroundBorderColor || 'rgba(255,255,255,0.18)'}`
+                        : 'none',
+                      textAlign: preset.style.textAlign || 'center',
+                      fontFamily: `"${preset.style.fontFamily}", sans-serif`,
+                      fontSize: '15px',
+                      fontWeight: preset.style.fontWeight,
+                      fontStyle: preset.style.fontStyle || 'normal',
+                      textTransform: preset.style.textTransform,
+                      letterSpacing: `${preset.style.letterSpacing ?? 0}px`,
+                      lineHeight: preset.style.lineHeight || 1.15,
+                      textShadow: preset.style.shadowEnabled
+                        ? `0 2px ${Math.max(4, Math.round((preset.style.shadowBlur || 8) / 2))}px ${preset.style.shadowColor || 'rgba(0,0,0,0.6)'}`
+                        : 'none'
                     }}>
-                      CAPTION{' '}
-                    </span>
-                    <span style={{
-                      color: preset.style.activeColor,
-                      WebkitTextStroke: preset.style.strokeWidth ? `${(preset.style.strokeWidth / 2)}px ${preset.style.strokeColor}` : 'none',
-                      paintOrder: 'stroke fill'
-                    }}>
-                      STYLE
-                    </span>
+                      <span style={{
+                        color: preset.style.primaryColor,
+                        opacity: (preset.style.inactiveOpacity ?? 100) / 100,
+                        WebkitTextStroke: (preset.style.strokeEnabled && preset.style.strokeWidth)
+                          ? `${(preset.style.strokeWidth / 2)}px ${preset.style.strokeColor}`
+                          : 'none',
+                        paintOrder: 'stroke fill'
+                      }}>
+                        Caption{' '}
+                      </span>
+                      <span style={{
+                        color: preset.style.activeHighlightEnabled !== false ? preset.style.activeColor : preset.style.primaryColor,
+                        WebkitTextStroke: (preset.style.strokeEnabled && preset.style.strokeWidth)
+                          ? `${(preset.style.strokeWidth / 2)}px ${preset.style.strokeColor}`
+                          : 'none',
+                        paintOrder: 'stroke fill'
+                      }}>
+                        Style
+                      </span>
+                    </div>
                   </div>
 
                   <span style={{ fontSize: '10px', color: 'var(--text-tertiary)', lineHeight: '1.3' }}>
@@ -274,52 +840,164 @@ export const StyleInspector = () => {
         {activeTab === 'typography' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
             {/* Font Family Selection */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              <span style={{ fontSize: '10px', fontWeight: '600', color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                Font Family
-              </span>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                {FONTS.map((f) => {
-                  const isSelected = style.fontFamily === f.value;
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                <span style={{ fontSize: '10px', fontWeight: '600', color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                  Font Family ({filteredFonts.length}/{fontLibraryCounts?.total || FONTS.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={handleSyncFonts}
+                  disabled={fontLibraryLoading}
+                  title="Rescan Adobe Creative Cloud & Windows PC fonts"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    padding: '3px 7px',
+                    borderRadius: '4px',
+                    border: '1px solid var(--border-subtle)',
+                    background: 'var(--bg-surface)',
+                    color: 'var(--text-secondary)',
+                    fontSize: '9.5px',
+                    fontWeight: '600',
+                    cursor: fontLibraryLoading ? 'wait' : 'pointer'
+                  }}
+                >
+                  <RefreshCw size={10} className={fontLibraryLoading ? 'spin' : ''} />
+                  <span>{fontLibraryLoading ? 'Syncing...' : 'Sync Adobe CC & PC'}</span>
+                </button>
+              </div>
+
+              {/* Category Filter Pills */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '3px' }}>
+                {[
+                  { id: 'all', label: `All (${fontLibraryCounts?.total || FONTS.length})` },
+                  { id: 'builtin', label: `Studio (${fontLibraryCounts?.builtin || 7})` },
+                  { id: 'adobe_cc', label: `Adobe (${fontLibraryCounts?.adobe_cc || 0})` },
+                  { id: 'pc_system', label: `PC (${fontLibraryCounts?.pc_system || 0})` }
+                ].map((cat) => {
+                  const active = fontSourceFilter === cat.id;
                   return (
                     <button
-                      key={f.value}
-                      onClick={() => handleStyleChange('fontFamily', f.value)}
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setFontSourceFilter(cat.id)}
                       style={{
-                        padding: '7px 10px',
-                        borderRadius: 'var(--radius-sm)',
-                        border: isSelected ? '1.5px solid var(--border-hover)' : '1px solid var(--border-subtle)',
-                        background: isSelected ? 'var(--bg-active)' : 'var(--bg-panel)',
-                        boxShadow: isSelected ? '0 1px 3px rgba(0, 0, 0, 0.08)' : 'none',
+                        padding: '4px 3px',
+                        fontSize: '9.5px',
+                        fontWeight: active ? '700' : '500',
+                        borderRadius: '4px',
+                        border: active ? '1px solid var(--accent-primary)' : '1px solid var(--border-subtle)',
+                        background: active ? 'var(--accent-primary)' : 'var(--bg-surface)',
+                        color: active ? '#FFFFFF' : 'var(--text-secondary)',
                         cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        textAlign: 'left',
-                        transition: 'all var(--transition-fast)'
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis'
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <span style={{ 
-                          fontFamily: f.value, 
-                          fontSize: '13px', 
-                          fontWeight: '700',
-                          color: 'var(--text-primary)' 
-                        }}>
-                          {f.name}
-                        </span>
-                      </div>
-                      <span style={{ 
-                        fontSize: '8px', 
-                        fontWeight: '600',
-                        color: isSelected ? 'var(--text-primary)' : 'var(--text-tertiary)',
-                        background: isSelected ? 'var(--bg-surface-elevated)' : 'transparent',
-                        padding: '1px 4px',
-                        borderRadius: '3px'
-                      }}>{f.badge}</span>
+                      {cat.label}
                     </button>
                   );
                 })}
+              </div>
+
+              {/* Search Input */}
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <Search size={12} style={{ position: 'absolute', left: '8px', color: 'var(--text-tertiary)', pointerEvents: 'none' }} />
+                <input
+                  type="text"
+                  value={fontSearchQuery}
+                  onChange={(e) => setFontSearchQuery(e.target.value)}
+                  placeholder="Search Adobe CC & PC fonts..."
+                  style={{
+                    width: '100%',
+                    padding: '6px 8px 6px 26px',
+                    borderRadius: 'var(--radius-sm)',
+                    border: '1px solid var(--border-subtle)',
+                    background: 'var(--bg-surface)',
+                    color: 'var(--text-primary)',
+                    fontSize: '11px',
+                    outline: 'none'
+                  }}
+                />
+              </div>
+
+              {/* Scrollable Font List */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', maxHeight: '260px', overflowY: 'auto', paddingRight: '2px' }}>
+                {filteredFonts.length === 0 ? (
+                  <div style={{ padding: '14px 8px', textAlign: 'center', fontSize: '11px', color: 'var(--text-tertiary)' }}>
+                    No fonts match &ldquo;{fontSearchQuery}&rdquo;
+                  </div>
+                ) : (
+                  filteredFonts.map((f) => {
+                    const fontVal = f.value || f.name;
+                    const isSelected = style.fontFamily === fontVal;
+                    const src = f.source || 'builtin';
+                    const weightCount = Array.isArray(f.weights) ? f.weights.length : 1;
+                    const badgeStyle = src === 'adobe_cc'
+                      ? { color: '#F43F5E', background: 'rgba(244, 63, 94, 0.12)' }
+                      : src === 'pc_system'
+                        ? { color: '#38BDF8', background: 'rgba(56, 189, 248, 0.12)' }
+                        : {
+                            color: isSelected ? 'var(--text-primary)' : 'var(--text-tertiary)',
+                            background: isSelected ? 'var(--bg-surface-elevated)' : 'transparent'
+                          };
+
+                    return (
+                      <button
+                        key={`${src}-${fontVal}`}
+                        type="button"
+                        onClick={() => {
+                          ensureFontLoaded(fontVal, style?.fontWeight || '900', style?.fontStyle || 'normal').catch(() => {});
+                          handleStyleChange('fontFamily', fontVal);
+                        }}
+                        style={{
+                          padding: '7px 10px',
+                          borderRadius: 'var(--radius-sm)',
+                          border: isSelected ? '1.5px solid var(--border-hover)' : '1px solid var(--border-subtle)',
+                          background: isSelected ? 'var(--bg-active)' : 'var(--bg-panel)',
+                          boxShadow: isSelected ? '0 1px 3px rgba(0, 0, 0, 0.08)' : 'none',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '6px',
+                          textAlign: 'left',
+                          transition: 'all var(--transition-fast)'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                          <span style={{ 
+                            fontFamily: `"${fontVal}", sans-serif`, 
+                            fontSize: '13px', 
+                            fontWeight: '700',
+                            color: 'var(--text-primary)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap'
+                          }}>
+                            {f.name}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                          <span style={{ fontSize: '8.5px', color: 'var(--text-tertiary)' }}>
+                            {f.is_variable ? 'Var' : `${weightCount}w`}
+                          </span>
+                          <span style={{ 
+                            fontSize: '8px', 
+                            fontWeight: '700',
+                            color: badgeStyle.color,
+                            background: badgeStyle.background,
+                            padding: '1px 5px',
+                            borderRadius: '3px'
+                          }}>{f.badge || (src === 'adobe_cc' ? 'ADOBE CC' : src === 'pc_system' ? 'PC FONT' : 'STUDIO')}</span>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
               </div>
             </div>
 
@@ -471,7 +1149,7 @@ export const StyleInspector = () => {
                   type="range"
                   min={-3}
                   max={12}
-                  step={0.5}
+                  step={0.1}
                   value={style.letterSpacing ?? 0}
                   onChange={(e) => handleStyleChange('letterSpacing', parseFloat(e.target.value))}
                 />
@@ -503,7 +1181,7 @@ export const StyleInspector = () => {
               <input
                 type="range"
                 min={1}
-                max={5}
+                max={8}
                 value={style.maxWordsPerSegment || 3}
                 onChange={(e) => handleStyleChange('maxWordsPerSegment', parseInt(e.target.value))}
               />
@@ -611,6 +1289,64 @@ export const StyleInspector = () => {
               </div>
             </div>
 
+            {/* Inactive Word Opacity (Luxury / Apple Spotlight) */}
+            <div style={{
+              padding: '10px',
+              borderRadius: 'var(--radius-md)',
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)' }}>
+                  Inactive Word Opacity
+                </span>
+                <span style={{ fontSize: '10px', fontFamily: 'SF Mono, monospace', color: 'var(--text-tertiary)' }}>
+                  {style.inactiveOpacity ?? 100}%
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <input
+                  type="range"
+                  min={15}
+                  max={100}
+                  step={5}
+                  value={style.inactiveOpacity ?? 100}
+                  onChange={(e) => handleStyleChange('inactiveOpacity', parseInt(e.target.value, 10))}
+                  style={{ flex: 1 }}
+                />
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '4px' }}>
+                {[
+                  { val: 35, label: '35% Ghost' },
+                  { val: 50, label: '50% Dim' },
+                  { val: 100, label: '100% Solid' }
+                ].map((opt) => {
+                  const isSel = Math.round(style.inactiveOpacity ?? 100) === opt.val;
+                  return (
+                    <button
+                      key={opt.val}
+                      type="button"
+                      onClick={() => handleStyleChange('inactiveOpacity', opt.val)}
+                      className="btn-secondary"
+                      style={{
+                        padding: '3px 4px',
+                        fontSize: '9.5px',
+                        fontWeight: isSel ? '700' : '500',
+                        background: isSel ? 'var(--accent-blue-subtle)' : 'transparent',
+                        borderColor: isSel ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                        color: isSel ? 'var(--accent-primary)' : 'var(--text-secondary)'
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* Stroke Outline */}
             <div style={{
               padding: '10px',
@@ -659,8 +1395,8 @@ export const StyleInspector = () => {
                 <span style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)' }}>Drop Shadow</span>
                 <input
                   type="color"
-                  value={style.shadowColor === 'transparent' ? '#000000' : (style.shadowColor || '#000000')}
-                  onChange={(e) => handleStyleChange('shadowColor', e.target.value)}
+                  value={safeShadowPickerHex}
+                  onChange={(e) => updateStyle({ shadowColor: e.target.value, shadowEnabled: true })}
                   style={{ width: '22px', height: '22px', border: 'none', borderRadius: '4px', cursor: 'pointer', background: 'none' }}
                 />
               </div>
@@ -670,7 +1406,10 @@ export const StyleInspector = () => {
                   min={0}
                   max={24}
                   value={style.shadowBlur ?? 8}
-                  onChange={(e) => handleStyleChange('shadowBlur', parseInt(e.target.value))}
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value, 10);
+                    updateStyle({ shadowBlur: val, shadowEnabled: val > 0 || Number(style.shadowOffsetX || 0) !== 0 || Number(style.shadowOffsetY || 0) !== 0 });
+                  }}
                   style={{ flex: 1 }}
                 />
                 <span style={{ fontSize: '10px', fontFamily: 'SF Mono, monospace', color: 'var(--text-tertiary)', minWidth: '24px' }}>
@@ -693,35 +1432,106 @@ export const StyleInspector = () => {
                 <span style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-primary)' }}>Background Pill</span>
                 <input
                   type="color"
-                  value={style.backgroundColor === 'transparent' ? '#1c1c1e' : (style.backgroundColor || '#1c1c1e')}
-                  onChange={(e) => handleStyleChange('backgroundColor', e.target.value)}
+                  value={!style.backgroundColor || style.backgroundColor === 'transparent' ? '#1c1c1e' : style.backgroundColor}
+                  onChange={(e) => enablePillWithColor(e.target.value)}
                   style={{ width: '22px', height: '22px', border: 'none', borderRadius: '4px', cursor: 'pointer', background: 'none' }}
                 />
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                 <button
-                  onClick={() => handleStyleChange('backgroundColor', style.backgroundColor === 'transparent' ? '#1c1c1e' : 'transparent')}
+                  type="button"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    if (isPillEnabled) {
+                      updateStyle({ backgroundEnabled: false, backgroundColor: 'transparent' });
+                    } else {
+                      enablePillWithColor(style.backgroundColor);
+                    }
+                  }}
                   className="btn-secondary"
                   style={{
                     flex: 1,
-                    padding: '3px 8px',
+                    padding: '4px 8px',
                     fontSize: '10px',
-                    background: style.backgroundColor !== 'transparent' ? 'var(--accent-blue-subtle)' : 'transparent',
-                    borderColor: style.backgroundColor !== 'transparent' ? 'var(--accent-primary)' : 'var(--border-subtle)'
+                    background: isPillEnabled ? 'var(--accent-blue-subtle)' : 'transparent',
+                    borderColor: isPillEnabled ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                    color: isPillEnabled ? 'var(--accent-primary)' : 'var(--text-secondary)'
                   }}
                 >
-                  {style.backgroundColor !== 'transparent' ? 'Pill Enabled' : 'Pill Disabled'}
+                  {isPillEnabled ? 'Pill Enabled' : 'Pill Disabled'}
                 </button>
-                {style.backgroundColor !== 'transparent' && (
-                  <button
-                    onClick={() => handleStyleChange('borderRadius', style.borderRadius > 0 ? 0 : 12)}
-                    className="btn-secondary"
-                    style={{ padding: '3px 8px', fontSize: '10px' }}
-                  >
-                    {style.borderRadius > 0 ? 'Rounded' : 'Square'}
-                  </button>
-                )}
               </div>
+              {isPillEnabled && (
+                <>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '4px' }}>
+                    {[
+                      { label: 'Square', val: 0 },
+                      { label: 'Soft', val: 14 },
+                      { label: 'Rounded', val: 999 }
+                    ].map((opt) => {
+                      const isSel = opt.val === 0
+                        ? currentRadius === 0
+                        : opt.val === 999
+                          ? currentRadius >= 28
+                          : (currentRadius > 0 && currentRadius < 28);
+                      return (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          onClick={(e) => {
+                            e.currentTarget.blur();
+                            handleStyleChange('borderRadius', opt.val);
+                          }}
+                          className="btn-secondary"
+                          style={{
+                            padding: '3px 6px',
+                            fontSize: '10px',
+                            fontWeight: isSel ? '700' : '500',
+                            background: isSel ? 'var(--accent-blue-subtle)' : 'transparent',
+                            borderColor: isSel ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                            color: isSel ? 'var(--accent-primary)' : 'var(--text-secondary)'
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span style={{ fontSize: '10px', color: 'var(--text-tertiary)', minWidth: '40px' }}>Radius</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={40}
+                      step={2}
+                      value={currentRadius >= 40 ? 40 : currentRadius}
+                      onChange={(e) => {
+                        const val = parseInt(e.target.value, 10);
+                        handleStyleChange('borderRadius', val >= 40 ? 999 : val);
+                      }}
+                      style={{ flex: 1 }}
+                    />
+                    <span style={{ fontSize: '10px', fontFamily: 'SF Mono, monospace', color: 'var(--text-tertiary)', minWidth: '30px', textAlign: 'right' }}>
+                      {currentRadius >= 40 ? 'Pill' : `${currentRadius}px`}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span style={{ fontSize: '10px', color: 'var(--text-tertiary)', minWidth: '40px' }}>Opacity</span>
+                    <input
+                      type="range"
+                      min={10}
+                      max={100}
+                      step={2}
+                      value={Math.round(style.backgroundOpacity ?? 85)}
+                      onChange={(e) => handleStyleChange('backgroundOpacity', parseInt(e.target.value, 10))}
+                      style={{ flex: 1 }}
+                    />
+                    <span style={{ fontSize: '10px', fontFamily: 'SF Mono, monospace', color: 'var(--text-tertiary)', minWidth: '30px', textAlign: 'right' }}>
+                      {Math.round(style.backgroundOpacity ?? 85)}%
+                    </span>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -741,7 +1551,7 @@ export const StyleInspector = () => {
                   { id: 'pop', label: 'Pop Scale' },
                   { id: 'bounce', label: 'Bounce Up' },
                   { id: 'glow', label: 'Color Glow' },
-                  { id: 'fade', label: 'Clean Fade' },
+                  { id: 'fade', label: 'Smooth Fade' },
                   { id: 'none', label: 'Static' }
                 ].map((anim) => {
                   const isSelected = style.animationType === anim.id;
@@ -890,12 +1700,12 @@ export const StyleInspector = () => {
                 </div>
                 <input
                   type="checkbox"
-                  checked={style.autoEmojiEnabled !== false}
+                  checked={Boolean(style.autoEmojiEnabled)}
                   onChange={(e) => handleStyleChange('autoEmojiEnabled', e.target.checked)}
                 />
               </div>
 
-              {style.autoEmojiEnabled !== false && (
+              {Boolean(style.autoEmojiEnabled) && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingLeft: '4px' }}>
                   {/* Emoji Aesthetic (Apple iOS vs System) */}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
@@ -1025,12 +1835,12 @@ export const StyleInspector = () => {
                 </div>
                 <input
                   type="checkbox"
-                  checked={style.autoEmphasisEnabled !== false}
+                  checked={Boolean(style.autoEmphasisEnabled)}
                   onChange={(e) => handleStyleChange('autoEmphasisEnabled', e.target.checked)}
                 />
               </div>
 
-              {style.autoEmphasisEnabled !== false && (
+              {Boolean(style.autoEmphasisEnabled) && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingLeft: '4px' }}>
                   {/* Emphasis Highlight Accent Color */}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>

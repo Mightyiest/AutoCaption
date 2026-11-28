@@ -19,6 +19,7 @@ export const FullEmojiPicker = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategoryId, setActiveCategoryId] = useState('viral');
+  const [failedEmojis, setFailedEmojis] = useState(() => new Set());
 
   const filteredEmojis = useMemo(() => {
     if (searchQuery.trim()) {
@@ -223,22 +224,29 @@ export const FullEmojiPicker = ({
                   }}
                   title={e.name}
                 >
-                  <img
-                    src={appleUrl}
-                    alt={e.char}
-                    loading="lazy"
-                    style={{
-                      width: '26px',
-                      height: '26px',
-                      objectFit: 'contain',
-                      pointerEvents: 'none'
-                    }}
-                    onError={(evt) => {
-                      // Fallback to text glyph if image fails
-                      evt.currentTarget.style.display = 'none';
-                      evt.currentTarget.parentNode.innerText = e.char;
-                    }}
-                  />
+                  {failedEmojis.has(e.char) ? (
+                    <span style={{ fontSize: '20px', lineHeight: 1 }}>{e.char}</span>
+                  ) : (
+                    <img
+                      src={appleUrl}
+                      alt={e.char}
+                      loading="lazy"
+                      style={{
+                        width: '26px',
+                        height: '26px',
+                        objectFit: 'contain',
+                        pointerEvents: 'none'
+                      }}
+                      onError={() => {
+                        setFailedEmojis((prev) => {
+                          if (prev.has(e.char)) return prev;
+                          const next = new Set(prev);
+                          next.add(e.char);
+                          return next;
+                        });
+                      }}
+                    />
+                  )}
                 </button>
               );
             })

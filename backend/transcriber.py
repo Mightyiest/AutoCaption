@@ -1,6 +1,7 @@
 import os
 import sys
 import re
+import gc
 import time
 import tempfile
 import uuid
@@ -83,6 +84,10 @@ SUPPORTED_MODELS = [
 _MODEL_CACHE = {}
 MODEL_DOWNLOAD_STATUS = {}
 LOG_HISTORY = []
+_LOG_LOCK = threading.Lock()
+_DOWNLOAD_LOCK = threading.Lock()
+_DLL_HANDLES = []
+_CUDA_SETUP_DONE = False
 
 def get_models_cache_dir() -> str:
     return DEFAULT_CACHE_DIR
@@ -110,17 +115,23 @@ def scan_model_cache() -> dict:
         mid = m["id"]
         folder_name = f"models--Systran--faster-whisper-{mid}"
         target_path = os.path.join(cache_dir, folder_name)
-        
+
         is_downloaded = False
         disk_size_bytes = 0
 
         if os.path.exists(target_path):
             disk_size_bytes = get_directory_size(target_path)
             snapshots_dir = os.path.join(target_path, "snapshots")
-            if os.path.exists(snapshots_dir) and disk_size_bytes > 10 * 1024 * 1024:
-                is_downloaded = True
+            if os.path.isdir(snapshots_dir):
+                for entry in os.scandir(snapshots_dir):
+                    if entry.is_dir():
+                        model_bin = os.path.join(entry.path, "model.bin")
+                        if os.path.isfile(model_bin) and os.path.getsize(model_bin) > 10 * 1024 * 1024:
+                            is_downloaded = True
+                            break
 
-        dl_info = MODEL_DOWNLOAD_STATUS.get(mid, {})
+        with _DOWNLOAD_LOCK:
+            dl_info = dict(MODEL_DOWNLOAD_STATUS.get(mid, {}))
         dl_status = dl_info.get("status", "completed" if is_downloaded else "idle")
         dl_percent = dl_info.get("percent", 100 if is_downloaded else 0)
         dl_error = dl_info.get("error", None)
@@ -145,31 +156,32 @@ def scan_model_cache() -> dict:
         "models": models_info
     }
 
+
 def _download_worker(model_name: str):
     import requests
     from huggingface_hub import HfApi
-    
+
     target_model = next((m for m in SUPPORTED_MODELS if m["id"] == model_name), None)
     approx_bytes = target_model["approx_size_bytes"] if target_model else 500 * 1024 * 1024
     cache_dir = get_models_cache_dir()
     repo_id = f"Systran/faster-whisper-{model_name}"
-    
+
     try:
         log_msg("AI", f"Connecting to Hugging Face Hub for '{repo_id}'...")
         api = HfApi()
         info = api.repo_info(repo_id)
         commit_hash = info.sha
-        
+
         folder_name = f"models--Systran--faster-whisper-{model_name}"
         target_dir = os.path.join(cache_dir, folder_name)
         snapshot_dir = os.path.join(target_dir, "snapshots", commit_hash)
         os.makedirs(snapshot_dir, exist_ok=True)
         refs_dir = os.path.join(target_dir, "refs")
         os.makedirs(refs_dir, exist_ok=True)
-        
+
         files_to_download = []
         total_repo_bytes = 0
-        
+
         for sibling in info.siblings:
             rfilename = sibling.rfilename
             if rfilename.startswith("."):
@@ -177,140 +189,162 @@ def _download_worker(model_name: str):
             files_to_download.append(rfilename)
             if hasattr(sibling, "size") and sibling.size:
                 total_repo_bytes += sibling.size
-                
+
         if total_repo_bytes <= 0:
             total_repo_bytes = approx_bytes
-            
+
         total_mb_str = f"{round(total_repo_bytes / (1024 * 1024), 1)} MB"
-        
-        MODEL_DOWNLOAD_STATUS[model_name] = {
-            "status": "downloading",
-            "percent": 1,
-            "downloaded_bytes": 0,
-            "total_bytes": total_repo_bytes,
-            "downloaded_mb": "0.0 MB",
-            "total_mb": total_mb_str,
-            "error": None
-        }
-        
+
+        with _DOWNLOAD_LOCK:
+            MODEL_DOWNLOAD_STATUS[model_name] = {
+                "status": "downloading",
+                "percent": 1,
+                "downloaded_bytes": 0,
+                "total_bytes": total_repo_bytes,
+                "downloaded_mb": "0.0 MB",
+                "total_mb": total_mb_str,
+                "error": None
+            }
+
         cumulative_bytes = 0
         log_msg("AI", f"Streaming download for '{model_name}' ({total_mb_str})...")
-        
+
         for filename in files_to_download:
             url = f"https://huggingface.co/{repo_id}/resolve/{commit_hash}/{filename}"
             out_file = os.path.join(snapshot_dir, filename)
-            
-            with requests.get(url, stream=True, timeout=60) as r:
-                r.raise_for_status()
-                with open(out_file, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=128 * 1024):
-                        if chunk:
-                            f.write(chunk)
-                            cumulative_bytes += len(chunk)
-                            pct = min(99, max(1, int((cumulative_bytes / total_repo_bytes) * 100)))
-                            cur_mb_str = f"{round(cumulative_bytes / (1024 * 1024), 1)} MB"
-                            
-                            MODEL_DOWNLOAD_STATUS[model_name] = {
-                                "status": "downloading",
-                                "percent": pct,
-                                "downloaded_bytes": cumulative_bytes,
-                                "total_bytes": total_repo_bytes,
-                                "downloaded_mb": cur_mb_str,
-                                "total_mb": total_mb_str,
-                                "error": None
-                            }
-                            
-        with open(os.path.join(refs_dir, "main"), "w") as f:
+            part_file = out_file + ".part"
+            os.makedirs(os.path.dirname(out_file), exist_ok=True)
+
+            try:
+                with requests.get(url, stream=True, timeout=60) as r:
+                    r.raise_for_status()
+                    with open(part_file, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=128 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                                cumulative_bytes += len(chunk)
+                                pct = min(99, max(1, int((cumulative_bytes / total_repo_bytes) * 100)))
+                                cur_mb_str = f"{round(cumulative_bytes / (1024 * 1024), 1)} MB"
+
+                                with _DOWNLOAD_LOCK:
+                                    MODEL_DOWNLOAD_STATUS[model_name] = {
+                                        "status": "downloading",
+                                        "percent": pct,
+                                        "downloaded_bytes": cumulative_bytes,
+                                        "total_bytes": total_repo_bytes,
+                                        "downloaded_mb": cur_mb_str,
+                                        "total_mb": total_mb_str,
+                                        "error": None
+                                    }
+                os.replace(part_file, out_file)
+            finally:
+                if os.path.exists(part_file):
+                    try:
+                        os.remove(part_file)
+                    except Exception:
+                        pass
+
+        with open(os.path.join(refs_dir, "main"), "w", encoding="utf-8") as f:
             f.write(commit_hash)
-            
+
         final_mb_str = f"{round(cumulative_bytes / (1024 * 1024), 1)} MB"
-        MODEL_DOWNLOAD_STATUS[model_name] = {
-            "status": "completed",
-            "percent": 100,
-            "downloaded_bytes": cumulative_bytes,
-            "total_bytes": cumulative_bytes,
-            "downloaded_mb": final_mb_str,
-            "total_mb": final_mb_str,
-            "error": None
-        }
+        with _DOWNLOAD_LOCK:
+            MODEL_DOWNLOAD_STATUS[model_name] = {
+                "status": "completed",
+                "percent": 100,
+                "downloaded_bytes": cumulative_bytes,
+                "total_bytes": cumulative_bytes,
+                "downloaded_mb": final_mb_str,
+                "total_mb": final_mb_str,
+                "error": None
+            }
         log_msg("AI", f"Whisper model '{model_name}' successfully downloaded ({final_mb_str}) and ready for offline use.")
-        
+
     except Exception as e:
         try:
             log_msg("WARN", f"Direct stream encountered error ({e}), running fallback loader...")
             WhisperModel(model_name, device="cpu", compute_type="int8")
             final_bytes = get_directory_size(os.path.join(cache_dir, f"models--Systran--faster-whisper-{model_name}"))
             final_mb_str = f"{round(final_bytes / (1024 * 1024), 1)} MB"
-            MODEL_DOWNLOAD_STATUS[model_name] = {
-                "status": "completed",
-                "percent": 100,
-                "downloaded_bytes": final_bytes,
-                "total_bytes": final_bytes or approx_bytes,
-                "downloaded_mb": final_mb_str,
-                "total_mb": final_mb_str,
-                "error": None
-            }
+            with _DOWNLOAD_LOCK:
+                MODEL_DOWNLOAD_STATUS[model_name] = {
+                    "status": "completed",
+                    "percent": 100,
+                    "downloaded_bytes": final_bytes,
+                    "total_bytes": final_bytes or approx_bytes,
+                    "downloaded_mb": final_mb_str,
+                    "total_mb": final_mb_str,
+                    "error": None
+                }
             log_msg("AI", f"Whisper model '{model_name}' cached via fallback loader.")
         except Exception as fallback_err:
-            MODEL_DOWNLOAD_STATUS[model_name] = {
-                "status": "error",
-                "percent": 0,
-                "downloaded_bytes": 0,
-                "total_bytes": approx_bytes,
-                "downloaded_mb": "0 MB",
-                "total_mb": f"{round(approx_bytes / (1024 * 1024), 1)} MB",
-                "error": str(fallback_err)
-            }
+            with _DOWNLOAD_LOCK:
+                MODEL_DOWNLOAD_STATUS[model_name] = {
+                    "status": "error",
+                    "percent": 0,
+                    "downloaded_bytes": 0,
+                    "total_bytes": approx_bytes,
+                    "downloaded_mb": "0 MB",
+                    "total_mb": f"{round(approx_bytes / (1024 * 1024), 1)} MB",
+                    "error": str(fallback_err)
+                }
             log_msg("ERROR", f"Failed downloading Whisper model '{model_name}': {fallback_err}")
 
+
 def trigger_model_download(model_name: str) -> dict:
-    current = MODEL_DOWNLOAD_STATUS.get(model_name, {}).get("status")
-    if current == "downloading":
-        return {
-            "status": "already_downloading",
-            "model_name": model_name,
-            **MODEL_DOWNLOAD_STATUS.get(model_name, {})
+    with _DOWNLOAD_LOCK:
+        current_info = MODEL_DOWNLOAD_STATUS.get(model_name, {})
+        if current_info.get("status") == "downloading":
+            return {
+                "status": "already_downloading",
+                "model_name": model_name,
+                **current_info
+            }
+
+        target_model = next((m for m in SUPPORTED_MODELS if m["id"] == model_name), None)
+        total_bytes = target_model["approx_size_bytes"] if target_model else 500 * 1024 * 1024
+
+        MODEL_DOWNLOAD_STATUS[model_name] = {
+            "status": "downloading",
+            "percent": 0,
+            "downloaded_bytes": 0,
+            "total_bytes": total_bytes,
+            "downloaded_mb": "0.0 MB",
+            "total_mb": f"{round(total_bytes / (1024 * 1024), 1)} MB",
+            "error": None
         }
-    
-    target_model = next((m for m in SUPPORTED_MODELS if m["id"] == model_name), None)
-    total_bytes = target_model["approx_size_bytes"] if target_model else 500 * 1024 * 1024
-    
-    MODEL_DOWNLOAD_STATUS[model_name] = {
-        "status": "downloading",
-        "percent": 0,
-        "downloaded_bytes": 0,
-        "total_bytes": total_bytes,
-        "downloaded_mb": "0.0 MB",
-        "total_mb": f"{round(total_bytes / (1024 * 1024), 1)} MB",
-        "error": None
-    }
     thread = threading.Thread(target=_download_worker, args=(model_name,), daemon=True)
     thread.start()
     return {"status": "download_started", "model_name": model_name}
 
+
 def get_model_download_status(model_name: str) -> dict:
-    return MODEL_DOWNLOAD_STATUS.get(model_name, {"status": "idle", "error": None})
+    with _DOWNLOAD_LOCK:
+        return dict(MODEL_DOWNLOAD_STATUS.get(model_name, {"status": "idle", "error": None}))
+
 
 def delete_cached_model(model_name: str) -> bool:
     cache_dir = get_models_cache_dir()
     folder_name = f"models--Systran--faster-whisper-{model_name}"
     target_path = os.path.join(cache_dir, folder_name)
 
-    # 1. Invalidate memory cache
-    keys_to_remove = [k for k in list(_MODEL_CACHE.keys()) if k.startswith(f"{model_name}_")]
-    for k in keys_to_remove:
-        del _MODEL_CACHE[k]
+    with _TRANSCRIBE_LOCK:
+        keys_to_remove = [k for k in list(_MODEL_CACHE.keys()) if k.startswith(f"{model_name}_")]
+        for k in keys_to_remove:
+            del _MODEL_CACHE[k]
+        if keys_to_remove:
+            gc.collect()
 
-    # 2. Reset status
-    if model_name in MODEL_DOWNLOAD_STATUS:
-        del MODEL_DOWNLOAD_STATUS[model_name]
+    with _DOWNLOAD_LOCK:
+        if model_name in MODEL_DOWNLOAD_STATUS:
+            del MODEL_DOWNLOAD_STATUS[model_name]
 
-    # 3. Remove folder
     if os.path.exists(target_path):
         shutil.rmtree(target_path, ignore_errors=True)
         log_msg("AI", f"Deleted cached Whisper model '{model_name}' from {target_path}")
         return True
     return False
+
 
 def log_msg(level: str, message: str) -> None:
     timestamp = datetime.datetime.now().strftime("%H:%M:%S")
@@ -319,60 +353,79 @@ def log_msg(level: str, message: str) -> None:
         "level": level,
         "message": message
     }
-    LOG_HISTORY.append(entry)
-    if len(LOG_HISTORY) > 150:
-        LOG_HISTORY.pop(0)
-    print(f"[{timestamp}] [{level}] {message}", flush=True)
+    with _LOG_LOCK:
+        LOG_HISTORY.append(entry)
+        if len(LOG_HISTORY) > 150:
+            del LOG_HISTORY[:-150]
+    try:
+        out_stream = sys.stderr if os.environ.get("AUTOCAPTION_MCP_MODE") == "1" else sys.stdout
+        print(f"[{timestamp}] [{level}] {message}", file=out_stream, flush=True)
+    except OSError:
+        pass
+
 
 def setup_cuda_dlls():
     """
-    On Windows, adds nvidia-cublas, nvidia-cudnn, nvidia-cuda-nvrtc, etc.
-    directories from pip packages or environment paths to the DLL search path so CTranslate2 can locate cublas64_12.dll.
+    On Windows, adds nvidia-cublas, nvidia-cudnn, nvidia-cuda-nvrtc, torch/lib, etc.
+    directories from pip packages to the DLL search path so CTranslate2 can locate CUDA DLLs.
     """
-    if sys.platform == "win32":
-        import site
-        dirs_to_check = set()
-        try:
-            dirs_to_check.update(site.getsitepackages())
-        except Exception:
-            pass
-        try:
-            dirs_to_check.add(site.getusersitepackages())
-        except Exception:
-            pass
-        try:
-            for p in sys.path:
-                if "site-packages" in p:
-                    dirs_to_check.add(p)
-        except Exception:
-            pass
+    global _CUDA_SETUP_DONE
+    if _CUDA_SETUP_DONE or sys.platform != "win32":
+        return
+    _CUDA_SETUP_DONE = True
 
-        added_paths = []
-        for base in dirs_to_check:
-            if not os.path.isdir(base):
-                continue
-            nvidia_root = os.path.join(base, "nvidia")
-            if os.path.isdir(nvidia_root):
-                for root, dirs, _ in os.walk(nvidia_root):
-                    if "bin" in dirs:
-                        bin_path = os.path.join(root, "bin")
-                        try:
-                            os.add_dll_directory(bin_path)
-                            added_paths.append(bin_path)
-                        except Exception:
-                            pass
-                        if bin_path not in os.environ.get("PATH", ""):
-                            os.environ["PATH"] = bin_path + os.pathsep + os.environ.get("PATH", "")
-        if added_paths:
-            log_msg("SYSTEM", f"NVIDIA CUDA DLL search directories initialized ({len(added_paths)} dirs found).")
+    import site
+    dirs_to_check = set()
+    try:
+        dirs_to_check.update(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        dirs_to_check.add(site.getusersitepackages())
+    except Exception:
+        pass
+    try:
+        for p in sys.path:
+            if "site-packages" in p:
+                dirs_to_check.add(p)
+    except Exception:
+        pass
+
+    added_paths = []
+    for base in dirs_to_check:
+        if not os.path.isdir(base):
+            continue
+        candidate_bins = []
+        nvidia_root = os.path.join(base, "nvidia")
+        if os.path.isdir(nvidia_root):
+            for root, dirs, _ in os.walk(nvidia_root):
+                if "bin" in dirs:
+                    candidate_bins.append(os.path.join(root, "bin"))
+        torch_lib = os.path.join(base, "torch", "lib")
+        if os.path.isdir(torch_lib):
+            candidate_bins.append(torch_lib)
+
+        for bin_path in candidate_bins:
+            try:
+                handle = os.add_dll_directory(bin_path)
+                _DLL_HANDLES.append(handle)
+                added_paths.append(bin_path)
+            except Exception:
+                pass
+            if bin_path not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = bin_path + os.pathsep + os.environ.get("PATH", "")
+
+    if added_paths:
+        log_msg("SYSTEM", f"NVIDIA CUDA DLL search directories initialized ({len(added_paths)} dirs found).")
+
 
 _CUDA_VERIFIED = None
 _TRANSCRIBE_LOCK = threading.Lock()
 
+
 def check_cuda_supported() -> bool:
     """
-    Performs a real lightweight runtime verification of NVIDIA CUDA and cuBLAS DLLs.
-    Returns True only if CUDA float16 can actually execute forward passes without error.
+    Performs a lightweight runtime verification of NVIDIA CUDA support without downloading extra models.
     """
     global _CUDA_VERIFIED
     if _CUDA_VERIFIED is not None:
@@ -381,37 +434,51 @@ def check_cuda_supported() -> bool:
     setup_cuda_dlls()
     try:
         import ctranslate2
-        import numpy as np
         if ctranslate2.get_cuda_device_count() == 0:
             _CUDA_VERIFIED = False
             return False
-        
-        # Test if CUDA cuBLAS / cuDNN runtime DLLs actually load and execute
-        probe_model = WhisperModel("tiny", device="cuda", compute_type="float16")
-        dummy = np.zeros((1, 80, 3000), dtype=np.float32)
-        view = ctranslate2.StorageView.from_array(dummy)
-        probe_model.model.encode(view)
+
+        supported_types = ctranslate2.get_supported_compute_types("cuda")
+        if not supported_types:
+            _CUDA_VERIFIED = False
+            return False
+
         _CUDA_VERIFIED = True
-        log_msg("SYSTEM", "NVIDIA CUDA hardware acceleration verified and fully operational.")
+        log_msg("SYSTEM", "NVIDIA CUDA hardware acceleration verified and available.")
         return True
     except Exception as e:
         _CUDA_VERIFIED = False
         log_msg("SYSTEM", f"CUDA acceleration unavailable ({e}). Using optimized CPU int8 execution.")
         return False
 
+
 def get_ffmpeg_path() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def _evict_model_cache():
+    if _MODEL_CACHE:
+        _MODEL_CACHE.clear()
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
 
 def get_whisper_model(model_size: str = "base", device: str = "auto", compute_type: str = "default") -> WhisperModel:
     cuda_ok = check_cuda_supported()
     effective_device = "cuda" if (device in ("cuda", "auto") and cuda_ok) else "cpu"
     effective_compute = "float16" if effective_device == "cuda" else "int8"
-    
+
     cache_key = f"{model_size}_{effective_device}_{effective_compute}"
     if cache_key in _MODEL_CACHE:
         return _MODEL_CACHE[cache_key]
 
-    # Initialize verified device
+    _evict_model_cache()
+
     if effective_device == "cuda":
         try:
             log_msg("AI", f"Initializing Whisper '{model_size}' on NVIDIA GPU (CUDA float16)...")
@@ -421,10 +488,7 @@ def get_whisper_model(model_size: str = "base", device: str = "auto", compute_ty
             return model
         except Exception as cuda_err:
             log_msg("WARN", f"GPU initialization failed ({cuda_err}), switching to CPU (int8)...")
-            effective_device = "cpu"
-            effective_compute = "int8"
 
-    # CPU int8 execution with optimal thread allocation
     num_threads = min(4, os.cpu_count() or 4)
     log_msg("AI", f"Loading Whisper '{model_size}' on CPU (int8 AVX with {num_threads} threads)...")
     try:
@@ -438,6 +502,7 @@ def get_whisper_model(model_size: str = "base", device: str = "auto", compute_ty
         _MODEL_CACHE[f"{model_size}_cpu_default"] = model
         return model
 
+
 def probe_media_info(file_path: str):
     """
     Safely probes media file with ffmpeg to return (duration_seconds, has_audio_stream).
@@ -448,9 +513,12 @@ def probe_media_info(file_path: str):
     try:
         proc = subprocess.run(
             [ffmpeg_exe, "-hide_banner", "-i", file_path],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10
         )
         out = proc.stderr or ""
@@ -458,21 +526,23 @@ def probe_media_info(file_path: str):
         if dur_m:
             h, m, s = dur_m.groups()
             dur = int(h) * 3600 + int(m) * 60 + float(s)
-        
-        # Audio stream detection
+
         if re.search(r"Stream\s+#\d+:\d+.*:\s*Audio:", out, re.IGNORECASE) or "Audio:" in out:
             has_audio = True
     except Exception as e:
         log_msg("WARN", f"Failed to probe media file info for '{file_path}': {e}")
     return dur, has_audio
 
+
 def has_audio_stream(file_path: str) -> bool:
     _, has_audio = probe_media_info(file_path)
     return has_audio
 
+
 def probe_video_duration(file_path: str) -> float:
     dur, _ = probe_media_info(file_path)
     return dur
+
 
 def extract_audio(video_path: str, output_wav_path: str) -> bool:
     dur, has_audio = probe_media_info(video_path)
@@ -484,6 +554,7 @@ def extract_audio(video_path: str, output_wav_path: str) -> bool:
     log_msg("FFMPEG", f"Extracting 16kHz mono audio from {os.path.basename(video_path)}...")
     cmd = [
         ffmpeg_exe,
+        "-nostdin",
         "-y",
         "-i", video_path,
         "-vn",
@@ -492,7 +563,16 @@ def extract_audio(video_path: str, output_wav_path: str) -> bool:
         "-ac", "1",
         output_wav_path
     ]
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    result = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180
+    )
     if result.returncode != 0:
         err_out = result.stderr or ""
         if "Output file does not contain any stream" in err_out or "does not contain any stream" in err_out:
@@ -517,56 +597,58 @@ def strip_punctuation_token(text: str) -> str:
 def chunk_word_tokens(words_list: list, max_words: int = 3, max_gap: float = 0.35, remove_punctuation: bool = False) -> list:
     if not words_list:
         return []
-        
+
+    max_words = max(1, int(max_words or 1))
     segments = []
     current_words = []
-    
-    for word_obj in words_list:
-        raw_word = word_obj["word"].strip()
-        if not raw_word:
-            continue
 
-        prev_text = current_words[-1]["word"].strip() if current_words else ""
-        has_ending_punct = prev_text[-1] in ".?!," if prev_text else False
-
-        word_entry = dict(word_obj)
-        if remove_punctuation:
-            word_entry["word"] = strip_punctuation_token(raw_word)
-
-        if not current_words:
-            current_words.append(word_entry)
-            continue
-            
-        prev_word = current_words[-1]
-        time_gap = word_entry["start"] - prev_word["end"]
-        
-        if len(current_words) >= max_words or time_gap > max_gap or has_ending_punct:
-            seg_start = current_words[0]["start"]
-            seg_end = current_words[-1]["end"]
-            seg_text = " ".join([w["word"].strip() for w in current_words if w["word"].strip()])
-            segments.append({
-                "id": f"seg-{uuid.uuid4().hex[:8]}",
-                "start": round(float(seg_start), 3),
-                "end": round(float(seg_end), 3),
-                "text": seg_text,
-                "words": current_words
-            })
-            current_words = [word_entry]
-        else:
-            current_words.append(word_entry)
-            
-    if current_words:
-        seg_start = current_words[0]["start"]
-        seg_end = current_words[-1]["end"]
-        seg_text = " ".join([w["word"].strip() for w in current_words if w["word"].strip()])
+    def _flush(buf):
+        clean_buf = [w for w in buf if w["word"].strip()]
+        if not clean_buf:
+            return
+        seg_start = clean_buf[0]["start"]
+        seg_end = clean_buf[-1]["end"]
+        seg_text = " ".join(w["word"].strip() for w in clean_buf)
         segments.append({
             "id": f"seg-{uuid.uuid4().hex[:8]}",
             "start": round(float(seg_start), 3),
             "end": round(float(seg_end), 3),
             "text": seg_text,
-            "words": current_words
+            "words": clean_buf,
         })
-        
+
+    last_raw_word = ""
+    for word_obj in words_list:
+        raw_word = (word_obj.get("_raw_word") or word_obj["word"]).strip()
+        if not raw_word:
+            continue
+
+        has_ending_punct = bool(last_raw_word and last_raw_word[-1] in ".?!,")
+
+        word_entry = {k: v for k, v in word_obj.items() if k != "_raw_word"}
+        word_entry["word"] = strip_punctuation_token(raw_word) if remove_punctuation else raw_word
+        if not word_entry["word"].strip():
+            last_raw_word = raw_word
+            continue
+
+        if not current_words:
+            current_words.append(word_entry)
+            last_raw_word = raw_word
+            continue
+
+        prev_word = current_words[-1]
+        time_gap = word_entry["start"] - prev_word["end"]
+
+        if len(current_words) >= max_words or time_gap > max_gap or has_ending_punct:
+            _flush(current_words)
+            current_words = [word_entry]
+        else:
+            current_words.append(word_entry)
+        last_raw_word = raw_word
+
+    if current_words:
+        _flush(current_words)
+
     return segments
 
 def transcribe_media(
@@ -637,13 +719,13 @@ def transcribe_media(
             log_msg("TRANSCRIBE", f"Processed speech segment {segment_count}: '{segment.text.strip()}' ({segment.start:.2f}s - {segment.end:.2f}s)")
             if segment.words:
                 for w in segment.words:
-                    word_str = w.word
-                    if remove_punctuation:
-                        word_str = strip_punctuation_token(w.word)
-                    if word_str.strip():
+                    raw_word_str = w.word
+                    display_word = strip_punctuation_token(raw_word_str) if remove_punctuation else raw_word_str
+                    if display_word.strip():
                         all_words.append({
                             "id": f"w-{uuid.uuid4().hex[:8]}",
-                            "word": word_str,
+                            "word": raw_word_str,
+                            "_raw_word": raw_word_str,
                             "start": round(float(w.start), 3),
                             "end": round(float(w.end), 3),
                             "confidence": round(float(w.probability), 3)

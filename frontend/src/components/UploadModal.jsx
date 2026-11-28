@@ -9,6 +9,7 @@ import {
   Loader2,
   Settings
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
@@ -33,7 +34,26 @@ export const UploadModal = () => {
     removePunctuation,
     setRemovePunctuation,
     linkedSourcePath
-  } = useEditorStore();
+  } = useEditorStore(useShallow((s) => ({
+    isUploadModalOpen: s.isUploadModalOpen,
+    setUploadModalOpen: s.setUploadModalOpen,
+    setSettingsModalOpen: s.setSettingsModalOpen,
+    modelsData: s.modelsData,
+    fetchModelsStatus: s.fetchModelsStatus,
+    selectedModel: s.selectedModel,
+    setSelectedModel: s.setSelectedModel,
+    ensureModelDownloaded: s.ensureModelDownloaded,
+    setVideo: s.setVideo,
+    setSegments: s.setSegments,
+    setIsTranscribing: s.setIsTranscribing,
+    isTranscribing: s.isTranscribing,
+    transcribeProgress: s.transcribeProgress,
+    backendAvailable: s.backendAvailable,
+    videoFilename: s.videoFilename,
+    removePunctuation: s.removePunctuation,
+    setRemovePunctuation: s.setRemovePunctuation,
+    linkedSourcePath: s.linkedSourcePath
+  })));
 
   const [selectedFile, setSelectedFile] = useState(null);
   const [language, setLanguage] = useState('auto');

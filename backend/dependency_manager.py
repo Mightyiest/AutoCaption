@@ -392,10 +392,11 @@ def inspect_all_dependencies(check_pypi: bool = False) -> Dict[str, Any]:
             is_installed = bool(installed_ver is not None)
 
         latest_ver = None
-        if check_pypi:
-            latest_ver = fetch_pypi_latest_version(pkg["pypi_name"])
-        elif pkg["pypi_name"] in _PYPI_CACHE:
-            latest_ver = _PYPI_CACHE[pkg["pypi_name"]]["version"]
+        if pkg_id != "realesrgan":
+            if check_pypi:
+                latest_ver = fetch_pypi_latest_version(pkg["pypi_name"])
+            elif pkg["pypi_name"] in _PYPI_CACHE:
+                latest_ver = _PYPI_CACHE[pkg["pypi_name"]]["version"]
 
         # Determine update availability
         update_available = False
@@ -441,8 +442,25 @@ def inspect_all_dependencies(check_pypi: bool = False) -> Dict[str, Any]:
 # Asynchronous Background Pip Task Runner
 # ---------------------------------------------------------------------------
 
+def _prune_task_registry(max_entries: int = 30, ttl_sec: float = 1800.0):
+    now = time.time()
+    stale = [
+        tid for tid, t in list(TASK_REGISTRY.items())
+        if t.get("status") != "running" and t.get("end_time") and (now - t["end_time"] > ttl_sec)
+    ]
+    for tid in stale:
+        TASK_REGISTRY.pop(tid, None)
+    if len(TASK_REGISTRY) > max_entries:
+        finished = sorted(
+            [(t.get("end_time") or 0, tid) for tid, t in TASK_REGISTRY.items() if t.get("status") != "running"]
+        )
+        for _, tid in finished[: max(0, len(TASK_REGISTRY) - max_entries)]:
+            TASK_REGISTRY.pop(tid, None)
+
+
 def run_pip_command_async(task_id: str, cmd: List[str], description: str):
     """Executes pip in background with non-blocking line streaming into TASK_REGISTRY."""
+    _prune_task_registry()
     TASK_REGISTRY[task_id] = {
         "id": task_id,
         "description": description,
@@ -458,9 +476,12 @@ def run_pip_command_async(task_id: str, cmd: List[str], description: str):
         try:
             proc = subprocess.Popen(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             )
@@ -472,11 +493,9 @@ def run_pip_command_async(task_id: str, cmd: List[str], description: str):
                 clean = line.rstrip("\r\n")
                 if clean:
                     TASK_REGISTRY[task_id]["logs"].append(clean)
-                    # Limit log length to last 300 lines to avoid memory balloon
                     if len(TASK_REGISTRY[task_id]["logs"]) > 300:
                         TASK_REGISTRY[task_id]["logs"] = TASK_REGISTRY[task_id]["logs"][-200:]
-                    
-                    # Estimate percent from typical pip output keywords
+
                     low = clean.lower()
                     if "downloading" in low or "collecting" in low:
                         TASK_REGISTRY[task_id]["percent"] = min(60, TASK_REGISTRY[task_id]["percent"] + 5)
@@ -488,7 +507,9 @@ def run_pip_command_async(task_id: str, cmd: List[str], description: str):
             proc.stdout.close()
             proc.wait()
 
-            if proc.returncode == 0:
+            if TASK_REGISTRY[task_id]["status"] == "cancelled":
+                pass
+            elif proc.returncode == 0:
                 TASK_REGISTRY[task_id]["status"] = "completed"
                 TASK_REGISTRY[task_id]["percent"] = 100
                 TASK_REGISTRY[task_id]["logs"].append(f"[{time.strftime('%H:%M:%S')}] Process finished successfully!")
@@ -497,9 +518,10 @@ def run_pip_command_async(task_id: str, cmd: List[str], description: str):
                 TASK_REGISTRY[task_id]["error"] = f"Process exited with non-zero exit code: {proc.returncode}"
                 TASK_REGISTRY[task_id]["logs"].append(f"[{time.strftime('%H:%M:%S')}] [ERROR] {TASK_REGISTRY[task_id]['error']}")
         except Exception as e:
-            TASK_REGISTRY[task_id]["status"] = "failed"
-            TASK_REGISTRY[task_id]["error"] = str(e)
-            TASK_REGISTRY[task_id]["logs"].append(f"[{time.strftime('%H:%M:%S')}] [EXCEPTION] {e}")
+            if TASK_REGISTRY[task_id]["status"] != "cancelled":
+                TASK_REGISTRY[task_id]["status"] = "failed"
+                TASK_REGISTRY[task_id]["error"] = str(e)
+                TASK_REGISTRY[task_id]["logs"].append(f"[{time.strftime('%H:%M:%S')}] [EXCEPTION] {e}")
         finally:
             TASK_REGISTRY[task_id]["end_time"] = time.time()
             ACTIVE_TASK_PROCS.pop(task_id, None)
@@ -633,15 +655,64 @@ def get_pytorch_cuda_index_url() -> str:
         # Python 3.10 - 3.12 default to CUDA 12.4
         return "https://download.pytorch.org/whl/cu124"
 
+ALLOWED_INSTALL_IDS = (
+    {"torch_cuda", "torch_cpu", "all_essential"}
+    | {pkg["id"] for pkg in TRACKED_PACKAGES}
+)
+
+
 def install_package_task(package_id: str) -> str:
     """Dispatches asynchronous install task based on target package or bundle."""
+    if package_id not in ALLOWED_INSTALL_IDS:
+        raise ValueError(f"Unsupported or unknown package_id: '{package_id}'")
+
     task_id = f"task_{uuid.uuid4().hex[:8]}"
     py_exe = sys.executable
+
+    if package_id == "realesrgan":
+        _prune_task_registry()
+        TASK_REGISTRY[task_id] = {
+            "id": task_id,
+            "description": "Installing Real-ESRGAN Vulkan Super-Resolution Engine",
+            "status": "running",
+            "percent": 5,
+            "logs": [f"[{time.strftime('%H:%M:%S')}] Downloading Real-ESRGAN NCNN Vulkan engine..."],
+            "start_time": time.time(),
+            "end_time": None,
+            "error": None,
+        }
+
+        def _install_realesrgan_worker():
+            try:
+                from upscaler import ensure_upscaler_ready
+                def _cb(pct, msg):
+                    if TASK_REGISTRY[task_id]["status"] == "cancelled":
+                        return
+                    TASK_REGISTRY[task_id]["percent"] = pct
+                    TASK_REGISTRY[task_id]["logs"].append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+                ok = ensure_upscaler_ready(progress_callback=_cb)
+                if TASK_REGISTRY[task_id]["status"] == "cancelled":
+                    return
+                if ok:
+                    TASK_REGISTRY[task_id]["status"] = "completed"
+                    TASK_REGISTRY[task_id]["percent"] = 100
+                else:
+                    TASK_REGISTRY[task_id]["status"] = "failed"
+                    TASK_REGISTRY[task_id]["error"] = "Real-ESRGAN installation failed"
+            except Exception as exc:
+                if TASK_REGISTRY[task_id]["status"] != "cancelled":
+                    TASK_REGISTRY[task_id]["status"] = "failed"
+                    TASK_REGISTRY[task_id]["error"] = str(exc)
+                    TASK_REGISTRY[task_id]["logs"].append(f"[{time.strftime('%H:%M:%S')}] [ERROR] {exc}")
+            finally:
+                TASK_REGISTRY[task_id]["end_time"] = time.time()
+
+        threading.Thread(target=_install_realesrgan_worker, daemon=True).start()
+        return task_id
 
     if package_id == "torch_cuda":
         cuda_index = get_pytorch_cuda_index_url()
         clean_orphaned_site_packages()
-        # --no-cache-dir prevents duplicating 2.5 GB wheel in pip cache
         cmd = [
             py_exe, "-m", "pip", "install", "--upgrade", "--force-reinstall", "--no-cache-dir",
             "torch", "torchaudio",
@@ -676,18 +747,52 @@ def install_package_task(package_id: str) -> str:
         cmd = [py_exe, "-m", "pip", "install", "--upgrade", "-r", req_file]
         desc = "Installing All AutoCaption Essential Dependencies"
     else:
-        # Standard pypi install
-        pkg_name = package_id.replace("_", "-")
+        pkg_meta = next((p for p in TRACKED_PACKAGES if p["id"] == package_id), None)
+        pkg_name = pkg_meta["pypi_name"] if pkg_meta else package_id.replace("_", "-")
         cmd = [py_exe, "-m", "pip", "install", "--upgrade", pkg_name]
         desc = f"Installing {pkg_name}"
 
     run_pip_command_async(task_id, cmd, desc)
     return task_id
 
+
 def uninstall_package_task(package_id: str) -> str:
     """Dispatches asynchronous uninstall task."""
+    if package_id not in ALLOWED_INSTALL_IDS:
+        raise ValueError(f"Unsupported or unknown package_id: '{package_id}'")
+
     task_id = f"task_{uuid.uuid4().hex[:8]}"
     py_exe = sys.executable
+
+    if package_id == "realesrgan":
+        _prune_task_registry()
+        TASK_REGISTRY[task_id] = {
+            "id": task_id,
+            "description": "Removing Real-ESRGAN Vulkan Engine",
+            "status": "running",
+            "percent": 20,
+            "logs": [f"[{time.strftime('%H:%M:%S')}] Removing Real-ESRGAN binaries..."],
+            "start_time": time.time(),
+            "end_time": None,
+            "error": None,
+        }
+
+        def _uninstall_realesrgan_worker():
+            try:
+                from upscaler import REALESRGAN_DIR
+                if os.path.exists(REALESRGAN_DIR):
+                    shutil.rmtree(REALESRGAN_DIR, ignore_errors=True)
+                TASK_REGISTRY[task_id]["status"] = "completed"
+                TASK_REGISTRY[task_id]["percent"] = 100
+                TASK_REGISTRY[task_id]["logs"].append(f"[{time.strftime('%H:%M:%S')}] Real-ESRGAN removed.")
+            except Exception as exc:
+                TASK_REGISTRY[task_id]["status"] = "failed"
+                TASK_REGISTRY[task_id]["error"] = str(exc)
+            finally:
+                TASK_REGISTRY[task_id]["end_time"] = time.time()
+
+        threading.Thread(target=_uninstall_realesrgan_worker, daemon=True).start()
+        return task_id
 
     if package_id in ("torch", "torch_cuda", "torch_cpu"):
         cmd = [py_exe, "-m", "pip", "uninstall", "-y", "torch", "torchaudio"]
@@ -699,7 +804,8 @@ def uninstall_package_task(package_id: str) -> str:
         cmd = [py_exe, "-m", "pip", "uninstall", "-y", "faster-whisper"]
         desc = "Uninstalling Faster-Whisper"
     else:
-        pkg_name = package_id.replace("_", "-")
+        pkg_meta = next((p for p in TRACKED_PACKAGES if p["id"] == package_id), None)
+        pkg_name = pkg_meta["pypi_name"] if pkg_meta else package_id.replace("_", "-")
         cmd = [py_exe, "-m", "pip", "uninstall", "-y", pkg_name]
         desc = f"Uninstalling {pkg_name}"
 
@@ -735,9 +841,10 @@ def download_vocal_model_task(model_id: str) -> str:
             TASK_REGISTRY[task_id]["percent"] = 100
             TASK_REGISTRY[task_id]["logs"].append(f"[{time.strftime('%H:%M:%S')}] Demucs model '{model_id}' ready!")
         except Exception as e:
-            TASK_REGISTRY[task_id]["status"] = "failed"
-            TASK_REGISTRY[task_id]["error"] = str(e)
-            TASK_REGISTRY[task_id]["logs"].append(f"[{time.strftime('%H:%M:%S')}] [ERROR] {e}")
+            if TASK_REGISTRY[task_id]["status"] != "cancelled":
+                TASK_REGISTRY[task_id]["status"] = "failed"
+                TASK_REGISTRY[task_id]["error"] = str(e)
+                TASK_REGISTRY[task_id]["logs"].append(f"[{time.strftime('%H:%M:%S')}] [ERROR] {e}")
         finally:
             TASK_REGISTRY[task_id]["end_time"] = time.time()
 

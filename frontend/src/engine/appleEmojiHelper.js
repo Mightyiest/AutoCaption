@@ -7,6 +7,8 @@
 // In-memory HTMLImageElement cache for real-time Canvas 2D rendering
 const emojiImageCache = new Map();
 const pendingLoads = new Set();
+const failedLoads = new Map(); // emojiChar -> timestamp
+const FAILED_RETRY_COOLDOWN_MS = 60000;
 
 /**
  * Returns the high-res Apple Color Emoji PNG URL for any unicode emoji.
@@ -22,7 +24,7 @@ export function getAppleEmojiUrl(emojiChar = '') {
 
 /**
  * Loads and caches an Apple Color Emoji HTMLImageElement.
- * Returns the cached Image if already loaded, or triggers async loading.
+ * Returns the cached Image if already loaded, or triggers async loading with cooldown on failure.
  *
  * @param {string} emojiChar
  * @param {Function} [onLoadCallback] - Optional callback when image finishes loading
@@ -31,12 +33,18 @@ export function getAppleEmojiUrl(emojiChar = '') {
 export function loadAppleEmojiImage(emojiChar = '', onLoadCallback = null) {
   if (!emojiChar) return null;
   const key = emojiChar.trim();
+  if (!key) return null;
 
   if (emojiImageCache.has(key)) {
     const cached = emojiImageCache.get(key);
-    if (cached.complete && cached.naturalWidth > 0) {
+    if (cached && cached.complete && cached.naturalWidth > 0) {
       return cached;
     }
+  }
+
+  const lastFail = failedLoads.get(key);
+  if (lastFail && Date.now() - lastFail < FAILED_RETRY_COOLDOWN_MS) {
+    return null;
   }
 
   if (!pendingLoads.has(key)) {
@@ -48,6 +56,7 @@ export function loadAppleEmojiImage(emojiChar = '', onLoadCallback = null) {
     img.onload = () => {
       emojiImageCache.set(key, img);
       pendingLoads.delete(key);
+      failedLoads.delete(key);
       if (typeof onLoadCallback === 'function') {
         onLoadCallback(img);
       }
@@ -55,6 +64,10 @@ export function loadAppleEmojiImage(emojiChar = '', onLoadCallback = null) {
 
     img.onerror = () => {
       pendingLoads.delete(key);
+      failedLoads.set(key, Date.now());
+      if (emojiImageCache.get(key) === img) {
+        emojiImageCache.delete(key);
+      }
     };
 
     emojiImageCache.set(key, img);
@@ -62,6 +75,62 @@ export function loadAppleEmojiImage(emojiChar = '', onLoadCallback = null) {
 
   const existing = emojiImageCache.get(key);
   return existing && existing.complete && existing.naturalWidth > 0 ? existing : null;
+}
+
+/**
+ * Preloads all Apple emoji images referenced in a caption scene before export frame loop starts.
+ *
+ * @param {object} scene
+ * @param {number} [timeoutMs=2000]
+ * @returns {Promise<void>}
+ */
+export async function preloadSceneEmojis(scene, timeoutMs = 2000) {
+  const style = scene?.style || {};
+  if (style.autoEmojiEnabled === false || String(style.emojiStyle || 'apple').toLowerCase() === 'system') {
+    return;
+  }
+
+  const uniqueEmojis = new Set();
+  const segments = Array.isArray(scene?.segments) ? scene.segments : [];
+  for (const seg of segments) {
+    if (seg?.emoji) uniqueEmojis.add(String(seg.emoji).trim());
+    if (Array.isArray(seg?.words)) {
+      for (const w of seg.words) {
+        if (w?.emoji) uniqueEmojis.add(String(w.emoji).trim());
+      }
+    }
+  }
+
+  if (uniqueEmojis.size === 0) return;
+
+  const promises = [];
+  for (const emojiChar of uniqueEmojis) {
+    if (!emojiChar) continue;
+    const cached = emojiImageCache.get(emojiChar);
+    if (cached && cached.complete && cached.naturalWidth > 0) continue;
+
+    promises.push(new Promise((resolve) => {
+      const done = () => resolve();
+      const loaded = loadAppleEmojiImage(emojiChar, done);
+      if (loaded) {
+        resolve();
+        return;
+      }
+      const img = emojiImageCache.get(emojiChar);
+      if (!img) {
+        resolve();
+        return;
+      }
+      img.addEventListener('load', done, { once: true });
+      img.addEventListener('error', done, { once: true });
+    }));
+  }
+
+  if (promises.length === 0) return;
+  await Promise.race([
+    Promise.allSettled(promises),
+    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
 }
 
 /**

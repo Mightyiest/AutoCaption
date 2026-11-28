@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AutoCaption Headless Hybrid Renderer</title>
+    <style>
+      @font-face { font-family: 'Montserrat'; font-weight: 600; font-style: normal; src: url('/static/fonts/Montserrat-SemiBold.ttf') format('truetype'); }
+      @font-face { font-family: 'Montserrat'; font-weight: 700; font-style: normal; src: url('/static/fonts/Montserrat-Bold.ttf') format('truetype'); }
+      @font-face { font-family: 'Montserrat'; font-weight: 800; font-style: normal; src: url('/static/fonts/Montserrat-ExtraBold.ttf') format('truetype'); }
+      @font-face { font-family: 'Montserrat'; font-weight: 900; font-style: normal; src: url('/static/fonts/Montserrat-Black.ttf') format('truetype'); }
+      @font-face { font-family: 'Inter'; font-weight: 400; font-style: normal; src: url('/static/fonts/Inter-Regular.ttf') format('truetype'); }
+      @font-face { font-family: 'Inter'; font-weight: 500; font-style: normal; src: url('/static/fonts/Inter-Medium.ttf') format('truetype'); }
+      @font-face { font-family: 'Inter'; font-weight: 600; font-style: normal; src: url('/static/fonts/Inter-SemiBold.ttf') format('truetype'); }
+      @font-face { font-family: 'Inter'; font-weight: 700; font-style: normal; src: url('/static/fonts/Inter-Bold.ttf') format('truetype'); }
+      @font-face { font-family: 'Inter'; font-weight: 800 900; font-style: normal; src: url('/static/fonts/Inter-ExtraBold.ttf') format('truetype'); }
+      @font-face { font-family: 'Plus Jakarta Sans'; font-weight: 400 600; font-style: normal; src: url('/static/fonts/PlusJakartaSans-SemiBold.ttf') format('truetype'); }
+      @font-face { font-family: 'Plus Jakarta Sans'; font-weight: 700; font-style: normal; src: url('/static/fonts/PlusJakartaSans-Bold.ttf') format('truetype'); }
+      @font-face { font-family: 'Plus Jakarta Sans'; font-weight: 800 900; font-style: normal; src: url('/static/fonts/PlusJakartaSans-ExtraBold.ttf') format('truetype'); }
+      @font-face { font-family: 'Outfit'; font-weight: 400 600; font-style: normal; src: url('/static/fonts/Outfit-SemiBold.ttf') format('truetype'); }
+      @font-face { font-family: 'Outfit'; font-weight: 700; font-style: normal; src: url('/static/fonts/Outfit-Bold.ttf') format('truetype'); }
+      @font-face { font-family: 'Outfit'; font-weight: 800 900; font-style: normal; src: url('/static/fonts/Outfit-ExtraBold.ttf') format('truetype'); }
+      @font-face { font-family: 'Russo One'; font-weight: 400 900; font-style: normal; src: url('/static/fonts/RussoOne-Regular.ttf') format('truetype'); }
+      @font-face { font-family: 'Bebas Neue'; font-weight: 400 900; font-style: normal; src: url('/static/fonts/BebasNeue-Regular.ttf') format('truetype'); }
+      @font-face { font-family: 'Bangers'; font-weight: 400 900; font-style: normal; src: url('/static/fonts/Bangers-Regular.ttf') format('truetype'); }
+
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        overflow: hidden;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="headless-status" style="font-family: monospace; font-size: 12px; color: #888;">booting</div>
+    <script type="module" src="/src/headlessRenderEntry.js"></script>
+  </body>
+</html>

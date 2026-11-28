@@ -44,35 +44,47 @@ def pick_file_win32() -> tuple:
     if sys.platform != "win32":
         raise NotImplementedError("Win32 picker is only available on Windows")
 
-    # Double-null terminated filter pairs
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+
+    comdlg32 = ctypes.WinDLL("comdlg32", use_last_error=True)
+    comdlg32.GetOpenFileNameW.argtypes = [ctypes.POINTER(OPENFILENAMEW)]
+    comdlg32.GetOpenFileNameW.restype = wintypes.BOOL
+    comdlg32.CommDlgExtendedError.argtypes = []
+    comdlg32.CommDlgExtendedError.restype = wintypes.DWORD
+
+    # Double-null terminated filter pairs kept alive in a mutable C buffer
     filter_str = (
         "Video & Audio Files\0*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v;*.mp3;*.wav;*.m4a;*.aac;*.flac\0"
         "Video Files (*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v)\0*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v\0"
         "Audio Files (*.mp3;*.wav;*.m4a;*.aac;*.flac)\0*.mp3;*.wav;*.m4a;*.aac;*.flac\0"
         "All Files (*.*)\0*.*\0\0"
     )
+    filter_buf = ctypes.create_unicode_buffer(filter_str)
+    title_buf = ctypes.create_unicode_buffer("Select Video to Link (AutoCaption Zero-Copy)")
+    file_buf = ctypes.create_unicode_buffer(4096)
 
-    buffer = ctypes.create_unicode_buffer(4096)
-    hwnd = ctypes.windll.user32.GetForegroundWindow()
+    hwnd = user32.GetForegroundWindow()
 
     ofn = OPENFILENAMEW()
     ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
     ofn.hwndOwner = hwnd
-    ofn.lpstrFilter = filter_str
+    ofn.lpstrFilter = ctypes.cast(filter_buf, wintypes.LPCWSTR)
     ofn.nFilterIndex = 1
-    ofn.lpstrFile = ctypes.cast(buffer, wintypes.LPWSTR)
+    ofn.lpstrFile = ctypes.cast(file_buf, wintypes.LPWSTR)
     ofn.nMaxFile = 4096
-    ofn.lpstrTitle = "Select Video to Link (AutoCaption Zero-Copy)"
+    ofn.lpstrTitle = ctypes.cast(title_buf, wintypes.LPCWSTR)
     ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT
 
-    ok = ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn))
+    ok = comdlg32.GetOpenFileNameW(ctypes.byref(ofn))
     if ok:
-        selected = buffer.value
+        selected = file_buf.value
         if selected and os.path.isfile(selected):
             return (False, os.path.normpath(selected))
         return (True, "")
     else:
-        err = ctypes.windll.comdlg32.CommDlgExtendedError()
+        err = comdlg32.CommDlgExtendedError()
         if err != 0:
             raise RuntimeError(f"GetOpenFileNameW error: {err}")
         return (True, "")  # User cancelled cleanly

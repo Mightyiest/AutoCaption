@@ -23,6 +23,72 @@ import {
 import { createCaptionScene } from './captionScene';
 import { renderCompositeFrame } from './captionCanvasRenderer';
 import { videoSourceCache } from './videoSourceCache';
+import { preloadSceneEmojis } from './appleEmojiHelper';
+import { ensureFontLoaded } from './fontLoader';
+import {
+  AUDIO_SEAM_FADE_SEC,
+  isTimelineEdited,
+  timelineToSourceTime,
+  getEditedDuration
+} from './clipTimeline';
+
+/**
+ * Slices and stitches kept segments of a decoded AudioBuffer in edited clip order,
+ * applying an 8ms linear de-click micro-fade at internal cut seams.
+ */
+function sliceAndStitchAudioBuffer(audioBuffer, videoClips) {
+  if (!audioBuffer || !Array.isArray(videoClips) || videoClips.length === 0) return audioBuffer;
+  const sampleRate = audioBuffer.sampleRate || 44100;
+  const numChannels = Math.max(1, audioBuffer.numberOfChannels || 1);
+  const editedDur = Math.max(0.05, getEditedDuration(videoClips, audioBuffer.duration));
+  const outLength = Math.max(1, Math.round(editedDur * sampleRate));
+
+  let stitched;
+  if (typeof AudioBuffer === 'function') {
+    stitched = new AudioBuffer({ length: outLength, numberOfChannels: numChannels, sampleRate });
+  } else {
+    const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const ctx = new OfflineCtx(numChannels, outLength, sampleRate);
+    stitched = ctx.createBuffer(numChannels, outLength, sampleRate);
+  }
+
+  let writeOffset = 0;
+  const numClips = videoClips.length;
+  for (let clipIdx = 0; clipIdx < numClips; clipIdx++) {
+    const clip = videoClips[clipIdx];
+    const srcStartSample = Math.max(0, Math.min(audioBuffer.length, Math.round((Number(clip.sourceStart) || 0) * sampleRate)));
+    const srcEndSample = Math.max(srcStartSample, Math.min(audioBuffer.length, Math.round((Number(clip.sourceEnd) || 0) * sampleRate)));
+    const copyCount = Math.min(srcEndSample - srcStartSample, outLength - writeOffset);
+    if (copyCount <= 0) continue;
+
+    const fadeSamples = Math.min(Math.floor(copyCount / 3), Math.round(AUDIO_SEAM_FADE_SEC * sampleRate));
+    const applyFadeIn = clipIdx > 0 && fadeSamples > 0;
+    const applyFadeOut = clipIdx < numClips - 1 && fadeSamples > 0;
+
+    for (let ch = 0; ch < numChannels; ch++) {
+      const srcData = audioBuffer.getChannelData(ch);
+      const dstData = stitched.getChannelData(ch);
+      for (let s = 0; s < copyCount; s++) {
+        let sample = srcData[srcStartSample + s];
+        if (applyFadeIn && s < fadeSamples) {
+          sample *= s / fadeSamples;
+        }
+        if (applyFadeOut && s >= copyCount - fadeSamples) {
+          sample *= (copyCount - 1 - s) / fadeSamples;
+        }
+        dstData[writeOffset + s] = sample;
+      }
+    }
+    writeOffset += copyCount;
+  }
+
+  return stitched;
+}
+
+function toEvenDimension(val, fallback) {
+  const n = Math.max(2, Math.round(Number(val) || fallback));
+  return n % 2 === 0 ? n : n - 1;
+}
 
 const QUALITY_MAP = {
   low: QUALITY_LOW,
@@ -44,8 +110,8 @@ export class ClientSceneExporter {
     format = 'mp4',
     quality = 'high'
   } = {}) {
-    this.width = Number(width) || 1080;
-    this.height = Number(height) || 1920;
+    this.width = toEvenDimension(width, 1080);
+    this.height = toEvenDimension(height, 1920);
     this.fps = Number(fps) || 30;
     this.format = format;
     this.quality = quality;
@@ -117,13 +183,24 @@ export class ClientSceneExporter {
     videoFile,
     videoUrl,
     duration = 10,
+    sourceDuration = 0,
+    videoClips = null,
     segments = [],
     style = {},
     brightness = 100,
     contrast = 100,
+    customDictionary = null,
+    customEmphasisKeywords = null,
+    isAudioOnly = false,
     onProgress = () => {}
   }) {
     this.isCancelled = false;
+    const rawDuration = sourceDuration || duration || 10;
+    const hasClipEdits = isTimelineEdited(videoClips, rawDuration);
+    const activeClips = hasClipEdits ? videoClips : null;
+    const exportDuration = hasClipEdits
+      ? Math.max(0.1, getEditedDuration(activeClips, rawDuration))
+      : Math.max(0.1, Number(duration) || 10);
 
     // Create Offscreen / Master Canvas
     const canvas = document.createElement('canvas');
@@ -213,8 +290,31 @@ export class ClientSceneExporter {
 
       const supportedCodecs = outputFormat.getSupportedAudioCodecs();
 
+      // When trimmed/cut clips are active, decode & stitch sample-accurate AudioBuffer with 8ms seam fades
+      if (hasClipEdits) {
+        const decodedAudio = await this.extractAudioBuffer(videoFile || videoUrl);
+        if (decodedAudio) {
+          audioBuffer = sliceAndStitchAudioBuffer(decodedAudio, activeClips);
+          let audioCodec = this.format === 'webm' ? 'opus' : 'aac';
+          if (audioCodec === 'aac' && typeof AudioEncoder !== 'undefined') {
+            const { supported } = await AudioEncoder.isConfigSupported({
+              codec: 'mp4a.40.2',
+              sampleRate: audioBuffer.sampleRate,
+              numberOfChannels: audioBuffer.numberOfChannels,
+              bitrate: 192000
+            }).catch(() => ({ supported: false }));
+            if (!supported) audioCodec = 'opus';
+          }
+          audioSource = new AudioBufferSource({
+            codec: audioCodec,
+            bitrate: QUALITY_HIGH
+          });
+          output.addAudioTrack(audioSource);
+          audioMode = 'buffer';
+        }
+      }
       // Tier 1: Fast Direct Packet Transmuxing (Lossless, Instant)
-      if (audioTrack && supportedCodecs.includes(audioTrack.codec)) {
+      else if (audioTrack && supportedCodecs.includes(audioTrack.codec)) {
         audioSource = new EncodedAudioPacketSource(audioTrack.codec);
         output.addAudioTrack(audioSource);
         audioMode = 'transmux';
@@ -238,7 +338,7 @@ export class ClientSceneExporter {
       }
 
       // Tier 3: Web Audio Buffer Fallback
-      if (!audioMode) {
+      if (!audioMode && !hasClipEdits) {
         audioBuffer = await this.extractAudioBuffer(videoFile || videoUrl);
         if (audioBuffer) {
           let audioCodec = this.format === 'webm' ? 'opus' : 'aac';
@@ -280,13 +380,13 @@ export class ClientSceneExporter {
             const meta = { decoderConfig: decoderConfig ?? undefined };
             for await (const packet of sink.packets()) {
               if (this.isCancelled) break;
-              if (packet.timestamp >= duration) break;
+              if (packet.timestamp >= exportDuration) break;
               await audioSource.add(packet, meta);
             }
             audioSource.close();
           } else if (audioMode === 'transcode' && audioTrack) {
             const sink = new AudioSampleSink(audioTrack);
-            for await (const sample of sink.samples(0, duration)) {
+            for await (const sample of sink.samples(0, exportDuration)) {
               if (this.isCancelled) break;
               await audioSource.add(sample);
             }
@@ -304,85 +404,107 @@ export class ClientSceneExporter {
       })();
     }
 
-    // Precise frame-time calculations (integer frame indices)
-    const totalFrames = Math.max(1, Math.round(duration * this.fps));
+    // Precise frame-time calculations (integer frame indices on edited timeline)
+    const totalFrames = Math.max(1, Math.round(exportDuration * this.fps));
     const frameInterval = 1 / this.fps;
     const timestamps = Array.from({ length: totalFrames }, (_, i) => i * frameInterval);
+    const sourceMappings = hasClipEdits
+      ? timestamps.map((t) => timelineToSourceTime(t, activeClips, rawDuration))
+      : null;
+    const sourceTimestamps = sourceMappings ? sourceMappings.map((m) => m.sourceTime) : timestamps;
 
     const startTime = performance.now();
 
-    // Build base scene
+    // Build base scene on edited timeline duration
     const scene = createCaptionScene({
       style,
       segments,
       canvasSize: { width: this.width, height: this.height, fps: this.fps },
       currentTime: 0,
+      customDictionary,
+      customEmphasisKeywords,
+      isAudioOnly,
       videoInfo: {
         file: videoFile,
         url: videoUrl,
-        duration,
+        duration: exportDuration,
         fit: 'cover',
         brightness,
         contrast
       }
     });
 
-    // Initialize Monotonic Timestamp-Synchronized Video Frame Iterator
+    // Preload font & Apple PNG emoji assets before rendering frame 0
+    await Promise.all([
+      ensureFontLoaded(style?.fontFamily, style?.fontWeight, style?.fontStyle).catch(() => {}),
+      preloadSceneEmojis(scene).catch(() => {})
+    ]);
+
+    // Initialize Monotonic Timestamp-Synchronized Video Frame Iterator (mapped through videoClips)
     let frameIterator = null;
-    try {
-      frameIterator = await videoSourceCache.createFrameIterator({
-        file: videoFile,
-        url: videoUrl,
-        timestamps
-      });
-    } catch (iterErr) {
-      console.warn('Frame iterator initialization error:', iterErr);
+    if (!isAudioOnly) {
+      try {
+        frameIterator = await videoSourceCache.createFrameIterator({
+          file: videoFile,
+          url: videoUrl,
+          timestamps: sourceTimestamps
+        });
+      } catch (iterErr) {
+        console.warn('Frame iterator initialization error:', iterErr);
+      }
     }
 
     let lastValidVideoFrame = null;
+    let prevClipIndex = -1;
+    let isFinalized = false;
 
     try {
       // Frame encoding loop
       for (let i = 0; i < totalFrames; i++) {
         if (this.isCancelled) {
-          if (frameIterator && frameIterator.return) {
-            try { await frameIterator.return(); } catch (_) {}
-          }
-          await output.cancel();
-          videoSourceCache.clear();
           throw new Error('Export cancelled by user');
         }
 
         const frameTime = timestamps[i];
-        let videoFrame = null;
-
-        // Tier 1: High-Speed WebCodecs Monotonic Frame Extraction
-        if (frameIterator) {
-          try {
-            const iterResult = await frameIterator.next();
-            if (!iterResult.done && iterResult.value && iterResult.value.canvas) {
-              videoFrame = iterResult.value.canvas;
-              lastValidVideoFrame = videoFrame;
-            }
-          } catch (nextErr) {
-            console.warn('Frame iterator next error at frame', i, nextErr);
+        const sourceTime = sourceTimestamps[i];
+        if (sourceMappings) {
+          const curClipIdx = sourceMappings[i].clipIndex;
+          if (curClipIdx !== prevClipIndex) {
+            lastValidVideoFrame = null;
+            prevClipIndex = curClipIdx;
           }
         }
+        let videoFrame = null;
 
-        // Tier 2: Safety Freeze-Frame Fallback (if video ends slightly earlier than audio)
-        if (!videoFrame && lastValidVideoFrame) {
-          videoFrame = lastValidVideoFrame;
-        }
+        if (!isAudioOnly) {
+          // Tier 1: High-Speed WebCodecs Monotonic Frame Extraction
+          if (frameIterator) {
+            try {
+              const iterResult = await frameIterator.next();
+              if (!iterResult.done && iterResult.value && iterResult.value.canvas) {
+                videoFrame = iterResult.value.canvas;
+                lastValidVideoFrame = videoFrame;
+              }
+            } catch (nextErr) {
+              console.warn('Frame iterator next error at frame', i, nextErr);
+            }
+          }
 
-        // Tier 3: Direct Single-Frame Seeker Fallback
-        if (!videoFrame) {
-          videoFrame = await videoSourceCache.getFrameAt({
-            file: videoFile,
-            url: videoUrl,
-            time: frameTime
-          });
-          if (videoFrame) {
-            lastValidVideoFrame = videoFrame;
+          // Tier 2: Safety Freeze-Frame Fallback (within the same clip only)
+          if (!videoFrame && lastValidVideoFrame) {
+            videoFrame = lastValidVideoFrame;
+          }
+
+          // Tier 3: Direct Single-Frame Seeker Fallback
+          if (!videoFrame) {
+            videoFrame = await videoSourceCache.getFrameAt({
+              file: videoFile,
+              url: videoUrl,
+              time: sourceTime
+            });
+            if (videoFrame) {
+              lastValidVideoFrame = videoFrame;
+            }
           }
         }
 
@@ -391,7 +513,8 @@ export class ClientSceneExporter {
           canvas,
           videoFrame,
           scene,
-          currentTime: frameTime
+          currentTime: frameTime,
+          fillBackground: isAudioOnly ? '#FFFFFF' : '#000000'
         });
 
         // Pipe rendered canvas frame to video encoder with exact timestamp & duration
@@ -412,40 +535,43 @@ export class ClientSceneExporter {
           etaSeconds: Math.round(remainingSec)
         });
       }
+
+      if (this.isCancelled) {
+        throw new Error('Export cancelled by user');
+      }
+
+      // Finalize video and audio tracks
+      videoSource.close();
+      if (audioPumpPromise) {
+        await audioPumpPromise.catch(err => console.warn('Audio pump error on finalize:', err));
+      }
+      await output.finalize();
+      isFinalized = true;
+
+      const buffer = target.buffer;
+      if (!buffer) {
+        throw new Error('Failed to generate export video buffer');
+      }
+
+      const mimeType = this.format === 'webm' ? 'video/webm' : 'video/mp4';
+      return new Blob([buffer], { type: mimeType });
     } finally {
       if (frameIterator && frameIterator.return) {
         try { await frameIterator.return(); } catch (_) {}
       }
-    }
-
-    if (this.isCancelled) {
-      await output.cancel();
-      videoSourceCache.clear();
+      if (!isFinalized) {
+        try { videoSource.close(); } catch (_) {}
+        try { if (audioSource) audioSource.close(); } catch (_) {}
+        try { await output.cancel(); } catch (_) {}
+      }
       if (audioInput) {
         try { await audioInput.dispose(); } catch (_) {}
       }
-      throw new Error('Export cancelled by user');
+      this._audioInput = null;
+      videoSourceCache.clear();
+      canvas.width = 0;
+      canvas.height = 0;
     }
-
-    // Finalize video and audio tracks
-    videoSource.close();
-    if (audioPumpPromise) {
-      await audioPumpPromise.catch(err => console.warn('Audio pump error on finalize:', err));
-    }
-    await output.finalize();
-
-    if (audioInput) {
-      try { await audioInput.dispose(); } catch (_) {}
-    }
-
-    const buffer = target.buffer;
-    videoSourceCache.clear();
-    if (!buffer) {
-      throw new Error('Failed to generate export video buffer');
-    }
-
-    const mimeType = this.format === 'webm' ? 'video/webm' : 'video/mp4';
-    return new Blob([buffer], { type: mimeType });
   }
 }
 
@@ -461,12 +587,17 @@ export async function exportTransparentCaptionTrack({
   duration = 10,
   segments = [],
   style = {},
+  customDictionary = null,
+  customEmphasisKeywords = null,
+  isAudioOnly = false,
   onProgress = () => {},
   isCancelledRef = { current: false }
 }) {
+  const evenW = toEvenDimension(width, 1080);
+  const evenH = toEvenDimension(height, 1920);
   const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
+  canvas.width = evenW;
+  canvas.height = evenH;
 
   const outputFormat = new WebMOutputFormat();
   const target = new BufferTarget();
@@ -491,17 +622,26 @@ export async function exportTransparentCaptionTrack({
   const scene = createCaptionScene({
     style,
     segments,
-    canvasSize: { width, height, fps },
+    canvasSize: { width: evenW, height: evenH, fps },
     currentTime: 0,
+    customDictionary,
+    customEmphasisKeywords,
+    isAudioOnly,
     videoInfo: { duration }
   });
 
+  // Preload font & emoji PNGs before encoding frame 0
+  await Promise.all([
+    ensureFontLoaded(style?.fontFamily, style?.fontWeight, style?.fontStyle).catch(() => {}),
+    preloadSceneEmojis(scene).catch(() => {})
+  ]);
+
   const startTime = performance.now();
+  let isFinalized = false;
 
   try {
     for (let i = 0; i < totalFrames; i++) {
       if (isCancelledRef.current) {
-        await output.cancel();
         throw new Error('Caption overlay export cancelled by user');
       }
 
@@ -533,21 +673,24 @@ export async function exportTransparentCaptionTrack({
         });
       }
     }
-  } catch (err) {
-    if (isCancelledRef.current) {
-      await output.cancel();
+
+    videoSource.close();
+    await output.finalize();
+    isFinalized = true;
+
+    const buffer = target.buffer;
+    if (!buffer) {
+      throw new Error('Failed to generate transparent caption overlay buffer');
     }
-    throw err;
+
+    return new Blob([buffer], { type: 'video/webm' });
+  } finally {
+    if (!isFinalized) {
+      try { videoSource.close(); } catch (_) {}
+      try { await output.cancel(); } catch (_) {}
+    }
+    canvas.width = 0;
+    canvas.height = 0;
   }
-
-  videoSource.close();
-  await output.finalize();
-
-  const buffer = target.buffer;
-  if (!buffer) {
-    throw new Error('Failed to generate transparent caption overlay buffer');
-  }
-
-  return new Blob([buffer], { type: 'video/webm' });
 }
 

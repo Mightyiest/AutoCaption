@@ -17,12 +17,33 @@ import {
   Sun,
   Check
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 import { renderPreviewOverlay } from '../engine/captionCanvasRenderer';
 import { createCaptionScene } from '../engine/captionScene';
-import { getActiveSegmentAndWord } from '../engine/animator';
+import { findActiveSegmentId } from '../engine/animator';
+import { ensureFontLoaded, onFontLoaded } from '../engine/fontLoader';
 import { TransportControls } from './TransportControls';
 import { CaptionDragHandle } from './CaptionDragHandle';
+import {
+  AUDIO_SEAM_FADE_SEC,
+  timelineToSourceTime,
+  sourceToTimelineTime,
+  getCutMarkerTimes,
+  isTimelineEdited
+} from '../engine/clipTimeline';
+
+const CaptionDragHandleLayer = React.memo(({ style, isDragging, onMouseDown }) => {
+  const hasActiveSegment = useEditorStore((s) => Boolean(findActiveSegmentId(s.segments, s.currentTime)));
+  if (!hasActiveSegment) return null;
+  return (
+    <CaptionDragHandle
+      style={style}
+      isDragging={isDragging}
+      onMouseDown={onMouseDown}
+    />
+  );
+});
 
 export const VideoPlayer = () => {
   const videoRef = useRef(null);
@@ -39,9 +60,10 @@ export const VideoPlayer = () => {
     videoFps,
     videoWidth,
     videoHeight,
-    currentTime,
     seekRequestTime,
     duration,
+    sourceDuration,
+    videoClips,
     isPlaying,
     volume,
     isMuted,
@@ -62,7 +84,9 @@ export const VideoPlayer = () => {
     isColorTagged,
     segments,
     style,
-    setDuration,
+    setSourceDuration,
+    splitClipAtPlayhead,
+    resetVideoClips,
     setVideoDimensions,
     setCurrentTime,
     setIsPlaying,
@@ -85,7 +109,62 @@ export const VideoPlayer = () => {
     customKeywordRules,
     getCustomDictionary,
     getCustomEmphasisKeywords
-  } = useEditorStore();
+  } = useEditorStore(useShallow((s) => ({
+    videoFile: s.videoFile,
+    videoUrl: s.videoUrl,
+    videoFilename: s.videoFilename,
+    videoFps: s.videoFps,
+    videoWidth: s.videoWidth,
+    videoHeight: s.videoHeight,
+    seekRequestTime: s.seekRequestTime,
+    duration: s.duration,
+    sourceDuration: s.sourceDuration,
+    videoClips: s.videoClips,
+    isPlaying: s.isPlaying,
+    volume: s.volume,
+    isMuted: s.isMuted,
+    playbackRate: s.playbackRate,
+    aspectRatio: s.aspectRatio,
+    setAspectRatio: s.setAspectRatio,
+    showSafeZones: s.showSafeZones,
+    studioColorMatch: s.studioColorMatch,
+    toggleStudioColorMatch: s.toggleStudioColorMatch,
+    videoBrightness: s.videoBrightness,
+    videoContrast: s.videoContrast,
+    videoColorSpace: s.videoColorSpace,
+    setVideoBrightness: s.setVideoBrightness,
+    setVideoContrast: s.setVideoContrast,
+    setVideoColorSpace: s.setVideoColorSpace,
+    resetVideoPicture: s.resetVideoPicture,
+    matchColorSpaceRec709: s.matchColorSpaceRec709,
+    isColorTagged: s.isColorTagged,
+    segments: s.segments,
+    style: s.style,
+    setSourceDuration: s.setSourceDuration,
+    splitClipAtPlayhead: s.splitClipAtPlayhead,
+    resetVideoClips: s.resetVideoClips,
+    setVideoDimensions: s.setVideoDimensions,
+    setCurrentTime: s.setCurrentTime,
+    setIsPlaying: s.setIsPlaying,
+    setVolume: s.setVolume,
+    setIsMuted: s.setIsMuted,
+    setPlaybackRate: s.setPlaybackRate,
+    updateStyle: s.updateStyle,
+    triggerVideoPicker: s.triggerVideoPicker,
+    handleFileSelected: s.handleFileSelected,
+    loadDemoData: s.loadDemoData,
+    setMediaElement: s.setMediaElement,
+    togglePlay: s.togglePlay,
+    isMediaLinked: s.isMediaLinked,
+    linkedSourcePath: s.linkedSourcePath,
+    mediaOffline: s.mediaOffline,
+    activeProjectId: s.activeProjectId,
+    linkLocalVideoFile: s.linkLocalVideoFile,
+    relinkProjectMedia: s.relinkProjectMedia,
+    customKeywordRules: s.customKeywordRules,
+    getCustomDictionary: s.getCustomDictionary,
+    getCustomEmphasisKeywords: s.getCustomEmphasisKeywords
+  })));
 
   // Drag and Drop Import State
   const [isDraggingOver, setIsDraggingOver] = useState(false);
@@ -98,11 +177,43 @@ export const VideoPlayer = () => {
   const [isPanning, setIsPanning] = useState(false);
   const [spacePressed, setSpacePressed] = useState(false);
   const [isDraggingCaption, setIsDraggingCaption] = useState(false);
+  const [mediaLoadError, setMediaLoadError] = useState(false);
   const [showPicturePopover, setShowPicturePopover] = useState(false);
   const [isTaggingColorSpace, setIsTaggingColorSpace] = useState(false);
   const [colorSpaceSuccessMsg, setColorSpaceSuccessMsg] = useState('');
   const picturePopoverRef = useRef(null);
   const panStartRef = useRef({ x: 0, y: 0 });
+  const pendingSeekTimeRef = useRef(null);
+  const pendingSeekSetAtRef = useRef(0);
+  const seekSafetyTimerRef = useRef(null);
+  const seamFadeTimerRef = useRef(null);
+  const errorRetryCountRef = useRef(0);
+
+  useEffect(() => {
+    setMediaLoadError(false);
+    errorRetryCountRef.current = 0;
+    pendingSeekTimeRef.current = null;
+    pendingSeekSetAtRef.current = 0;
+    if (seekSafetyTimerRef.current) {
+      clearTimeout(seekSafetyTimerRef.current);
+      seekSafetyTimerRef.current = null;
+    }
+    if (seamFadeTimerRef.current) {
+      clearTimeout(seamFadeTimerRef.current);
+      seamFadeTimerRef.current = null;
+    }
+  }, [videoUrl]);
+
+  const effectiveDuration = useMemo(() => {
+    const hasClips = Boolean((videoUrl || videoFile) && Array.isArray(videoClips) && videoClips.length > 0);
+    if (hasClips) {
+      return Math.max(0.1, Number(duration) || 0);
+    }
+    const maxSegEnd = Array.isArray(segments) && segments.length > 0
+      ? segments.reduce((m, s) => Math.max(m, Number(s?.end) || 0), 0)
+      : 0;
+    return Math.max(0.1, Number(duration) || 0, maxSegEnd);
+  }, [duration, segments, videoUrl, videoFile, videoClips]);
 
   // Close picture popover on click outside
   useEffect(() => {
@@ -242,39 +353,6 @@ export const VideoPlayer = () => {
     return () => el.removeEventListener('wheel', onWheel);
   }, []);
 
-  // Handle Spacebar Pan toggle with capture phase to avoid global play/pause conflict
-  useEffect(() => {
-    const handleKeyDown = (e) => {
-      if (e.code === 'Space' && e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA') {
-        if (previewZoom > 1.05) {
-          // Intercept in capture phase so global shortcuts don't toggle playback
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          if (!spacePressed) {
-            setSpacePressed(true);
-          }
-        }
-      }
-    };
-
-    const handleKeyUp = (e) => {
-      if (e.code === 'Space') {
-        if (previewZoom > 1.05) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-        }
-        setSpacePressed(false);
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown, { capture: true });
-    window.addEventListener('keyup', handleKeyUp, { capture: true });
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown, { capture: true });
-      window.removeEventListener('keyup', handleKeyUp, { capture: true });
-    };
-  }, [previewZoom, spacePressed]);
-
   // Render Canvas Caption Overlay Frame
   const drawOverlay = useCallback((time) => {
     if (!canvasRef.current) return;
@@ -301,17 +379,42 @@ export const VideoPlayer = () => {
         canvas: canvasRef.current,
         scene,
         currentTime: time,
-        isPlaying
+        isPlaying: useEditorStore.getState().isPlaying
       });
     } catch (err) {
       console.warn('Canvas render error:', err);
     }
-  }, [style, segments, canonical.exportW, canonical.exportH, videoFile, videoUrl, duration, videoFps, isPlaying, customKeywordRules, getCustomDictionary, getCustomEmphasisKeywords]);
+  }, [style, segments, canonical.exportW, canonical.exportH, videoFile, videoUrl, duration, videoFps, customKeywordRules, getCustomDictionary, getCustomEmphasisKeywords]);
 
-  // Re-render canvas on state / style changes
+  // Re-render canvas when paused/seeking or on state / style changes
   useEffect(() => {
-    drawOverlay(currentTime);
-  }, [drawOverlay, currentTime, style, segments, aspectRatio, customKeywordRules]);
+    const state = useEditorStore.getState();
+    drawOverlay(state.currentTime);
+    const unsub = useEditorStore.subscribe((next, prev) => {
+      if (!next.isPlaying && (next.currentTime !== prev.currentTime || prev.isPlaying)) {
+        drawOverlayRef.current?.(next.currentTime);
+      }
+    });
+    return unsub;
+  }, [drawOverlay, style, segments, aspectRatio, customKeywordRules]);
+
+  // Ensure selected font (including Adobe CC / PC fonts) is loaded and redraw overlay when ready
+  useEffect(() => {
+    ensureFontLoaded(style?.fontFamily, style?.fontWeight || '900', style?.fontStyle || 'normal')
+      .then(() => {
+        drawOverlayRef.current?.(useEditorStore.getState().currentTime);
+      })
+      .catch(() => {});
+  }, [style?.fontFamily, style?.fontWeight, style?.fontStyle]);
+
+  useEffect(() => {
+    return onFontLoaded((loadedFamily) => {
+      const activeFamily = String(useEditorStore.getState().style?.fontFamily || '').trim().toLowerCase();
+      if (!loadedFamily || String(loadedFamily).trim().toLowerCase() === activeFamily) {
+        drawOverlayRef.current?.(useEditorStore.getState().currentTime);
+      }
+    });
+  }, []);
 
   // Keep drawOverlay ref updated for animation loop without recreating RAF
   const drawOverlayRef = useRef(drawOverlay);
@@ -319,17 +422,165 @@ export const VideoPlayer = () => {
     drawOverlayRef.current = drawOverlay;
   }, [drawOverlay]);
 
-  // Sync external seek requests (direct and synchronous)
+  const flushPendingSeek = useCallback((video) => {
+    const targetTimeline = pendingSeekTimeRef.current;
+    if (targetTimeline === null || !video) return;
+
+    if (video.error || mediaLoadError) {
+      if (videoUrl && !(isMediaLinked && mediaOffline) && errorRetryCountRef.current < 2) {
+        errorRetryCountRef.current += 1;
+        setMediaLoadError(false);
+        try {
+          video.load();
+        } catch (_) {}
+      } else {
+        pendingSeekTimeRef.current = null;
+      }
+      return;
+    }
+
+    if (video.readyState < 1) {
+      // Keep targetTimeline in pendingSeekTimeRef so handleMediaLoaded/handleMediaReady applies it as soon as metadata arrives
+      pendingSeekSetAtRef.current = performance.now();
+      return;
+    }
+
+    const resolveSourceSeek = (tlTime) => {
+      const st = useEditorStore.getState();
+      const rawDur = st.sourceDuration || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0) || effectiveDuration;
+      return timelineToSourceTime(tlTime, st.videoClips, rawDur).sourceTime;
+    };
+
+    if (video.seeking) {
+      // Coalesce rapid scrub seeks while an active seek is in-flight
+      if (!seekSafetyTimerRef.current) {
+        seekSafetyTimerRef.current = setTimeout(() => {
+          seekSafetyTimerRef.current = null;
+          const v = videoRef.current;
+          if (v && pendingSeekTimeRef.current !== null && v.readyState >= 1) {
+            const st = useEditorStore.getState();
+            const rawDur = st.sourceDuration || (Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0);
+            const nextSourceT = timelineToSourceTime(pendingSeekTimeRef.current, st.videoClips, rawDur).sourceTime;
+            pendingSeekTimeRef.current = null;
+            if (Math.abs(v.currentTime - nextSourceT) > 0.008) {
+              try {
+                v.currentTime = nextSourceT;
+              } catch (_) {}
+            }
+          }
+        }, 120);
+      }
+      return;
+    }
+
+    if (seekSafetyTimerRef.current) {
+      clearTimeout(seekSafetyTimerRef.current);
+      seekSafetyTimerRef.current = null;
+    }
+
+    pendingSeekTimeRef.current = null;
+    const sourceTarget = resolveSourceSeek(targetTimeline);
+    if (Math.abs(video.currentTime - sourceTarget) > 0.008) {
+      try {
+        video.currentTime = sourceTarget;
+      } catch (err) {
+        console.warn('Direct video seek error:', err);
+      }
+    }
+  }, [mediaLoadError, videoUrl, isMediaLinked, mediaOffline, effectiveDuration]);
+
+  const handleMediaSeeked = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (seekSafetyTimerRef.current) {
+      clearTimeout(seekSafetyTimerRef.current);
+      seekSafetyTimerRef.current = null;
+    }
+    const st = useEditorStore.getState();
+    const rawDur = st.sourceDuration || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0);
+    if (pendingSeekTimeRef.current !== null) {
+      const nextTargetTl = pendingSeekTimeRef.current;
+      pendingSeekTimeRef.current = null;
+      const nextSourceT = timelineToSourceTime(nextTargetTl, st.videoClips, rawDur).sourceTime;
+      if (Math.abs(video.currentTime - nextSourceT) > 0.008) {
+        try {
+          video.currentTime = nextSourceT;
+        } catch (err) {
+          console.warn('Pending video seek error:', err);
+        }
+      }
+    }
+    if (
+      st.isPlaying &&
+      video.paused &&
+      !video.seeking &&
+      !video.error &&
+      !isPlayPendingRef.current &&
+      !video.__acPlayPending
+    ) {
+      isPlayPendingRef.current = true;
+      video.__acPlayPending = true;
+      video.play()
+        .catch(() => {})
+        .finally(() => {
+          isPlayPendingRef.current = false;
+          video.__acPlayPending = false;
+        });
+    }
+    if (drawOverlayRef.current) {
+      const tlTime = Array.isArray(st.videoClips) && st.videoClips.length > 0
+        ? sourceToTimelineTime(video.currentTime, st.videoClips).timelineTime
+        : video.currentTime;
+      drawOverlayRef.current(tlTime);
+    }
+  }, []);
+
+  const handleMediaError = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) {
+      pendingSeekTimeRef.current = null;
+      setMediaLoadError(true);
+      return;
+    }
+    if (videoUrl && !(isMediaLinked && mediaOffline) && errorRetryCountRef.current < 2) {
+      errorRetryCountRef.current += 1;
+      const resumeAt = pendingSeekTimeRef.current ?? useEditorStore.getState().currentTime ?? 0;
+      pendingSeekTimeRef.current = resumeAt;
+      pendingSeekSetAtRef.current = performance.now();
+      try {
+        video.load();
+        return;
+      } catch (_) {}
+    }
+    pendingSeekTimeRef.current = null;
+    setMediaLoadError(true);
+    setIsPlaying(false);
+  }, [videoUrl, isMediaLinked, mediaOffline, setIsPlaying]);
+
+  useEffect(() => {
+    return () => {
+      if (seekSafetyTimerRef.current) {
+        clearTimeout(seekSafetyTimerRef.current);
+        seekSafetyTimerRef.current = null;
+      }
+      if (seamFadeTimerRef.current) {
+        clearTimeout(seamFadeTimerRef.current);
+        seamFadeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Sync external seek requests (coalesced for smooth scrubbing)
   useEffect(() => {
     if (seekRequestTime !== null) {
       const targetTime = seekRequestTime;
+      errorRetryCountRef.current = 0;
+      setMediaLoadError(false);
+      pendingSeekTimeRef.current = targetTime;
+      pendingSeekSetAtRef.current = performance.now();
       const video = videoRef.current;
-      if (video && Math.abs(video.currentTime - targetTime) > 0.01) {
-        try {
-          video.currentTime = targetTime;
-        } catch (err) {
-          console.warn('Direct video seek error:', err);
-        }
+      if (video) {
+        flushPendingSeek(video);
       }
       if (drawOverlayRef.current) {
         drawOverlayRef.current(targetTime);
@@ -337,63 +588,125 @@ export const VideoPlayer = () => {
       // Immediately clear seekRequestTime so subsequent seeks to the same time trigger reliably
       useEditorStore.setState({ seekRequestTime: null });
     }
-  }, [seekRequestTime]);
+  }, [seekRequestTime, flushPendingSeek]);
 
   // Sync audio properties
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    video.volume = Math.max(0, Math.min(1, volume));
+    if (!seamFadeTimerRef.current) {
+      video.volume = Math.max(0, Math.min(1, volume));
+    }
     video.muted = isMuted;
     video.playbackRate = playbackRate;
   }, [volume, isMuted, playbackRate]);
 
   // Guard against dual-play promise collisions
   const isPlayPendingRef = useRef(false);
+  const prevIsPlayingRef = useRef(isPlaying);
 
   // Sync isPlaying state to media element (handles external play/pause triggers)
   useEffect(() => {
     const video = videoRef.current;
+    const justStartedPlaying = isPlaying && !prevIsPlayingRef.current;
+    prevIsPlayingRef.current = isPlaying;
     if (!video || !videoUrl) return;
 
-    if (isPlaying && video.paused && !isPlayPendingRef.current) {
-      if (video.currentTime >= (video.duration || duration || 0) - 0.05) {
-        video.currentTime = 0;
+    if ((mediaLoadError || video.error) && justStartedPlaying && !(isMediaLinked && mediaOffline)) {
+      errorRetryCountRef.current = 0;
+      setMediaLoadError(false);
+      pendingSeekTimeRef.current = useEditorStore.getState().currentTime ?? 0;
+      pendingSeekSetAtRef.current = performance.now();
+      try {
+        video.load();
+      } catch (_) {}
+      return;
+    }
+
+    if ((mediaLoadError || video.error) && isPlaying) {
+      if (!(isMediaLinked && mediaOffline) && errorRetryCountRef.current < 2) {
+        errorRetryCountRef.current += 1;
+        setMediaLoadError(false);
+        pendingSeekTimeRef.current = useEditorStore.getState().currentTime ?? 0;
+        pendingSeekSetAtRef.current = performance.now();
+        try {
+          video.load();
+        } catch (_) {}
+      }
+      return;
+    }
+    if (mediaLoadError || video.error) return;
+
+    if (isPlaying && video.paused && !isPlayPendingRef.current && !video.__acPlayPending) {
+      const st = useEditorStore.getState();
+      const rawDur = st.sourceDuration || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0) || effectiveDuration;
+      const lastClipEnd = Array.isArray(st.videoClips) && st.videoClips.length > 0
+        ? st.videoClips[st.videoClips.length - 1].sourceEnd
+        : ((Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0) || effectiveDuration);
+      if (
+        (effectiveDuration > 0 && st.currentTime >= effectiveDuration - 0.05) ||
+        (lastClipEnd > 0 && video.currentTime >= lastClipEnd - 0.05)
+      ) {
+        const startSource = timelineToSourceTime(0, st.videoClips, rawDur).sourceTime;
+        try {
+          video.currentTime = startSource;
+        } catch (_) {}
         setCurrentTime(0);
       }
       isPlayPendingRef.current = true;
+      video.__acPlayPending = true;
       video.play()
         .catch((err) => {
+          if (err?.name === 'AbortError') {
+            if (useEditorStore.getState().isPlaying && video.paused && !video.seeking && video.readyState >= 2) {
+              setIsPlaying(false);
+            }
+            return;
+          }
           console.warn('Auto play recovery:', err);
-          if (err.name === 'NotAllowedError') {
+          if (err?.name === 'NotAllowedError') {
             video.muted = true;
             setIsMuted(true);
-            video.play().catch(() => {});
+            video.play().catch(() => {
+              setIsPlaying(false);
+            });
+          } else {
+            setIsPlaying(false);
           }
         })
         .finally(() => {
           isPlayPendingRef.current = false;
+          video.__acPlayPending = false;
         });
     } else if (!isPlaying && !video.paused) {
       video.pause();
     }
-  }, [isPlaying, videoUrl, duration, setCurrentTime, setIsMuted]);
+  }, [isPlaying, videoUrl, mediaLoadError, isMediaLinked, mediaOffline, effectiveDuration, setCurrentTime, setIsMuted, setIsPlaying]);
 
   // Callback ref to guarantee media element is always registered in store
   const handleMediaRef = useCallback((el) => {
+    const prevEl = videoRef.current;
     videoRef.current = el;
-    setMediaElement(el);
+    if (el) {
+      setMediaElement(el);
+    } else if (useEditorStore.getState().mediaElement === prevEl) {
+      setMediaElement(null);
+    }
   }, [setMediaElement]);
 
-  // Sync video duration & dimensions when media loads
+  // Sync video duration, dimensions, and any deferred seek when media loads
   const handleMediaLoaded = () => {
     const video = videoRef.current;
     if (!video) return;
+    errorRetryCountRef.current = 0;
+    setMediaLoadError(false);
     setMediaElement(video);
     if (video.duration && !isNaN(video.duration) && video.duration > 0) {
-      setDuration(video.duration);
+      setSourceDuration(video.duration);
     }
-    video.volume = Math.max(0, Math.min(1, volume));
+    if (!seamFadeTimerRef.current) {
+      video.volume = Math.max(0, Math.min(1, volume));
+    }
     video.muted = isMuted;
     video.playbackRate = playbackRate;
 
@@ -401,26 +714,137 @@ export const VideoPlayer = () => {
     if (video.videoWidth > 0 && video.videoHeight > 0) {
       setVideoDimensions(video.videoWidth, video.videoHeight);
     }
+
+    if (pendingSeekTimeRef.current !== null && video.readyState >= 1) {
+      flushPendingSeek(video);
+    } else if (video.readyState >= 1) {
+      const st = useEditorStore.getState();
+      if (Array.isArray(st.videoClips) && st.videoClips.length > 0) {
+        const expectedStart = timelineToSourceTime(st.currentTime || 0, st.videoClips, video.duration || st.sourceDuration).sourceTime;
+        if (Math.abs(video.currentTime - expectedStart) > 0.05) {
+          try { video.currentTime = expectedStart; } catch (_) {}
+        }
+      }
+    }
+    if (useEditorStore.getState().isPlaying && video.paused && !video.seeking && !isPlayPendingRef.current && !video.__acPlayPending) {
+      isPlayPendingRef.current = true;
+      video.__acPlayPending = true;
+      video.play()
+        .catch(() => {})
+        .finally(() => {
+          isPlayPendingRef.current = false;
+          video.__acPlayPending = false;
+        });
+    }
   };
 
-  // Playback animation frame loop (Hardware Video + Software fallback)
+  // Recover readiness & deferred play/seek after load() or transient stalls
+  const handleMediaReady = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    errorRetryCountRef.current = 0;
+    setMediaLoadError(false);
+    if (pendingSeekTimeRef.current !== null && video.readyState >= 1) {
+      flushPendingSeek(video);
+    }
+    if (useEditorStore.getState().isPlaying && video.paused && !video.seeking && !isPlayPendingRef.current && !video.__acPlayPending) {
+      isPlayPendingRef.current = true;
+      video.__acPlayPending = true;
+      video.play()
+        .catch(() => {})
+        .finally(() => {
+          isPlayPendingRef.current = false;
+          video.__acPlayPending = false;
+        });
+    }
+  };
+
+  const handleMediaPlaying = () => {
+    errorRetryCountRef.current = 0;
+    setMediaLoadError(false);
+    pendingSeekTimeRef.current = null;
+    if (!useEditorStore.getState().isPlaying) {
+      setIsPlaying(true);
+    }
+  };
+
+  // Playback animation frame loop (Hardware Video with clip cut-jumping + Software fallback)
   useEffect(() => {
     let animFrameId;
     let lastTs = performance.now();
 
     const updateLoop = (now) => {
       const video = videoRef.current;
-      if (video && videoUrl) {
-        if (!video.paused && !video.ended) {
-          const time = video.currentTime;
-          setCurrentTime(time);
-          if (drawOverlayRef.current) {
-            drawOverlayRef.current(time);
+      const isOfflineFallback = !videoUrl || (isMediaLinked && mediaOffline);
+      const hasHardwarePlayback = Boolean(video && !isOfflineFallback && !mediaLoadError && !video.error);
+      if (hasHardwarePlayback) {
+        const st = useEditorStore.getState();
+        const clips = Array.isArray(st.videoClips) && st.videoClips.length > 0 ? st.videoClips : null;
+        if (pendingSeekTimeRef.current !== null && video.readyState >= 1 && !video.seeking) {
+          const rawDur = st.sourceDuration || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0);
+          const expectedSrc = timelineToSourceTime(pendingSeekTimeRef.current, clips, rawDur).sourceTime;
+          if (Math.abs(video.currentTime - expectedSrc) <= 0.03 || now - pendingSeekSetAtRef.current > 350) {
+            pendingSeekTimeRef.current = null;
           }
         }
-      } else if (isPlaying) {
-        const delta = (now - lastTs) / 1000;
-        const maxDur = duration > 0 ? duration : (segments.length > 0 ? Math.max(...segments.map(s => s.end)) : 10);
+
+        if (video.readyState >= 1 && !video.paused && !video.ended && !video.seeking && pendingSeekTimeRef.current === null) {
+          const rawSource = video.currentTime;
+          if (!clips) {
+            setCurrentTime(rawSource);
+            drawOverlayRef.current?.(rawSource);
+          } else {
+            const mapped = sourceToTimelineTime(rawSource, clips);
+            const activeClip = clips[mapped.clipIndex];
+            const atClipEnd = Boolean(activeClip && rawSource >= activeClip.sourceEnd - 0.012);
+
+            if (mapped.inCutGap || atClipEnd) {
+              const nextIdx = mapped.inCutGap
+                ? mapped.nextClipIndex
+                : (mapped.clipIndex + 1 < clips.length ? mapped.clipIndex + 1 : -1);
+
+              if (nextIdx === -1) {
+                const finalEnd = clips[clips.length - 1].end;
+                video.pause();
+                setIsPlaying(false);
+                setCurrentTime(finalEnd);
+                drawOverlayRef.current?.(finalEnd);
+              } else if (nextIdx >= 0) {
+                const nextClip = clips[nextIdx];
+                if (Math.abs(nextClip.sourceStart - rawSource) > 0.025) {
+                  // Cross-cut jump with brief 8ms micro audio de-click envelope
+                  if (!st.isMuted && !seamFadeTimerRef.current) {
+                    try { video.volume = 0; } catch (_) {}
+                    seamFadeTimerRef.current = setTimeout(() => {
+                      seamFadeTimerRef.current = null;
+                      if (videoRef.current) {
+                        try {
+                          videoRef.current.volume = Math.max(0, Math.min(1, useEditorStore.getState().volume));
+                        } catch (_) {}
+                      }
+                    }, Math.round(AUDIO_SEAM_FADE_SEC * 1000));
+                  }
+                  pendingSeekTimeRef.current = nextClip.start;
+                  pendingSeekSetAtRef.current = now;
+                  try {
+                    video.currentTime = nextClip.sourceStart;
+                  } catch (_) {}
+                  setCurrentTime(nextClip.start);
+                  drawOverlayRef.current?.(nextClip.start);
+                } else {
+                  setCurrentTime(nextClip.start);
+                  drawOverlayRef.current?.(nextClip.start);
+                }
+              }
+            } else {
+              setCurrentTime(mapped.timelineTime);
+              drawOverlayRef.current?.(mapped.timelineTime);
+            }
+          }
+        }
+      } else if (isPlaying && isOfflineFallback) {
+        const delta = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+        const maxDur = effectiveDuration > 0 ? effectiveDuration : 10;
         const cur = useEditorStore.getState().currentTime;
         const nextTime = cur + delta * (playbackRate || 1.0);
         if (nextTime >= maxDur) {
@@ -441,24 +865,11 @@ export const VideoPlayer = () => {
     return () => {
       if (animFrameId) cancelAnimationFrame(animFrameId);
     };
-  }, [isPlaying, videoUrl, duration, playbackRate, segments, setCurrentTime]);
+  }, [isPlaying, videoUrl, isMediaLinked, mediaOffline, mediaLoadError, effectiveDuration, playbackRate, setCurrentTime, setIsPlaying]);
 
-  // Seek helper
+  // Unified seek helper (same coalesced pipeline as timeline scrubbing)
   const seek = (time) => {
-    const maxDur = duration > 0 ? duration : 1000;
-    const safeTime = Math.max(0, Math.min(maxDur, time));
-    const video = videoRef.current;
-    if (video) {
-      try {
-        video.currentTime = safeTime;
-      } catch (err) {
-        console.warn('Direct video seek error:', err);
-      }
-    }
-    setCurrentTime(safeTime);
-    if (drawOverlayRef.current) {
-      drawOverlayRef.current(safeTime);
-    }
+    useEditorStore.getState().seekTo(time);
   };
 
   const handleSeekChange = (e) => {
@@ -568,8 +979,6 @@ export const VideoPlayer = () => {
     }
   };
 
-  const { activeSegment } = getActiveSegmentAndWord(segments, currentTime);
-  const hasActiveSegment = Boolean(activeSegment);
 
   return (
     <div
@@ -992,18 +1401,29 @@ export const VideoPlayer = () => {
               {isAudioOnly ? (
                 <>
                   <audio
+                    id="studio-main-media"
                     ref={handleMediaRef}
                     src={videoUrl}
                     preload="auto"
                     muted={isMuted}
                     onPlay={() => setIsPlaying(true)}
+                    onPlaying={handleMediaPlaying}
                     onPause={() => setIsPlaying(false)}
+                    onError={handleMediaError}
+                    onSeeked={handleMediaSeeked}
                     onLoadedMetadata={handleMediaLoaded}
+                    onLoadedData={handleMediaReady}
+                    onCanPlay={handleMediaReady}
                     onDurationChange={handleMediaLoaded}
                     onEnded={() => {
                       setIsPlaying(false);
+                      pendingSeekTimeRef.current = null;
                       setCurrentTime(0);
-                      if (videoRef.current) videoRef.current.currentTime = 0;
+                      if (videoRef.current) {
+                        const st = useEditorStore.getState();
+                        const resetSrc = timelineToSourceTime(0, st.videoClips, st.sourceDuration || videoRef.current.duration || 0).sourceTime;
+                        try { videoRef.current.currentTime = resetSrc; } catch (_) {}
+                      }
                     }}
                   />
                   {/* Clean White Audio Stage Background */}
@@ -1043,6 +1463,7 @@ export const VideoPlayer = () => {
                 </>
               ) : (
                 <video
+                  id="studio-main-media"
                   ref={handleMediaRef}
                   src={videoUrl}
                   playsInline
@@ -1051,13 +1472,23 @@ export const VideoPlayer = () => {
                   muted={isMuted}
                   onClick={togglePlay}
                   onPlay={() => setIsPlaying(true)}
+                  onPlaying={handleMediaPlaying}
                   onPause={() => setIsPlaying(false)}
+                  onError={handleMediaError}
+                  onSeeked={handleMediaSeeked}
                   onLoadedMetadata={handleMediaLoaded}
+                  onLoadedData={handleMediaReady}
+                  onCanPlay={handleMediaReady}
                   onDurationChange={handleMediaLoaded}
                   onEnded={() => {
                     setIsPlaying(false);
+                    pendingSeekTimeRef.current = null;
                     setCurrentTime(0);
-                    if (videoRef.current) videoRef.current.currentTime = 0;
+                    if (videoRef.current) {
+                      const st = useEditorStore.getState();
+                      const resetSrc = timelineToSourceTime(0, st.videoClips, st.sourceDuration || videoRef.current.duration || 0).sourceTime;
+                      try { videoRef.current.currentTime = resetSrc; } catch (_) {}
+                    }
                   }}
                   style={{
                     width: '100%',
@@ -1233,13 +1664,11 @@ export const VideoPlayer = () => {
           />
 
           {/* Caption Drag Position Handle */}
-          {hasActiveSegment && (
-            <CaptionDragHandle
-              style={style}
-              isDragging={isDraggingCaption}
-              onMouseDown={handleCaptionMouseDown}
-            />
-          )}
+          <CaptionDragHandleLayer
+            style={style}
+            isDragging={isDraggingCaption}
+            onMouseDown={handleCaptionMouseDown}
+          />
 
           {/* Social Safe Zones Overlay (TikTok / Reels / Shorts) */}
           {showSafeZones && videoUrl && (
@@ -1308,7 +1737,7 @@ export const VideoPlayer = () => {
       </div>
 
       {/* Docked Floating Glass Transport Controls Overlay */}
-      {videoUrl && (
+      {(videoUrl || segments.length > 0) && (
         <div style={{
           position: 'absolute',
           bottom: '14px',
@@ -1322,12 +1751,15 @@ export const VideoPlayer = () => {
           justifyContent: 'center'
         }}>
           <TransportControls
-            currentTime={currentTime}
-            duration={duration}
+            duration={effectiveDuration}
             isPlaying={isPlaying}
             volume={volume}
             isMuted={isMuted}
             playbackRate={playbackRate}
+            cutMarkerTimes={getCutMarkerTimes(videoClips)}
+            isVideoEdited={isTimelineEdited(videoClips, sourceDuration || effectiveDuration)}
+            onSplitClip={() => splitClipAtPlayhead()}
+            onResetTrim={resetVideoClips}
             onTogglePlay={togglePlay}
             onSeek={seek}
             onSeekChange={handleSeekChange}

@@ -27,6 +27,7 @@ import {
   FolderOpen,
   Layers
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
@@ -85,7 +86,50 @@ export const Navbar = () => {
     isMediaLinked,
     linkedSourcePath,
     mediaOffline
-  } = useEditorStore();
+  } = useEditorStore(useShallow((s) => ({
+    backendAvailable: s.backendAvailable,
+    aspectRatio: s.aspectRatio,
+    setAspectRatio: s.setAspectRatio,
+    videoWidth: s.videoWidth,
+    videoHeight: s.videoHeight,
+    canvasLayout: s.canvasLayout,
+    setCanvasLayout: s.setCanvasLayout,
+    showSafeZones: s.showSafeZones,
+    toggleSafeZones: s.toggleSafeZones,
+    triggerVideoPicker: s.triggerVideoPicker,
+    setTranscribeModalOpen: s.setTranscribeModalOpen,
+    setExportModalOpen: s.setExportModalOpen,
+    setBatchModalOpen: s.setBatchModalOpen,
+    setUpscaleModalOpen: s.setUpscaleModalOpen,
+    setSettingsModalOpen: s.setSettingsModalOpen,
+    setHelpModalOpen: s.setHelpModalOpen,
+    setVocalExtractorOpen: s.setVocalExtractorOpen,
+    loadDemoData: s.loadDemoData,
+    isTranscribing: s.isTranscribing,
+    setIsTranscribing: s.setIsTranscribing,
+    videoFile: s.videoFile,
+    videoFilename: s.videoFilename,
+    setSegments: s.setSegments,
+    style: s.style,
+    selectedModel: s.selectedModel,
+    setSelectedModel: s.setSelectedModel,
+    modelsData: s.modelsData,
+    fetchModelsStatus: s.fetchModelsStatus,
+    ensureModelDownloaded: s.ensureModelDownloaded,
+    removePunctuation: s.removePunctuation,
+    theme: s.theme,
+    toggleTheme: s.toggleTheme,
+    setCurrentView: s.setCurrentView,
+    activeProjectId: s.activeProjectId,
+    activeProjectTitle: s.activeProjectTitle,
+    renameCurrentProject: s.renameCurrentProject,
+    saveStatus: s.saveStatus,
+    lastSavedTime: s.lastSavedTime,
+    relinkProjectMedia: s.relinkProjectMedia,
+    isMediaLinked: s.isMediaLinked,
+    linkedSourcePath: s.linkedSourcePath,
+    mediaOffline: s.mediaOffline
+  })));
 
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
   const dropdownRef = useRef(null);

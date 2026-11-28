@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Sliders
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
@@ -33,7 +34,19 @@ export const VideoUpscaleModal = () => {
     aspectRatio,
     replaceProjectVideo,
     backendAvailable
-  } = useEditorStore();
+  } = useEditorStore(useShallow((s) => ({
+    isUpscaleModalOpen: s.isUpscaleModalOpen,
+    setUpscaleModalOpen: s.setUpscaleModalOpen,
+    videoFilename: s.videoFilename,
+    linkedSourcePath: s.linkedSourcePath,
+    videoWidth: s.videoWidth,
+    videoHeight: s.videoHeight,
+    videoFps: s.videoFps,
+    duration: s.duration,
+    aspectRatio: s.aspectRatio,
+    replaceProjectVideo: s.replaceProjectVideo,
+    backendAvailable: s.backendAvailable
+  })));
 
   const [scale, setScale] = useState(2); // 2 or 4
   const [modelName, setModelName] = useState('realesr-animevideov3');
@@ -119,7 +132,7 @@ export const VideoUpscaleModal = () => {
     }
   }, [isUpscaleModalOpen, backendAvailable]);
 
-  // Clean up poll timer on unmount
+  // Clean up poll timer on unmount & handle Escape key
   useEffect(() => {
     return () => {
       if (pollIntervalRef.current) {
@@ -128,6 +141,29 @@ export const VideoUpscaleModal = () => {
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!isUpscaleModalOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        if (isProcessing) {
+          const jobId = activeJobIdRef.current;
+          if (pollIntervalRef.current) {
+            clearInterval(pollIntervalRef.current);
+            pollIntervalRef.current = null;
+          }
+          if (jobId && backendAvailable) {
+            fetch(`${BACKEND_URL}/api/upscale-cancel/${jobId}`, { method: 'POST' }).catch(() => {});
+          }
+          activeJobIdRef.current = null;
+          setIsProcessing(false);
+        }
+        setUpscaleModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isUpscaleModalOpen, isProcessing, backendAvailable, setUpscaleModalOpen]);
 
   if (!isUpscaleModalOpen) return null;
 

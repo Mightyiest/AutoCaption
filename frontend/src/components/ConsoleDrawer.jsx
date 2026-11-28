@@ -11,6 +11,7 @@ import {
   Check, 
   Zap 
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
@@ -22,7 +23,10 @@ export const ConsoleDrawer = () => {
   const [copied, setCopied] = useState(false);
   const logContainerRef = useRef(null);
 
-  const { isTranscribing, transcribeProgress } = useEditorStore();
+  const { isTranscribing, transcribeProgress } = useEditorStore(useShallow((s) => ({
+    isTranscribing: s.isTranscribing,
+    transcribeProgress: s.transcribeProgress
+  })));
 
   useEffect(() => {
     let isMounted = true;

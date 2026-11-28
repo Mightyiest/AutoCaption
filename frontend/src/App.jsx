@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { Sparkles, AlertTriangle } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { Navbar } from './components/Navbar';
 import { VideoPlayer } from './components/VideoPlayer';
 import { CaptionListEditor } from './components/CaptionListEditor';
@@ -26,20 +27,53 @@ const BACKEND_URL = 'http://127.0.0.1:8000';
 export function App() {
   useGlobalShortcuts();
 
-  const { 
+  const {
     currentView,
     setCurrentView,
     fetchProjectsList,
-    setBackendAvailable, 
-    fetchModelsStatus, 
+    fetchCustomPresets,
+    fetchCleanupRules,
+    setBackendAvailable,
+    fetchModelsStatus,
     canvasLayout,
     registerVideoPickerTrigger,
     handleFileSelected,
     studioToast,
-    hideStudioToast
-  } = useEditorStore();
+    hideStudioToast,
+    pendingImportFile,
+    isTranscribeModalOpen,
+    isExportModalOpen,
+    isBatchModalOpen,
+    isSettingsModalOpen,
+    isHelpModalOpen,
+    isKeywordLibraryModalOpen,
+    isVocalExtractorOpen,
+    isUpscaleModalOpen
+  } = useEditorStore(useShallow((state) => ({
+    currentView: state.currentView,
+    setCurrentView: state.setCurrentView,
+    fetchProjectsList: state.fetchProjectsList,
+    fetchCustomPresets: state.fetchCustomPresets,
+    fetchCleanupRules: state.fetchCleanupRules,
+    setBackendAvailable: state.setBackendAvailable,
+    fetchModelsStatus: state.fetchModelsStatus,
+    canvasLayout: state.canvasLayout,
+    registerVideoPickerTrigger: state.registerVideoPickerTrigger,
+    handleFileSelected: state.handleFileSelected,
+    studioToast: state.studioToast,
+    hideStudioToast: state.hideStudioToast,
+    pendingImportFile: state.pendingImportFile,
+    isTranscribeModalOpen: state.isTranscribeModalOpen,
+    isExportModalOpen: state.isExportModalOpen,
+    isBatchModalOpen: state.isBatchModalOpen,
+    isSettingsModalOpen: state.isSettingsModalOpen,
+    isHelpModalOpen: state.isHelpModalOpen,
+    isKeywordLibraryModalOpen: state.isKeywordLibraryModalOpen,
+    isVocalExtractorOpen: state.isVocalExtractorOpen,
+    isUpscaleModalOpen: state.isUpscaleModalOpen
+  })));
   const fileInputRef = React.useRef(null);
-  const [timelineHeight, setTimelineHeight] = React.useState(160);
+  const [timelineHeight, setTimelineHeight] = React.useState(212);
   const [isResizingTimeline, setIsResizingTimeline] = React.useState(false);
 
   // Sync route with URL hash (#projects vs #editor)
@@ -95,6 +129,8 @@ export function App() {
         if (res.ok) {
           setBackendAvailable(true);
           fetchModelsStatus();
+          fetchCustomPresets();
+          fetchCleanupRules();
         } else {
           setBackendAvailable(false);
         }
@@ -102,7 +138,7 @@ export function App() {
       .catch(() => {
         setBackendAvailable(false);
       });
-  }, [setBackendAvailable, fetchModelsStatus]);
+  }, [setBackendAvailable, fetchModelsStatus, fetchCustomPresets, fetchCleanupRules]);
 
   // Draggable timeline height resize handler
   const handleTimelineResizeStart = (e) => {
@@ -114,7 +150,7 @@ export function App() {
 
     const handleMouseMove = (moveEvent) => {
       const deltaY = startY - moveEvent.clientY; // moving up increases height
-      const newHeight = Math.max(90, Math.min(420, startHeight + deltaY));
+      const newHeight = Math.max(120, Math.min(440, startHeight + deltaY));
       setTimelineHeight(newHeight);
     };
 
@@ -241,16 +277,16 @@ export function App() {
         }}
       />
 
-      {/* Studio Sheets / Modals */}
-      <ReplaceVideoModal />
-      <TranscribeModal />
-      <ExportModal />
-      <BatchExportModal />
-      <SettingsModal />
-      <HelpModal />
-      <KeywordLibraryModal />
-      <VocalExtractorModal />
-      <VideoUpscaleModal />
+      {/* Studio Sheets / Modals (conditionally mounted when open) */}
+      {pendingImportFile && <ReplaceVideoModal />}
+      {isTranscribeModalOpen && <TranscribeModal />}
+      {isExportModalOpen && <ExportModal />}
+      {isBatchModalOpen && <BatchExportModal />}
+      {isSettingsModalOpen && <SettingsModal />}
+      {isHelpModalOpen && <HelpModal />}
+      {isKeywordLibraryModalOpen && <KeywordLibraryModal />}
+      {isVocalExtractorOpen && <VocalExtractorModal />}
+      {isUpscaleModalOpen && <VideoUpscaleModal />}
 
       {/* Apple Studio Global Toast Notification */}
       {studioToast && (

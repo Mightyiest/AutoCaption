@@ -1,6 +1,7 @@
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect, useMemo } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
-import { formatTimecode } from '../engine/animator';
+import { formatTimecode, findActiveSegmentId } from '../engine/animator';
 import { 
   getPixelsPerSecond, 
   snapTime, 
@@ -8,10 +9,68 @@ import {
   formatAdaptiveTimecode
 } from '../engine/timelineGeometry';
 import { AudioWaveformTrack } from './AudioWaveformTrack';
+import { VideoClipTrack } from './VideoClipTrack';
 import { TimelineToolbar } from './TimelineToolbar';
 import { TimelineTrackHeaders } from './TimelineTrackHeaders';
+import { isTimelineEdited } from '../engine/clipTimeline';
 
 const TRACK_PADDING = 16; // Exact subpixel track margin in pixels
+
+const PlayheadNeedle = React.memo(({ pps, trackPadding, onPointerDown }) => {
+  const currentTime = useEditorStore((s) => s.currentTime);
+  const playheadX = trackPadding + (currentTime * pps);
+
+  return (
+    <div
+      onPointerDown={onPointerDown}
+      style={{
+        position: 'absolute',
+        left: `${playheadX}px`,
+        top: 0,
+        bottom: 0,
+        width: '1.5px',
+        background: 'var(--accent-primary)',
+        zIndex: 30,
+        cursor: 'ew-resize',
+        transform: 'translateX(-50%)',
+        pointerEvents: 'auto',
+        touchAction: 'none'
+      }}
+    >
+      {/* Playhead Top Needle Marker with Micro Time Bubble */}
+      <div style={{
+        position: 'absolute',
+        top: '-1px',
+        left: '50%',
+        transform: 'translateX(-50%)',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center'
+      }}>
+        <div style={{
+          background: 'var(--accent-primary)',
+          color: '#FFFFFF',
+          fontSize: '9px',
+          fontWeight: '700',
+          fontFamily: 'SF Mono, monospace',
+          padding: '1px 4px',
+          borderRadius: '3px',
+          boxShadow: '0 2px 6px rgba(0,0,0,0.3)',
+          whiteSpace: 'nowrap',
+          userSelect: 'none'
+        }}>
+          {formatTimecode(currentTime)}
+        </div>
+        <div style={{
+          width: '8px',
+          height: '6px',
+          background: 'var(--accent-primary)',
+          clipPath: 'polygon(0% 0%, 100% 0%, 50% 100%)'
+        }} />
+      </div>
+    </div>
+  );
+});
 
 export const HorizontalTimeline = () => {
   const scrollContainerRef = useRef(null);
@@ -19,10 +78,15 @@ export const HorizontalTimeline = () => {
 
   const {
     duration,
-    currentTime,
+    sourceDuration,
+    videoClips,
+    videoUrl,
+    videoFile,
     videoFps,
     segments,
     selectedSegmentId,
+    selectedClipId,
+    linkCaptionsToVideo,
     timelineZoom,
     timelineSnapEnabled,
     followPlayhead,
@@ -32,25 +96,80 @@ export const HorizontalTimeline = () => {
     setTimelineZoom,
     toggleTimelineSnap,
     toggleFollowPlayhead,
+    toggleLinkCaptionsToVideo,
     seekTo,
     setSelectedSegmentId,
     setSelectedWordId,
+    setSelectedClipId,
     moveSegment,
     trimSegmentStart,
     trimSegmentEnd,
     splitSegmentAtPlayhead,
     deleteSegment,
+    splitClipAtPlayhead,
+    trimActiveClipToPlayhead,
+    deleteClip,
+    resetVideoClips,
     pushHistoryState,
     undo,
     redo,
     setIsMuted
-  } = useEditorStore();
+  } = useEditorStore(useShallow((s) => ({
+    duration: s.duration,
+    sourceDuration: s.sourceDuration,
+    videoClips: s.videoClips,
+    videoUrl: s.videoUrl,
+    videoFile: s.videoFile,
+    videoFps: s.videoFps,
+    segments: s.segments,
+    selectedSegmentId: s.selectedSegmentId,
+    selectedClipId: s.selectedClipId,
+    linkCaptionsToVideo: s.linkCaptionsToVideo,
+    timelineZoom: s.timelineZoom,
+    timelineSnapEnabled: s.timelineSnapEnabled,
+    followPlayhead: s.followPlayhead,
+    historyPast: s.historyPast,
+    historyFuture: s.historyFuture,
+    isMuted: s.isMuted,
+    setTimelineZoom: s.setTimelineZoom,
+    toggleTimelineSnap: s.toggleTimelineSnap,
+    toggleFollowPlayhead: s.toggleFollowPlayhead,
+    toggleLinkCaptionsToVideo: s.toggleLinkCaptionsToVideo,
+    seekTo: s.seekTo,
+    setSelectedSegmentId: s.setSelectedSegmentId,
+    setSelectedWordId: s.setSelectedWordId,
+    setSelectedClipId: s.setSelectedClipId,
+    moveSegment: s.moveSegment,
+    trimSegmentStart: s.trimSegmentStart,
+    trimSegmentEnd: s.trimSegmentEnd,
+    splitSegmentAtPlayhead: s.splitSegmentAtPlayhead,
+    deleteSegment: s.deleteSegment,
+    splitClipAtPlayhead: s.splitClipAtPlayhead,
+    trimActiveClipToPlayhead: s.trimActiveClipToPlayhead,
+    deleteClip: s.deleteClip,
+    resetVideoClips: s.resetVideoClips,
+    pushHistoryState: s.pushHistoryState,
+    undo: s.undo,
+    redo: s.redo,
+    setIsMuted: s.setIsMuted
+  })));
+  const activeSegmentId = useEditorStore((s) => findActiveSegmentId(s.segments, s.currentTime));
 
-  const totalDuration = Math.max(0.1, duration || 14.52);
+  const maxSegEnd = useMemo(() => {
+    if (!Array.isArray(segments) || segments.length === 0) return 0;
+    return segments.reduce((m, s) => Math.max(m, Number(s?.end) || 0), 0);
+  }, [segments]);
+
+  const hasLoadedMediaClips = Boolean((videoUrl || videoFile) && Array.isArray(videoClips) && videoClips.length > 0);
+  const totalDuration = hasLoadedMediaClips
+    ? Math.max(0.1, Number(duration) || 0)
+    : Math.max(0.1, duration || 0, maxSegEnd || 14.52);
+  const isVideoEdited = isTimelineEdited(videoClips, sourceDuration || totalDuration);
   const [viewportWidth, setViewportWidth] = useState(800);
+  const [scrollLeft, setScrollLeft] = useState(0);
   const [dragState, setDragState] = useState(null);
 
-  // Measure container viewport width for fit calculations
+  // Measure container viewport width & horizontal scroll for culling
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -63,8 +182,24 @@ export const HorizontalTimeline = () => {
       }
     });
 
+    let rafId = null;
+    const onScroll = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (scrollContainerRef.current) {
+          setScrollLeft(scrollContainerRef.current.scrollLeft);
+        }
+      });
+    };
+
     observer.observe(el);
-    return () => observer.disconnect();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      observer.disconnect();
+      el.removeEventListener('scroll', onScroll);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
   }, []);
 
   const pps = getPixelsPerSecond({
@@ -75,20 +210,26 @@ export const HorizontalTimeline = () => {
   });
 
   const contentWidth = Math.max(viewportWidth, totalDuration * pps + TRACK_PADDING * 2);
-  const { ticks, step } = calculateRulerTicks(totalDuration, pps);
+  const { ticks, step } = useMemo(() => calculateRulerTicks(totalDuration, pps), [totalDuration, pps]);
+  const visibleStartPx = scrollLeft - 200;
+  const visibleEndPx = scrollLeft + viewportWidth + 200;
 
-  // Auto-follow playhead during playback
+  // Auto-follow playhead during playback without re-rendering HorizontalTimeline
   useEffect(() => {
-    if (!followPlayhead || !scrollContainerRef.current) return;
-    const container = scrollContainerRef.current;
-    const playheadPx = TRACK_PADDING + (currentTime * pps);
-    const viewLeft = container.scrollLeft;
-    const viewRight = viewLeft + container.clientWidth;
+    if (!followPlayhead) return;
+    return useEditorStore.subscribe((next, prev) => {
+      if (next.currentTime === prev.currentTime) return;
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const playheadPx = TRACK_PADDING + (next.currentTime * pps);
+      const viewLeft = container.scrollLeft;
+      const viewRight = viewLeft + container.clientWidth;
 
-    if (playheadPx < viewLeft + 60 || playheadPx > viewRight - 60) {
-      container.scrollLeft = Math.max(0, playheadPx - container.clientWidth * 0.3);
-    }
-  }, [currentTime, followPlayhead, pps]);
+      if (playheadPx < viewLeft + 60 || playheadPx > viewRight - 60) {
+        container.scrollLeft = Math.max(0, playheadPx - container.clientWidth * 0.3);
+      }
+    });
+  }, [followPlayhead, pps]);
 
   // Non-passive Wheel zoom (Ctrl + Wheel) on timeline
   useEffect(() => {
@@ -107,30 +248,35 @@ export const HorizontalTimeline = () => {
     return () => el.removeEventListener('wheel', onWheel);
   }, [timelineZoom, setTimelineZoom]);
 
+  // Scrub helper reading live container bounds so auto-scroll never invalidates rect
+  const scrubAtClientX = (clientX) => {
+    if (!trackContainerRef.current) return;
+    const rect = trackContainerRef.current.getBoundingClientRect();
+    const rawX = clientX - rect.left - TRACK_PADDING;
+    const targetTime = Math.max(0, Math.min(totalDuration, rawX / Math.max(1, pps)));
+    seekTo(targetTime);
+  };
+
   // Ruler pointer down -> Scrub playhead
   const handleRulerPointerDown = (e) => {
     if (e.button !== 0 || !trackContainerRef.current) return;
     e.preventDefault();
 
-    const rect = trackContainerRef.current.getBoundingClientRect();
     const handleMove = (moveEvent) => {
-      const rawX = moveEvent.clientX - rect.left - TRACK_PADDING;
-      let targetTime = Math.max(0, Math.min(totalDuration, rawX / pps));
-
-      if (timelineSnapEnabled) {
-        targetTime = snapTime({ targetTime, currentTime, segments, fps: videoFps || 30, enabled: true });
-      }
-
-      seekTo(Math.max(0, Math.min(totalDuration, targetTime)));
+      scrubAtClientX(moveEvent.clientX);
     };
 
     const handleUp = () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      window.removeEventListener('blur', handleUp);
     };
 
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+    window.addEventListener('blur', handleUp);
     handleMove(e);
   };
 
@@ -140,25 +286,21 @@ export const HorizontalTimeline = () => {
     e.preventDefault();
     e.stopPropagation();
 
-    const rect = trackContainerRef.current.getBoundingClientRect();
     const handleMove = (moveEvent) => {
-      const rawX = moveEvent.clientX - rect.left - TRACK_PADDING;
-      let targetTime = Math.max(0, Math.min(totalDuration, rawX / pps));
-
-      if (timelineSnapEnabled) {
-        targetTime = snapTime({ targetTime, currentTime, segments, fps: videoFps || 30, enabled: true });
-      }
-
-      seekTo(Math.max(0, Math.min(totalDuration, targetTime)));
+      scrubAtClientX(moveEvent.clientX);
     };
 
     const handleUp = () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      window.removeEventListener('blur', handleUp);
     };
 
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+    window.addEventListener('blur', handleUp);
   };
 
   // Segment Block Pointer Down -> Drag/Move
@@ -227,7 +369,7 @@ export const HorizontalTimeline = () => {
       if (timelineSnapEnabled) {
         newStart = snapTime({
           targetTime: newStart,
-          currentTime,
+          currentTime: useEditorStore.getState().currentTime,
           segments,
           ignoreSegmentId: targetSeg.id,
           enabled: true
@@ -239,7 +381,7 @@ export const HorizontalTimeline = () => {
       if (timelineSnapEnabled) {
         newStart = snapTime({
           targetTime: newStart,
-          currentTime,
+          currentTime: useEditorStore.getState().currentTime,
           segments,
           ignoreSegmentId: targetSeg.id,
           enabled: true
@@ -251,7 +393,7 @@ export const HorizontalTimeline = () => {
       if (timelineSnapEnabled) {
         newEnd = snapTime({
           targetTime: newEnd,
-          currentTime,
+          currentTime: useEditorStore.getState().currentTime,
           segments,
           ignoreSegmentId: targetSeg.id,
           enabled: true
@@ -282,7 +424,9 @@ export const HorizontalTimeline = () => {
   };
 
   const selectedSegment = segments.find(s => s.id === selectedSegmentId);
-  const playheadX = TRACK_PADDING + (currentTime * pps);
+  const selectedClipIndex = Array.isArray(videoClips) ? videoClips.findIndex(c => c.id === selectedClipId) : -1;
+  const selectedClip = selectedClipIndex >= 0 ? videoClips[selectedClipIndex] : null;
+  const effectiveClipsCount = Array.isArray(videoClips) && videoClips.length > 0 ? videoClips.length : 1;
 
   return (
     <div 
@@ -300,12 +444,16 @@ export const HorizontalTimeline = () => {
     >
       {/* 1. Modular Top Toolbar */}
       <TimelineToolbar
-        currentTime={currentTime}
         totalDuration={totalDuration}
         historyPast={historyPast}
         historyFuture={historyFuture}
         selectedSegment={selectedSegment}
+        selectedClip={selectedClip}
+        selectedClipIndex={selectedClipIndex}
         segmentsCount={segments.length}
+        clipsCount={effectiveClipsCount}
+        isVideoEdited={isVideoEdited}
+        linkCaptionsToVideo={linkCaptionsToVideo}
         timelineSnapEnabled={timelineSnapEnabled}
         followPlayhead={followPlayhead}
         timelineZoom={timelineZoom}
@@ -324,6 +472,16 @@ export const HorizontalTimeline = () => {
           }
         }}
         onFocusSelected={handleFocusSelection}
+        onSplitClip={() => splitClipAtPlayhead(selectedClip?.id || null)}
+        onTrimClipIn={() => trimActiveClipToPlayhead('start')}
+        onTrimClipOut={() => trimActiveClipToPlayhead('end')}
+        onDeleteClip={() => {
+          if (selectedClip) {
+            deleteClip(selectedClip.id);
+          }
+        }}
+        onResetVideoClips={resetVideoClips}
+        onToggleLinkCaptions={toggleLinkCaptionsToVideo}
         onToggleSnap={toggleTimelineSnap}
         onToggleFollowPlayhead={toggleFollowPlayhead}
         onZoomIn={() => setTimelineZoom(timelineZoom * 1.25)}
@@ -337,6 +495,7 @@ export const HorizontalTimeline = () => {
         <TimelineTrackHeaders
           isMuted={isMuted}
           segmentsCount={segments.length}
+          clipsCount={effectiveClipsCount}
           onToggleMute={() => setIsMuted(!isMuted)}
         />
 
@@ -378,6 +537,7 @@ export const HorizontalTimeline = () => {
             >
               {ticks.map((t) => {
                 const tickX = TRACK_PADDING + (t.time * pps);
+                if (tickX < visibleStartPx || tickX > visibleEndPx) return null;
                 return (
                   <div
                     key={t.time}
@@ -405,38 +565,38 @@ export const HorizontalTimeline = () => {
               })}
             </div>
 
-            {/* Audio Waveform Track */}
-            <div style={{ position: 'relative', height: '36px' }}>
-              <div style={{ position: 'absolute', left: `${TRACK_PADDING}px` }}>
-                <AudioWaveformTrack
-                  totalDuration={totalDuration}
-                  pps={pps}
-                  currentTime={currentTime}
-                  onSeek={(t) => seekTo(t)}
-                />
-              </div>
-            </div>
-
-            {/* Subtitle / Caption Blocks Track */}
+            {/* Subtitle / Caption Blocks Track (C1 - CapCut Top Lane) */}
             <div style={{
               height: '42px',
               position: 'relative'
             }}>
-              <div style={{
-                position: 'absolute',
-                left: `${TRACK_PADDING}px`,
-                width: `${totalDuration * pps}px`,
-                height: '100%',
-                borderRadius: 'var(--radius-sm)',
-                background: 'var(--bg-panel)',
-                border: '1px solid var(--border-subtle)'
-              }}>
+              <div
+                onPointerDown={(e) => {
+                  setSelectedSegmentId(null);
+                  setSelectedClipId(null);
+                  handleRulerPointerDown(e);
+                }}
+                style={{
+                  position: 'absolute',
+                  left: `${TRACK_PADDING}px`,
+                  width: `${totalDuration * pps}px`,
+                  height: '100%',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--bg-panel)',
+                  border: '1px solid var(--border-subtle)',
+                  cursor: 'pointer'
+                }}
+              >
                 {segments.map((seg) => {
                   const segLeft = seg.start * pps;
                   const segWidth = Math.max(24, (seg.end - seg.start) * pps);
+                  const isBeingDragged = dragState?.segmentId === seg.id;
+                  if (!isBeingDragged && ((TRACK_PADDING + segLeft + segWidth) < visibleStartPx || (TRACK_PADDING + segLeft) > visibleEndPx)) {
+                    return null;
+                  }
                   const segDuration = (seg.end - seg.start).toFixed(2);
                   const isSelected = selectedSegmentId === seg.id;
-                  const isActive = currentTime >= seg.start && currentTime <= seg.end;
+                  const isActive = activeSegmentId === seg.id;
 
                   return (
                     <div
@@ -548,55 +708,33 @@ export const HorizontalTimeline = () => {
               </div>
             </div>
 
-            {/* Vertical Playhead Needle */}
-            <div
-              onPointerDown={handlePlayheadPointerDown}
-              style={{
-                position: 'absolute',
-                left: `${playheadX}px`,
-                top: 0,
-                bottom: 0,
-                width: '1.5px',
-                background: 'var(--accent-primary)',
-                zIndex: 30,
-                cursor: 'ew-resize',
-                transform: 'translateX(-50%)',
-                pointerEvents: 'auto',
-                touchAction: 'none'
-              }}
-            >
-              {/* Playhead Top Needle Marker with Micro Time Bubble */}
-              <div style={{
-                position: 'absolute',
-                top: '-1px',
-                left: '50%',
-                transform: 'translateX(-50%)',
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center'
-              }}>
-                <div style={{
-                  background: 'var(--accent-primary)',
-                  color: '#FFFFFF',
-                  fontSize: '9px',
-                  fontWeight: '700',
-                  fontFamily: 'SF Mono, monospace',
-                  padding: '1px 4px',
-                  borderRadius: '3px',
-                  boxShadow: '0 2px 6px rgba(0,0,0,0.3)',
-                  whiteSpace: 'nowrap',
-                  userSelect: 'none'
-                }}>
-                  {formatTimecode(currentTime)}
-                </div>
-                <div style={{
-                  width: '8px',
-                  height: '6px',
-                  background: 'var(--accent-primary)',
-                  clipPath: 'polygon(0% 0%, 100% 0%, 50% 100%)'
-                }} />
+            {/* Video Clips Filmstrip Track (V1 - Middle Lane) */}
+            <VideoClipTrack
+              totalDuration={totalDuration}
+              pps={pps}
+              visibleStartPx={visibleStartPx}
+              visibleEndPx={visibleEndPx}
+              trackPadding={TRACK_PADDING}
+              onScrubBackground={handleRulerPointerDown}
+            />
+
+            {/* Audio Waveform Track (A1 - Bottom Lane) */}
+            <div style={{ position: 'relative', height: '36px' }}>
+              <div style={{ position: 'absolute', left: `${TRACK_PADDING}px` }}>
+                <AudioWaveformTrack
+                  totalDuration={totalDuration}
+                  pps={pps}
+                  onSeek={(t) => seekTo(t)}
+                />
               </div>
             </div>
+
+            {/* Vertical Playhead Needle */}
+            <PlayheadNeedle
+              pps={pps}
+              trackPadding={TRACK_PADDING}
+              onPointerDown={handlePlayheadPointerDown}
+            />
           </div>
         </div>
       </div>

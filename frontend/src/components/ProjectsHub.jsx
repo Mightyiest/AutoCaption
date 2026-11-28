@@ -26,8 +26,10 @@ import {
   CheckSquare,
   Zap
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 import { browseLocalFile } from '../engine/mediaLinker';
+import { getPresetById } from '../engine/presets';
 import './ProjectsHub.css';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
@@ -49,7 +51,23 @@ export const ProjectsHub = () => {
     addProjectsToBatchQueue,
     renameProject,
     duplicateProject
-  } = useEditorStore();
+  } = useEditorStore(useShallow((s) => ({
+    projectsList: s.projectsList,
+    fetchProjectsList: s.fetchProjectsList,
+    loadProject: s.loadProject,
+    createNewProject: s.createNewProject,
+    linkLocalVideoFile: s.linkLocalVideoFile,
+    relinkProjectMedia: s.relinkProjectMedia,
+    deleteCurrentProject: s.deleteCurrentProject,
+    setCurrentView: s.setCurrentView,
+    activeProjectId: s.activeProjectId,
+    theme: s.theme,
+    toggleTheme: s.toggleTheme,
+    setBatchModalOpen: s.setBatchModalOpen,
+    addProjectsToBatchQueue: s.addProjectsToBatchQueue,
+    renameProject: s.renameProject,
+    duplicateProject: s.duplicateProject
+  })));
 
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState('all'); // 'all' | '9:16' | '16:9' | '1:1'
@@ -236,7 +254,7 @@ export const ProjectsHub = () => {
       videoFile: newLinkedFile ? newLinkedFile.file : null,
       videoFilename: newLinkedFile ? (newLinkedFile.savedFilename || newLinkedFile.filename) : null,
       videoUrl: newLinkedFile ? newLinkedFile.streamUrl : null,
-      presetId: 'mrbeast'
+      presetId: 'default'
     });
     triggerToast(`Created "${titleToUse}"`);
   };
@@ -603,7 +621,7 @@ export const ProjectsHub = () => {
                   : '0:30';
 
               const linesText = p.linesCount || p.lines || (p.segments ? p.segments.length : 0);
-              const presetText = p.activePresetName || p.preset || p.activePresetId || 'MrBeast Pop';
+              const presetText = p.activePresetName || (p.activePresetId ? getPresetById(p.activePresetId)?.name : null) || p.preset || 'Default Clean';
 
               // Resolve authentic video snapshot thumbnail (first frame)
               const rawThumb = p.thumbnailUrl || p.thumb;

@@ -20,9 +20,18 @@ import {
   Sliders,
   RotateCcw
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
+
+const formatMmSs = (sec) => {
+  const safe = Number.isFinite(sec) && sec >= 0 ? sec : 0;
+  const totalSec = Math.floor(safe);
+  const mins = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+};
 
 export const VocalExtractorModal = () => {
   const {
@@ -32,7 +41,14 @@ export const VocalExtractorModal = () => {
     videoFilename,
     setVideo,
     setTranscribeModalOpen
-  } = useEditorStore();
+  } = useEditorStore(useShallow((s) => ({
+    isVocalExtractorOpen: s.isVocalExtractorOpen,
+    setVocalExtractorOpen: s.setVocalExtractorOpen,
+    videoFile: s.videoFile,
+    videoFilename: s.videoFilename,
+    setVideo: s.setVideo,
+    setTranscribeModalOpen: s.setTranscribeModalOpen
+  })));
 
   const [selectedFile, setSelectedFile] = useState(null);
   const [engine, setEngine] = useState('demucs'); // 'demucs' | 'deepfilter'
@@ -87,6 +103,8 @@ export const VocalExtractorModal = () => {
     return () => {
       if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      vocalsAudioRef.current?.pause();
+      instAudioRef.current?.pause();
     };
   }, []);
 
@@ -139,7 +157,9 @@ export const VocalExtractorModal = () => {
   };
 
   const handleSeek = (newTime) => {
-    const time = Math.max(0, Math.min(duration, newTime));
+    const safeDur = Number.isFinite(duration) && duration > 0 ? duration : 0;
+    const safeTarget = Number.isFinite(newTime) ? newTime : 0;
+    const time = Math.max(0, Math.min(safeDur, safeTarget));
     setCurrentTime(time);
     if (vocalsAudioRef.current) vocalsAudioRef.current.currentTime = time;
     if (instAudioRef.current) instAudioRef.current.currentTime = time;
@@ -223,6 +243,12 @@ export const VocalExtractorModal = () => {
               }
               setIsProcessing(false);
               setErrorMsg(progData.error || 'Separation failed on server.');
+            } else if (progData.status === 'cancelled') {
+              if (pollIntervalRef.current) {
+                clearInterval(pollIntervalRef.current);
+                pollIntervalRef.current = null;
+              }
+              setIsProcessing(false);
             }
           }
         } catch (_) {}
@@ -537,9 +563,9 @@ export const VocalExtractorModal = () => {
                   </button>
 
                   <div style={{ fontSize: '11px', fontFamily: 'SF Mono, monospace', color: 'var(--text-secondary)' }}>
-                    <span>{new Date(currentTime * 1000).toISOString().substr(14, 5)}</span>
+                    <span>{formatMmSs(currentTime)}</span>
                     <span style={{ margin: '0 4px', color: 'var(--text-tertiary)' }}>/</span>
-                    <span>{new Date(duration * 1000).toISOString().substr(14, 5)}</span>
+                    <span>{formatMmSs(duration)}</span>
                   </div>
                 </div>
 

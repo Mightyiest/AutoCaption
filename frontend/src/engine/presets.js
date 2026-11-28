@@ -1,126 +1,94 @@
+import builtinPresetsData from './builtinPresets.json' with { type: 'json' };
+
 export const DEFAULT_STYLE = {
-  fontFamily: 'Montserrat',
-  fontSize: 34,
-  fontWeight: '800',
-  fontStyle: 'normal',           // 'normal' | 'italic'
-  textTransform: 'uppercase',    // 'uppercase' | 'capitalize' | 'none'
-  textAlign: 'center',           // 'center' | 'left' | 'right'
-  wordSpacing: 8,                // 0px to 24px (gap between adjacent words)
-  letterSpacing: -0.5,           // -3px to 12px character tracking
-  lineHeight: 1.02,              // 0.85 to 2.0 leading multiplier
-  containerWidthPercent: 90,     // 50% to 100% outer caption container width
-  primaryColor: '#FFFFFF',
-  activeColor: '#FFFFFF',
-
-  // Stroke Outline
-  strokeEnabled: true,
-  strokeColor: '#000000',
-  strokeWidth: 6,
-
-  // Drop Shadow
-  shadowEnabled: false,
-  shadowColor: '#000000',
-  shadowBlur: 0,
-  shadowOffsetX: 0,
-  shadowOffsetY: 0,
-
-  // Outer Glow
-  glowEnabled: false,
-  glowColor: '#38BDF8',
-  glowBlur: 0,
-
-  // Background Pill / Box
-  backgroundEnabled: false,
-  backgroundColor: 'transparent',
-  backgroundOpacity: 0,
-  backgroundPadding: 0,
-  backgroundPaddingX: 0,
-  backgroundPaddingY: 0,
-  borderRadius: 0,
-  backgroundBorderEnabled: false,
-  backgroundBorderWidth: 0,
-  backgroundBorderColor: 'transparent',
-  backgroundBlur: 0,
-
-  positionX: 50,
-  positionY: 74,
-  animationType: 'none',
-  maxWordsPerSegment: 3,
-
-  // Auto-Emoji & Kinetic Stickers
-  autoEmojiEnabled: true,
-  emojiAnimation: 'pop',       // 'pop' | 'bounce' | 'float' | 'none'
-  emojiPosition: 'above_word', // 'above_word' | 'inline' | 'top_center'
-  emojiSize: 42,               // 20px to 80px
-
-  // Active Spoken Word Highlight
-  activeHighlightEnabled: true,
-
-  // AI Smart Keyword Emphasis
-  autoEmphasisEnabled: true,
-  emphasisColor: '#00FF66',    // Neon punch accent color
-  emphasisScale: 1.15,         // 1.0x to 1.35x font scale boost
-  emphasisGlowEnabled: true,
-  emphasisMode: 'active_only'  // 'active_only' | 'always'
+  ...builtinPresetsData.defaultStyle
 };
+
+function toNum(val, fallback) {
+  if (val === null || val === undefined || val === '') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
 
 export function sanitizeStyle(style = {}) {
   const s = style || {};
+  const rawFont = String(s.fontFamily ?? '').trim();
   return {
     ...DEFAULT_STYLE,
     ...s,
-    fontFamily: String(s.fontFamily || DEFAULT_STYLE.fontFamily).trim(),
-    fontSize: Math.max(12, Math.min(120, Number(s.fontSize ?? DEFAULT_STYLE.fontSize))),
+    fontFamily: rawFont || DEFAULT_STYLE.fontFamily,
+    fontSize: Math.max(12, Math.min(120, toNum(s.fontSize, DEFAULT_STYLE.fontSize))),
     fontWeight: String(s.fontWeight || DEFAULT_STYLE.fontWeight),
     fontStyle: s.fontStyle === 'italic' ? 'italic' : 'normal',
-    textTransform: ['uppercase', 'capitalize', 'none'].includes(String(s.textTransform || '').toLowerCase())
+    textTransform: ['uppercase', 'lowercase', 'capitalize', 'none'].includes(String(s.textTransform || '').toLowerCase())
       ? String(s.textTransform).toLowerCase()
       : DEFAULT_STYLE.textTransform,
     textAlign: ['center', 'left', 'right'].includes(String(s.textAlign || '').toLowerCase())
       ? String(s.textAlign).toLowerCase()
       : DEFAULT_STYLE.textAlign,
-    wordSpacing: Math.max(0, Math.min(40, Number(s.wordSpacing ?? DEFAULT_STYLE.wordSpacing))),
-    letterSpacing: Math.max(-5, Math.min(20, Number(s.letterSpacing ?? DEFAULT_STYLE.letterSpacing))),
-    lineHeight: Math.max(0.7, Math.min(3.0, Number(s.lineHeight ?? DEFAULT_STYLE.lineHeight))),
-    containerWidthPercent: Math.max(40, Math.min(100, Number(s.containerWidthPercent ?? DEFAULT_STYLE.containerWidthPercent))),
+    wordSpacing: Math.max(0, Math.min(40, toNum(s.wordSpacing, DEFAULT_STYLE.wordSpacing))),
+    letterSpacing: Math.max(-5, Math.min(20, toNum(s.letterSpacing, DEFAULT_STYLE.letterSpacing))),
+    lineHeight: Math.max(0.7, Math.min(3.0, toNum(s.lineHeight, DEFAULT_STYLE.lineHeight))),
+    containerWidthPercent: Math.max(40, Math.min(100, toNum(s.containerWidthPercent, DEFAULT_STYLE.containerWidthPercent))),
     primaryColor: s.primaryColor || DEFAULT_STYLE.primaryColor,
     activeColor: s.activeColor || (s.primaryColor || DEFAULT_STYLE.activeColor),
+    inactiveOpacity: Math.max(15, Math.min(100, toNum(s.inactiveOpacity, DEFAULT_STYLE.inactiveOpacity))),
     activeHighlightEnabled: s.activeHighlightEnabled !== undefined ? Boolean(s.activeHighlightEnabled) : DEFAULT_STYLE.activeHighlightEnabled,
 
     // Stroke
-    strokeEnabled: s.strokeEnabled !== undefined ? Boolean(s.strokeEnabled) : (Number(s.strokeWidth ?? 6) > 0),
+    strokeEnabled: s.strokeEnabled !== undefined ? Boolean(s.strokeEnabled) : (toNum(s.strokeWidth, 6) > 0),
     strokeColor: s.strokeColor || DEFAULT_STYLE.strokeColor,
-    strokeWidth: Math.max(0, Math.min(24, Number(s.strokeWidth ?? DEFAULT_STYLE.strokeWidth))),
+    strokeWidth: Math.max(0, Math.min(24, toNum(s.strokeWidth, DEFAULT_STYLE.strokeWidth))),
 
     // Shadow
-    shadowEnabled: s.shadowEnabled !== undefined ? Boolean(s.shadowEnabled) : (Number(s.shadowBlur ?? 0) > 0 && s.shadowColor !== 'transparent'),
+    shadowEnabled: s.shadowEnabled !== undefined
+      ? Boolean(s.shadowEnabled)
+      : ((toNum(s.shadowBlur, 0) > 0 || toNum(s.shadowOffsetX, 0) !== 0 || toNum(s.shadowOffsetY, 0) !== 0) && s.shadowColor !== 'transparent'),
     shadowColor: s.shadowColor || DEFAULT_STYLE.shadowColor,
-    shadowBlur: Math.max(0, Math.min(40, Number(s.shadowBlur ?? DEFAULT_STYLE.shadowBlur))),
-    shadowOffsetX: Number(s.shadowOffsetX ?? DEFAULT_STYLE.shadowOffsetX),
-    shadowOffsetY: Number(s.shadowOffsetY ?? DEFAULT_STYLE.shadowOffsetY),
+    shadowBlur: Math.max(0, Math.min(40, toNum(s.shadowBlur, DEFAULT_STYLE.shadowBlur))),
+    shadowOffsetX: toNum(s.shadowOffsetX, DEFAULT_STYLE.shadowOffsetX),
+    shadowOffsetY: toNum(s.shadowOffsetY, DEFAULT_STYLE.shadowOffsetY),
 
     // Glow
     glowEnabled: Boolean(s.glowEnabled),
     glowColor: s.glowColor || DEFAULT_STYLE.glowColor,
-    glowBlur: Math.max(0, Math.min(50, Number(s.glowBlur ?? DEFAULT_STYLE.glowBlur))),
+    glowBlur: Math.max(0, Math.min(50, toNum(s.glowBlur, DEFAULT_STYLE.glowBlur))),
 
     // Background Pill Box
-    backgroundEnabled: s.backgroundEnabled !== undefined ? Boolean(s.backgroundEnabled) : (Boolean(s.backgroundColor) && s.backgroundColor !== 'transparent'),
-    backgroundColor: s.backgroundColor || DEFAULT_STYLE.backgroundColor,
-    backgroundOpacity: Math.max(0, Math.min(100, Number(s.backgroundOpacity ?? DEFAULT_STYLE.backgroundOpacity))),
-    backgroundPadding: Math.max(0, Math.min(50, Number(s.backgroundPadding ?? DEFAULT_STYLE.backgroundPadding))),
-    backgroundPaddingX: Math.max(0, Math.min(60, Number(s.backgroundPaddingX ?? (s.backgroundPadding ?? DEFAULT_STYLE.backgroundPaddingX)))),
-    backgroundPaddingY: Math.max(0, Math.min(40, Number(s.backgroundPaddingY ?? (s.backgroundPadding ?? DEFAULT_STYLE.backgroundPaddingY)))),
-    borderRadius: Math.max(0, Math.min(999, Number(s.borderRadius ?? DEFAULT_STYLE.borderRadius))),
+    ...(() => {
+      const rawBg = s.backgroundColor || DEFAULT_STYLE.backgroundColor;
+      const rgbaMatch = typeof rawBg === 'string' && rawBg.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i);
+      let normalizedBgColor = rawBg;
+      let parsedOpacity = s.backgroundOpacity;
+      if (rgbaMatch) {
+        const r = Math.max(0, Math.min(255, Math.round(toNum(rgbaMatch[1], 0))));
+        const g = Math.max(0, Math.min(255, Math.round(toNum(rgbaMatch[2], 0))));
+        const b = Math.max(0, Math.min(255, Math.round(toNum(rgbaMatch[3], 0))));
+        const toHex = (n) => n.toString(16).padStart(2, '0').toUpperCase();
+        normalizedBgColor = `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+        if (parsedOpacity === undefined && rgbaMatch[4] !== undefined) {
+          parsedOpacity = Math.round(toNum(rgbaMatch[4], 1) * 100);
+        }
+      }
+      return {
+        backgroundEnabled: s.backgroundEnabled !== undefined ? Boolean(s.backgroundEnabled) : (Boolean(rawBg) && rawBg !== 'transparent'),
+        backgroundColor: normalizedBgColor,
+        backgroundOpacity: Math.max(0, Math.min(100, toNum(parsedOpacity, DEFAULT_STYLE.backgroundOpacity))),
+      };
+    })(),
+    backgroundPadding: Math.max(0, Math.min(50, toNum(s.backgroundPadding, DEFAULT_STYLE.backgroundPadding))),
+    backgroundPaddingX: Math.max(0, Math.min(60, toNum(s.backgroundPaddingX, toNum(s.backgroundPadding, DEFAULT_STYLE.backgroundPaddingX)))),
+    backgroundPaddingY: Math.max(0, Math.min(40, toNum(s.backgroundPaddingY, toNum(s.backgroundPadding, DEFAULT_STYLE.backgroundPaddingY)))),
+    borderRadius: Math.max(0, Math.min(999, toNum(s.borderRadius, DEFAULT_STYLE.borderRadius))),
     backgroundBorderEnabled: Boolean(s.backgroundBorderEnabled),
-    backgroundBorderWidth: Math.max(0, Math.min(12, Number(s.backgroundBorderWidth ?? DEFAULT_STYLE.backgroundBorderWidth))),
+    backgroundBorderWidth: Math.max(0, Math.min(12, toNum(s.backgroundBorderWidth, DEFAULT_STYLE.backgroundBorderWidth))),
     backgroundBorderColor: s.backgroundBorderColor || DEFAULT_STYLE.backgroundBorderColor,
-    backgroundBlur: Math.max(0, Math.min(30, Number(s.backgroundBlur ?? DEFAULT_STYLE.backgroundBlur))),
+    backgroundBlur: Math.max(0, Math.min(30, toNum(s.backgroundBlur, DEFAULT_STYLE.backgroundBlur))),
 
-    positionX: Math.max(5, Math.min(95, Number(s.positionX ?? DEFAULT_STYLE.positionX))),
-    positionY: Math.max(5, Math.min(95, Number(s.positionY ?? DEFAULT_STYLE.positionY))),
+    positionX: Math.max(5, Math.min(95, toNum(s.positionX, DEFAULT_STYLE.positionX))),
+    positionY: Math.max(5, Math.min(95, toNum(s.positionY, DEFAULT_STYLE.positionY))),
     animationType: s.animationType || DEFAULT_STYLE.animationType,
-    maxWordsPerSegment: Math.max(1, Math.min(6, Number(s.maxWordsPerSegment ?? DEFAULT_STYLE.maxWordsPerSegment))),
+    maxWordsPerSegment: Math.max(1, Math.min(6, toNum(s.maxWordsPerSegment, DEFAULT_STYLE.maxWordsPerSegment))),
 
     // Auto-Emoji & Kinetic Stickers
     autoEmojiEnabled: s.autoEmojiEnabled !== undefined ? Boolean(s.autoEmojiEnabled) : DEFAULT_STYLE.autoEmojiEnabled,
@@ -133,12 +101,12 @@ export function sanitizeStyle(style = {}) {
     emojiPosition: ['above_word', 'inline', 'top_center'].includes(String(s.emojiPosition || '').toLowerCase())
       ? String(s.emojiPosition).toLowerCase()
       : DEFAULT_STYLE.emojiPosition,
-    emojiSize: Math.max(16, Math.min(96, Number(s.emojiSize ?? DEFAULT_STYLE.emojiSize))),
+    emojiSize: Math.max(16, Math.min(96, toNum(s.emojiSize, DEFAULT_STYLE.emojiSize))),
 
     // AI Smart Keyword Emphasis
     autoEmphasisEnabled: s.autoEmphasisEnabled !== undefined ? Boolean(s.autoEmphasisEnabled) : DEFAULT_STYLE.autoEmphasisEnabled,
     emphasisColor: s.emphasisColor || DEFAULT_STYLE.emphasisColor,
-    emphasisScale: Math.max(1.0, Math.min(1.4, Number(s.emphasisScale ?? DEFAULT_STYLE.emphasisScale))),
+    emphasisScale: Math.max(1.0, Math.min(1.4, toNum(s.emphasisScale, DEFAULT_STYLE.emphasisScale))),
     emphasisGlowEnabled: s.emphasisGlowEnabled !== undefined ? Boolean(s.emphasisGlowEnabled) : DEFAULT_STYLE.emphasisGlowEnabled,
     emphasisMode: ['active_only', 'always'].includes(String(s.emphasisMode || '').toLowerCase())
       ? String(s.emphasisMode).toLowerCase()
@@ -146,246 +114,87 @@ export function sanitizeStyle(style = {}) {
   };
 }
 
-export const PRESETS = [
-  {
-    id: 'default',
-    name: 'Default Clean',
-    description: 'Clean white typography with solid black stroke outline, no animations or effects',
-    badge: 'DEFAULT',
-    style: sanitizeStyle({
-      fontFamily: 'Montserrat',
-      fontSize: 34,
-      fontWeight: '800',
-      fontStyle: 'normal',
-      textTransform: 'uppercase',
-      textAlign: 'center',
-      wordSpacing: 8,
-      letterSpacing: -0.5,
-      lineHeight: 1.02,
-      containerWidthPercent: 90,
-      primaryColor: '#FFFFFF',
-      activeColor: '#FFFFFF',
-      strokeEnabled: true,
-      strokeColor: '#000000',
-      strokeWidth: 6,
-      shadowEnabled: false,
-      shadowBlur: 0,
-      shadowOffsetX: 0,
-      shadowOffsetY: 0,
-      glowEnabled: false,
-      backgroundEnabled: false,
-      backgroundColor: 'transparent',
-      backgroundPadding: 0,
-      borderRadius: 0,
-      positionY: 74,
-      positionX: 50,
-      animationType: 'none',
-      maxWordsPerSegment: 3
-    })
-  },
-  {
-    id: 'hormozi',
-    name: 'Hormozi Impact',
-    description: 'High-energy bold pop with yellow punch word highlight',
-    badge: 'VIRAL',
-    style: sanitizeStyle({
-      fontFamily: 'Montserrat',
-      fontSize: 34,
-      fontWeight: '900',
-      fontStyle: 'normal',
-      textTransform: 'uppercase',
-      textAlign: 'center',
-      wordSpacing: 8,
-      letterSpacing: -0.5,
-      lineHeight: 1.02,
-      containerWidthPercent: 90,
-      primaryColor: '#FFFFFF',
-      activeColor: '#FFE600',
-      strokeColor: '#000000',
-      strokeWidth: 6,
-      shadowColor: '#000000',
-      shadowBlur: 8,
-      shadowOffsetX: 0,
-      shadowOffsetY: 4,
-      backgroundColor: 'transparent',
-      backgroundPadding: 0,
-      borderRadius: 0,
-      positionY: 74,
-      positionX: 50,
-      animationType: 'pop',
-      maxWordsPerSegment: 3
-    })
-  },
-  {
-    id: 'mrbeast',
-    name: 'MrBeast Explosive',
-    description: 'Vibrant neon green bounce with heavy contrast',
-    badge: 'POPULAR',
-    style: sanitizeStyle({
-      fontFamily: 'Russo One',
-      fontSize: 36,
-      fontWeight: '900',
-      fontStyle: 'normal',
-      textTransform: 'uppercase',
-      textAlign: 'center',
-      wordSpacing: 8,
-      letterSpacing: -0.5,
-      lineHeight: 1.02,
-      containerWidthPercent: 90,
-      primaryColor: '#FFFFFF',
-      activeColor: '#00FF66',
-      strokeColor: '#000000',
-      strokeWidth: 7,
-      shadowColor: '#000000',
-      shadowBlur: 10,
-      shadowOffsetX: 0,
-      shadowOffsetY: 4,
-      backgroundColor: 'transparent',
-      backgroundPadding: 0,
-      borderRadius: 0,
-      positionY: 72,
-      positionX: 50,
-      animationType: 'bounce',
-      maxWordsPerSegment: 3
-    })
-  },
-  {
-    id: 'neon',
-    name: 'Neon Cyberpunk',
-    description: 'Glowing cyan electric karaoke flow',
-    badge: 'AESTHETIC',
-    style: sanitizeStyle({
-      fontFamily: 'Outfit',
-      fontSize: 32,
-      fontWeight: '800',
-      fontStyle: 'normal',
-      textTransform: 'uppercase',
-      textAlign: 'center',
-      wordSpacing: 8,
-      letterSpacing: -0.5,
-      lineHeight: 1.05,
-      containerWidthPercent: 90,
-      primaryColor: '#94A3B8',
-      activeColor: '#00FFFF',
-      strokeColor: '#020617',
-      strokeWidth: 5,
-      shadowColor: '#00FFFF',
-      shadowBlur: 16,
-      shadowOffsetX: 0,
-      shadowOffsetY: 2,
-      backgroundColor: 'transparent',
-      backgroundPadding: 0,
-      borderRadius: 0,
-      positionY: 75,
-      positionX: 50,
-      animationType: 'glow',
-      maxWordsPerSegment: 3
-    })
-  },
-  {
-    id: 'fire',
-    name: 'Fire Red Hot',
-    description: 'Blazing red energetic highlight with underline warmth',
-    badge: 'TRENDING',
-    style: sanitizeStyle({
-      fontFamily: 'Bebas Neue',
-      fontSize: 42,
-      fontWeight: '900',
-      fontStyle: 'normal',
-      textTransform: 'uppercase',
-      textAlign: 'center',
-      wordSpacing: 10,
-      letterSpacing: 1.0,
-      lineHeight: 0.98,
-      containerWidthPercent: 90,
-      primaryColor: '#FFFFFF',
-      activeColor: '#FF3B30',
-      strokeColor: '#000000',
-      strokeWidth: 6,
-      shadowColor: '#FF3B30',
-      shadowBlur: 12,
-      shadowOffsetX: 0,
-      shadowOffsetY: 4,
-      backgroundColor: 'transparent',
-      backgroundPadding: 0,
-      borderRadius: 0,
-      positionY: 70,
-      positionX: 50,
-      animationType: 'pop',
-      maxWordsPerSegment: 3
-    })
-  },
-  {
-    id: 'minimal',
-    name: 'Clean Modern Pill',
-    description: 'Frosted dark pill backdrop with crisp white typography',
-    badge: 'CLEAN',
-    style: sanitizeStyle({
-      fontFamily: 'Plus Jakarta Sans',
-      fontSize: 28,
-      fontWeight: '700',
-      fontStyle: 'normal',
-      textTransform: 'none',
-      textAlign: 'center',
-      wordSpacing: 6,
-      letterSpacing: 0.0,
-      lineHeight: 1.10,
-      containerWidthPercent: 85,
-      primaryColor: '#E2E8F0',
-      activeColor: '#38BDF8',
-      strokeColor: '#000000',
-      strokeWidth: 0,
-      shadowColor: '#000000',
-      shadowBlur: 10,
-      shadowOffsetX: 0,
-      shadowOffsetY: 4,
-      backgroundColor: 'rgba(15, 23, 42, 0.85)',
-      backgroundPadding: 12,
-      borderRadius: 12,
-      positionY: 82,
-      positionX: 50,
-      animationType: 'fade',
-      maxWordsPerSegment: 3
-    })
-  },
-  {
-    id: 'comic',
-    name: 'Comic Pop',
-    description: 'Playful cartoon italic bounce with yellow pop',
-    badge: 'FUN',
-    style: sanitizeStyle({
-      fontFamily: 'Bangers',
-      fontSize: 44,
-      fontWeight: '900',
-      fontStyle: 'italic',
-      textTransform: 'uppercase',
-      textAlign: 'center',
-      wordSpacing: 8,
-      letterSpacing: 0.5,
-      lineHeight: 0.96,
-      containerWidthPercent: 90,
-      primaryColor: '#FFFFFF',
-      activeColor: '#FFDF00',
-      strokeColor: '#000000',
-      strokeWidth: 8,
-      shadowColor: '#000000',
-      shadowBlur: 6,
-      shadowOffsetX: 3,
-      shadowOffsetY: 5,
-      backgroundColor: 'transparent',
-      backgroundPadding: 0,
-      borderRadius: 0,
-      positionY: 68,
-      positionX: 50,
-      animationType: 'pop',
-      maxWordsPerSegment: 3
-    })
-  }
-];
+export const PRESETS = (builtinPresetsData.presets || []).map((p) => ({
+  id: p.id,
+  name: p.name,
+  description: p.description || '',
+  badge: p.badge || 'BUILTIN',
+  isCustom: false,
+  style: sanitizeStyle(p.style || {})
+}));
 
-export function getPresetById(id) {
+let registeredCustomPresets = [];
+
+export function normalizeCustomPreset(p) {
+  if (!p || typeof p !== 'object' || !p.id || !p.name) return null;
+  return {
+    id: String(p.id),
+    name: String(p.name).trim(),
+    description: String(p.description || '').trim(),
+    badge: (String(p.badge || 'CUSTOM').trim().toUpperCase().slice(0, 16)) || 'CUSTOM',
+    isCustom: true,
+    createdAt: p.createdAt || p.created_at || '',
+    updatedAt: p.updatedAt || p.updated_at || '',
+    style: sanitizeStyle(p.style || {})
+  };
+}
+
+export function registerCustomPresets(list = []) {
+  registeredCustomPresets = (Array.isArray(list) ? list : [])
+    .map(normalizeCustomPreset)
+    .filter(Boolean);
+  return registeredCustomPresets;
+}
+
+export function getRegisteredCustomPresets() {
+  return registeredCustomPresets;
+}
+
+export function getAllPresets(customPresets = null) {
+  const customList = Array.isArray(customPresets)
+    ? customPresets.map(normalizeCustomPreset).filter(Boolean)
+    : registeredCustomPresets;
+  return [...customList, ...PRESETS];
+}
+
+/** Converts hex/rgb/rgba color strings with a 0..100 opacity percentage into a CSS rgba() string. */
+export function colorWithOpacity(color, opacityPct = 100) {
+  if (!color || String(color).toLowerCase() === 'transparent') return 'transparent';
+  const op = Math.max(0, Math.min(1, Number(opacityPct ?? 100) / 100));
+  const raw = String(color).trim();
+
+  const rgbaMatch = raw.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/i);
+  if (rgbaMatch) {
+    const a = rgbaMatch[4] !== undefined ? Math.max(0, Math.min(1, Number(rgbaMatch[4]))) : 1;
+    return `rgba(${rgbaMatch[1]}, ${rgbaMatch[2]}, ${rgbaMatch[3]}, ${Number((a * op).toFixed(3))})`;
+  }
+
+  let hex = raw.replace(/^#/, '');
+  if (hex.length === 3) {
+    hex = hex.split('').map((c) => c + c).join('');
+  }
+  if (hex.length === 6 || hex.length === 8) {
+    const r = parseInt(hex.slice(0, 2), 16);
+    const g = parseInt(hex.slice(2, 4), 16);
+    const b = parseInt(hex.slice(4, 6), 16);
+    const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${Number((a * op).toFixed(3))})`;
+    }
+  }
+  return raw;
+}
+
+export function getPresetById(id, customPresets = null) {
   if (!id) return PRESETS[0];
-  const normalized = String(id).toLowerCase();
-  if (normalized === 'beast') return PRESETS.find(p => p.id === 'mrbeast') || PRESETS[0];
-  return PRESETS.find(p => p.id === id) || PRESETS[0];
+  const raw = String(id).trim();
+  const normalized = raw.toLowerCase();
+  const all = getAllPresets(customPresets);
+  if (normalized === 'beast') return all.find(p => p.id === 'mrbeast') || PRESETS[0];
+  return (
+    all.find(p => p.id === raw) ||
+    all.find(p => p.id.toLowerCase() === normalized) ||
+    all.find(p => p.name.trim().toLowerCase() === normalized) ||
+    PRESETS[0]
+  );
 }

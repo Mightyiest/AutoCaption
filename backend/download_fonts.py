@@ -7,13 +7,24 @@ FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage", 
 os.makedirs(FONTS_DIR, exist_ok=True)
 
 FONT_QUERIES = {
-    "Montserrat-Black.ttf": "https://fonts.googleapis.com/css2?family=Montserrat:wght@900",
+    "Montserrat-SemiBold.ttf": "https://fonts.googleapis.com/css2?family=Montserrat:wght@600",
+    "Montserrat-Bold.ttf": "https://fonts.googleapis.com/css2?family=Montserrat:wght@700",
     "Montserrat-ExtraBold.ttf": "https://fonts.googleapis.com/css2?family=Montserrat:wght@800",
+    "Montserrat-Black.ttf": "https://fonts.googleapis.com/css2?family=Montserrat:wght@900",
+    "Inter-Regular.ttf": "https://fonts.googleapis.com/css2?family=Inter:wght@400",
+    "Inter-Medium.ttf": "https://fonts.googleapis.com/css2?family=Inter:wght@500",
+    "Inter-SemiBold.ttf": "https://fonts.googleapis.com/css2?family=Inter:wght@600",
+    "Inter-Bold.ttf": "https://fonts.googleapis.com/css2?family=Inter:wght@700",
+    "Inter-ExtraBold.ttf": "https://fonts.googleapis.com/css2?family=Inter:wght@800",
+    "PlusJakartaSans-SemiBold.ttf": "https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600",
+    "PlusJakartaSans-Bold.ttf": "https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@700",
+    "PlusJakartaSans-ExtraBold.ttf": "https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@800",
+    "Outfit-SemiBold.ttf": "https://fonts.googleapis.com/css2?family=Outfit:wght@600",
+    "Outfit-Bold.ttf": "https://fonts.googleapis.com/css2?family=Outfit:wght@700",
+    "Outfit-ExtraBold.ttf": "https://fonts.googleapis.com/css2?family=Outfit:wght@800",
     "RussoOne-Regular.ttf": "https://fonts.googleapis.com/css2?family=Russo+One",
-    "Outfit-Bold.ttf": "https://fonts.googleapis.com/css2?family=Outfit:wght@800",
     "BebasNeue-Regular.ttf": "https://fonts.googleapis.com/css2?family=Bebas+Neue",
     "Bangers-Regular.ttf": "https://fonts.googleapis.com/css2?family=Bangers",
-    "PlusJakartaSans-Bold.ttf": "https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@800"
 }
 
 def get_ttf_names(path):
