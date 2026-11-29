@@ -12,8 +12,13 @@ import {
   roundMs
 } from '../engine/clipTimeline';
 
-const MAX_THUMBS = 180;
+const BACKEND_URL = 'http://127.0.0.1:8000';
+const MAX_THUMBS = 220;
+const MAX_LOCAL_DECODE_BYTES = 150 * 1024 * 1024;
+const TILE_W = 54;
+const MAX_VISIBLE_TILES_PER_CLIP = 28;
 const _thumbnailLru = new Map();
+const _failedThumbKeys = new Set();
 
 function setCachedThumb(key, dataUrl) {
   if (_thumbnailLru.has(key)) {
@@ -26,7 +31,38 @@ function setCachedThumb(key, dataUrl) {
   }
 }
 
-export const VideoClipTrack = ({
+function markFailedThumb(key) {
+  if (_failedThumbKeys.size > 400) {
+    _failedThumbKeys.clear();
+  }
+  _failedThumbKeys.add(key);
+}
+
+function loadImageUrl(url, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const onAbort = () => {
+      img.onload = null;
+      img.onerror = null;
+      img.src = '';
+      resolve(false);
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    img.onload = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    };
+    img.onerror = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(false);
+    };
+    img.src = url;
+  });
+}
+
+export const VideoClipTrack = React.memo(({
   totalDuration = 10,
   pps = 60,
   visibleStartPx = 0,
@@ -41,6 +77,8 @@ export const VideoClipTrack = ({
     videoFile,
     videoUrl,
     videoFilename,
+    linkedSourcePath,
+    backendAvailable,
     isMediaLinked,
     mediaOffline,
     timelineSnapEnabled,
@@ -59,6 +97,8 @@ export const VideoClipTrack = ({
     videoFile: s.videoFile,
     videoUrl: s.videoUrl,
     videoFilename: s.videoFilename,
+    linkedSourcePath: s.linkedSourcePath,
+    backendAvailable: s.backendAvailable,
     isMediaLinked: s.isMediaLinked,
     mediaOffline: s.mediaOffline,
     timelineSnapEnabled: s.timelineSnapEnabled,
@@ -72,7 +112,7 @@ export const VideoClipTrack = ({
     seekTo: s.seekTo
   })));
 
-  const [thumbVersion, setThumbVersion] = useState(0);
+  const [, setThumbVersion] = useState(0);
   const [activeTrimBadge, setActiveTrimBadge] = useState(null);
   const dragCleanupRef = useRef(null);
 
@@ -94,18 +134,27 @@ export const VideoClipTrack = ({
     !(isMediaLinked && mediaOffline)
   );
 
+  const useBackendThumbs = Boolean(
+    backendAvailable &&
+    (linkedSourcePath || (videoFilename && (!videoUrl || !videoUrl.startsWith('blob:'))))
+  );
+
   const sourceKey = useMemo(() => {
+    if (linkedSourcePath) return `path:${linkedSourcePath}`;
     if (videoFile) return `file:${videoFile.name}:${videoFile.size}:${videoFile.lastModified}`;
     if (videoUrl) return `url:${videoUrl}`;
     return 'none';
-  }, [videoFile, videoUrl]);
+  }, [linkedSourcePath, videoFile, videoUrl]);
 
-  // Compute needed filmstrip thumbnail buckets for currently visible clips only
-  const missingThumbJobs = useMemo(() => {
-    if (!canExtractThumbs) return [];
+  // Compute visible filmstrip tile geometry & required thumbnail buckets (decoupled from thumbVersion)
+  const visibleClipTileLayout = useMemo(() => {
+    const clipTiles = new Map();
     const jobs = [];
+    if (!canExtractThumbs) return { clipTiles, jobs };
+
     const seenBuckets = new Set();
-    const TILE_W = 54;
+    const viewLeftTrack = Math.max(0, visibleStartPx - trackPadding);
+    const viewRightTrack = Math.max(viewLeftTrack + 100, visibleEndPx - trackPadding);
 
     for (const clip of clipsToRender) {
       const clipLeft = clip.start * pps;
@@ -114,38 +163,97 @@ export const VideoClipTrack = ({
         continue;
       }
 
-      const numTiles = Math.min(28, Math.max(1, Math.ceil(clipWidth / TILE_W)));
       const clipDur = Math.max(0.05, clip.end - clip.start);
-      for (let i = 0; i < numTiles; i++) {
-        const frac = (i + 0.5) / numTiles;
-        const srcTime = roundMs(clip.sourceStart + frac * clipDur);
+      const visLocalLeft = Math.max(0, viewLeftTrack - clipLeft);
+      const visLocalRight = Math.min(clipWidth, viewRightTrack - clipLeft);
+      const firstTileIdx = Math.max(0, Math.floor(visLocalLeft / TILE_W));
+      const rawLastTileIdx = Math.max(firstTileIdx, Math.ceil(visLocalRight / TILE_W) - 1);
+      const lastTileIdx = Math.min(firstTileIdx + MAX_VISIBLE_TILES_PER_CLIP - 1, rawLastTileIdx);
+
+      const tiles = [];
+      for (let tIdx = firstTileIdx; tIdx <= lastTileIdx; tIdx++) {
+        const left = tIdx * TILE_W;
+        const width = Math.min(TILE_W, clipWidth - left);
+        if (width <= 0) break;
+        const centerFrac = Math.max(0, Math.min(1, (left + width * 0.5) / clipWidth));
+        const srcTime = roundMs(clip.sourceStart + centerFrac * clipDur);
         const bucket = Math.round(srcTime * 2) / 2;
         const key = `${sourceKey}::${bucket.toFixed(1)}`;
-        if (!_thumbnailLru.has(key) && !seenBuckets.has(key)) {
+        tiles.push({ tIdx, left, width, key, bucket });
+
+        if (!_thumbnailLru.has(key) && !_failedThumbKeys.has(key) && !seenBuckets.has(key)) {
           seenBuckets.add(key);
           jobs.push({ key, time: bucket });
         }
       }
+
+      clipTiles.set(clip.id, tiles);
     }
-    return jobs;
-  }, [canExtractThumbs, clipsToRender, pps, visibleStartPx, visibleEndPx, trackPadding, sourceKey, thumbVersion]);
 
+    return { clipTiles, jobs };
+  }, [canExtractThumbs, clipsToRender, pps, visibleStartPx, visibleEndPx, trackPadding, sourceKey]);
+
+  // Background thumbnail extraction: paused while playing, uses backend FFmpeg /api/media/thumbnail?width=144 (max 2 concurrent)
   useEffect(() => {
-    if (!canExtractThumbs || missingThumbJobs.length === 0) return;
+    if (!canExtractThumbs || isPlaying || visibleClipTileLayout.jobs.length === 0) return;
 
+    const controller = new AbortController();
     let cancelled = false;
-    const queue = missingThumbJobs.slice(0, 12);
+    const queue = visibleClipTileLayout.jobs
+      .filter((job) => !_thumbnailLru.has(job.key) && !_failedThumbKeys.has(job.key))
+      .slice(0, 16);
 
-    const runExtraction = async () => {
+    if (queue.length === 0) return;
+
+    const runBackendExtraction = async () => {
+      let completedSinceCommit = 0;
+      let cursor = 0;
+      const CONCURRENCY = 2;
+
+      const worker = async () => {
+        while (!cancelled && cursor < queue.length) {
+          const job = queue[cursor++];
+          if (!job || _thumbnailLru.has(job.key) || _failedThumbKeys.has(job.key)) continue;
+
+          const thumbUrl = `${BACKEND_URL}/api/media/thumbnail?width=144&time_offset=${job.time.toFixed(1)}&path=${encodeURIComponent(linkedSourcePath || '')}&filename=${encodeURIComponent(videoFilename || '')}`;
+          const ok = await loadImageUrl(thumbUrl, controller.signal);
+          if (cancelled) break;
+
+          if (ok) {
+            setCachedThumb(job.key, thumbUrl);
+            completedSinceCommit++;
+            if (completedSinceCommit >= 4) {
+              completedSinceCommit = 0;
+              setThumbVersion((v) => v + 1);
+            }
+          } else {
+            markFailedThumb(job.key);
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, () => worker()));
+      if (!cancelled && completedSinceCommit > 0) {
+        setThumbVersion((v) => v + 1);
+      }
+    };
+
+    const runLocalExtraction = async () => {
+      // Avoid spawning a competing heavy decoder for huge local files when backend isn't available
+      if (videoFile && typeof videoFile.size === 'number' && videoFile.size > MAX_LOCAL_DECODE_BYTES) {
+        return;
+      }
+
       const canvas = document.createElement('canvas');
       canvas.width = 72;
       canvas.height = 42;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
+      let completedSinceCommit = 0;
       for (const job of queue) {
         if (cancelled) break;
-        if (_thumbnailLru.has(job.key)) continue;
+        if (_thumbnailLru.has(job.key) || _failedThumbKeys.has(job.key)) continue;
 
         try {
           const frame = await videoSourceCache.getFrameAt({
@@ -159,7 +267,6 @@ export const VideoClipTrack = ({
             const fw = frame instanceof HTMLVideoElement ? frame.videoWidth : frame.width;
             const fh = frame instanceof HTMLVideoElement ? frame.videoHeight : frame.height;
             if (fw > 0 && fh > 0) {
-              // Cover-crop into 72x42 tile
               const scale = Math.max(canvas.width / fw, canvas.height / fh);
               const drawW = fw * scale;
               const drawH = fh * scale;
@@ -169,28 +276,42 @@ export const VideoClipTrack = ({
               ctx.drawImage(frame, dx, dy, drawW, drawH);
               const dataUrl = canvas.toDataURL('image/jpeg', 0.62);
               setCachedThumb(job.key, dataUrl);
-              if (!cancelled) {
+              completedSinceCommit++;
+              if (completedSinceCommit >= 4 && !cancelled) {
+                completedSinceCommit = 0;
                 setThumbVersion((v) => v + 1);
               }
             }
           }
         } catch (_) {
-          // Ignore transient decode or tainted frame errors
+          markFailedThumb(job.key);
         }
 
         await new Promise((r) => setTimeout(r, 24));
       }
 
+      if (!cancelled && completedSinceCommit > 0) {
+        setThumbVersion((v) => v + 1);
+      }
       canvas.width = 0;
       canvas.height = 0;
     };
 
-    const startTimer = setTimeout(runExtraction, 40);
+    const startTimer = setTimeout(() => {
+      if (cancelled) return;
+      if (useBackendThumbs) {
+        runBackendExtraction();
+      } else {
+        runLocalExtraction();
+      }
+    }, 60);
+
     return () => {
       cancelled = true;
+      controller.abort();
       clearTimeout(startTimer);
     };
-  }, [canExtractThumbs, missingThumbJobs, videoFile, videoUrl]);
+  }, [canExtractThumbs, isPlaying, visibleClipTileLayout, useBackendThumbs, linkedSourcePath, videoFilename, videoFile, videoUrl]);
 
   useEffect(() => {
     return () => {
@@ -216,8 +337,9 @@ export const VideoClipTrack = ({
     setSelectedClipId(clip.id);
     pushHistoryState();
 
-    const baseClips = JSON.parse(JSON.stringify(clipsToRender));
-    const baseSegments = JSON.parse(JSON.stringify(segments || []));
+    // Structural sharing: applyClipSourceTrim is pure and never mutates base arrays
+    const baseClips = clipsToRender;
+    const baseSegments = segments || [];
     const clipIdx = baseClips.findIndex((c) => c.id === clip.id);
     const minSrc = clipIdx > 0 ? baseClips[clipIdx - 1].sourceEnd : 0;
     const rawDur = sourceDuration || totalDuration;
@@ -234,9 +356,13 @@ export const VideoClipTrack = ({
       maxSrc
     };
 
-    const onMove = (moveEvent) => {
-      const deltaX = moveEvent.clientX - drag.startX;
-      let deltaSec = deltaX / Math.max(1, pps);
+    let rafId = null;
+    let latestClientX = e.clientX;
+
+    const flushMove = () => {
+      rafId = null;
+      const deltaX = latestClientX - drag.startX;
+      let deltaSec = deltaX / Math.max(0.15, pps);
 
       if (timelineSnapEnabled) {
         const candidateTl = Math.max(0, drag.initialTimelineEdge + deltaSec);
@@ -278,7 +404,18 @@ export const VideoClipTrack = ({
       }
     };
 
+    const onMove = (moveEvent) => {
+      latestClientX = moveEvent.clientX;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(flushMove);
+      }
+    };
+
     const cleanup = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', cleanup);
       window.removeEventListener('pointercancel', cleanup);
@@ -326,8 +463,7 @@ export const VideoClipTrack = ({
 
           const isSelected = selectedClipId === clip.id;
           const clipDur = clip.end - clip.start;
-          const tileW = 54;
-          const numTiles = canExtractThumbs ? Math.min(28, Math.max(1, Math.ceil(clipWidth / tileW))) : 0;
+          const visibleTiles = visibleClipTileLayout.clipTiles.get(clip.id) || [];
 
           return (
             <div
@@ -360,30 +496,29 @@ export const VideoClipTrack = ({
               }}
               title={`Clip ${idx + 1} • Source [${formatTimecode(clip.sourceStart)} - ${formatTimecode(clip.sourceEnd)}] (${clipDur.toFixed(2)}s)`}
             >
-              {/* Filmstrip Frame Tiles Background */}
-              {numTiles > 0 && (
+              {/* Visible-Only Filmstrip Frame Tiles Background */}
+              {visibleTiles.length > 0 && (
                 <div style={{
                   position: 'absolute',
                   inset: 0,
-                  display: 'flex',
                   pointerEvents: 'none',
                   opacity: isSelected ? 0.92 : 0.78
                 }}>
-                  {Array.from({ length: numTiles }, (_, tIdx) => {
-                    const frac = (tIdx + 0.5) / numTiles;
-                    const srcTime = roundMs(clip.sourceStart + frac * clipDur);
-                    const bucket = Math.round(srcTime * 2) / 2;
-                    const url = _thumbnailLru.get(`${sourceKey}::${bucket.toFixed(1)}`);
+                  {visibleTiles.map((tile) => {
+                    const url = _thumbnailLru.get(tile.key);
                     return (
                       <div
-                        key={tIdx}
+                        key={tile.tIdx}
                         style={{
-                          flex: 1,
+                          position: 'absolute',
+                          left: `${tile.left}px`,
+                          top: 0,
+                          width: `${tile.width}px`,
                           height: '100%',
                           backgroundImage: url ? `url(${url})` : 'none',
                           backgroundSize: 'cover',
                           backgroundPosition: 'center',
-                          borderRight: tIdx < numTiles - 1 ? '1px solid rgba(255,255,255,0.06)' : 'none'
+                          borderRight: '1px solid rgba(255,255,255,0.06)'
                         }}
                       />
                     );
@@ -497,24 +632,28 @@ export const VideoClipTrack = ({
           );
         })}
 
-        {/* Internal Cut-Seam Dividers */}
-        {cutTimes.map((t, idx) => (
-          <div
-            key={`seam-${idx}-${t}`}
-            style={{
-              position: 'absolute',
-              left: `${t * pps}px`,
-              top: 0,
-              bottom: 0,
-              width: '2px',
-              background: '#FDE68A',
-              transform: 'translateX(-50%)',
-              pointerEvents: 'none',
-              zIndex: 20,
-              boxShadow: '0 0 4px rgba(0,0,0,0.6)'
-            }}
-          />
-        ))}
+        {/* Internal Cut-Seam Dividers (visible only) */}
+        {cutTimes.map((t, idx) => {
+          const seamX = t * pps;
+          if (trackPadding + seamX < visibleStartPx || trackPadding + seamX > visibleEndPx) return null;
+          return (
+            <div
+              key={`seam-${idx}-${t}`}
+              style={{
+                position: 'absolute',
+                left: `${seamX}px`,
+                top: 0,
+                bottom: 0,
+                width: '2px',
+                background: '#FDE68A',
+                transform: 'translateX(-50%)',
+                pointerEvents: 'none',
+                zIndex: 20,
+                boxShadow: '0 0 4px rgba(0,0,0,0.6)'
+              }}
+            />
+          );
+        })}
 
         {/* Live Trim Tooltip Pill */}
         {activeTrimBadge && (
@@ -541,4 +680,4 @@ export const VideoClipTrack = ({
       </div>
     </div>
   );
-};
+});

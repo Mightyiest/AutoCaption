@@ -6,13 +6,24 @@ export const MIN_SEGMENT_DURATION = 0.2; // minimum length in seconds
 export const DEFAULT_PIXELS_PER_SECOND_BASE = 60; // base px per second at 1x zoom
 
 /**
+ * Calculates pixels per second needed to fit the full duration inside viewportWidth.
+ */
+export function getFitPixelsPerSecond(duration = 10, viewportWidth = 800) {
+  const safeDuration = Math.max(0.1, duration);
+  return Math.max(0.15, (Math.max(80, viewportWidth) - 40) / safeDuration);
+}
+
+/**
  * Calculates pixels per second based on duration, viewport width, and zoom factor.
  */
-export function getPixelsPerSecond({ duration = 10, viewportWidth = 800, zoom = 1.0, minPps = 10 }) {
+export function getPixelsPerSecond({ duration = 10, viewportWidth = 800, zoom = 1.0, minPps = null }) {
   const safeDuration = Math.max(0.1, duration);
-  const fitPps = Math.max(minPps, (viewportWidth - 40) / safeDuration);
+  const fitPps = getFitPixelsPerSecond(safeDuration, viewportWidth);
+  const effectiveMinPps = (minPps !== null && minPps !== undefined)
+    ? Math.max(0.15, minPps)
+    : Math.min(10, fitPps);
   const basePps = Math.max(fitPps, DEFAULT_PIXELS_PER_SECOND_BASE);
-  return Math.max(minPps, basePps * zoom);
+  return Math.max(effectiveMinPps, basePps * zoom);
 }
 
 /**
@@ -144,38 +155,64 @@ export function formatAdaptiveTimecode(seconds, step = 1) {
   }
 }
 
+const RULER_CANDIDATE_STEPS = [
+  0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.5,
+  1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800
+];
+
+/**
+ * Computes optimal ruler tick step in seconds based on pixels-per-second.
+ */
+export function calculateRulerStep(pixelsPerSecond = 60) {
+  const safePps = Math.max(0.05, Number(pixelsPerSecond) || 60);
+  const targetPx = 80;
+  const rawStep = targetPx / safePps;
+
+  for (const s of RULER_CANDIDATE_STEPS) {
+    if (s >= rawStep) {
+      return s;
+    }
+  }
+  return RULER_CANDIDATE_STEPS[RULER_CANDIDATE_STEPS.length - 1];
+}
+
+/**
+ * Computes ONLY the ruler ticks visible inside [visibleStartTime, visibleEndTime].
+ * O(visible ticks) regardless of video duration or zoom level.
+ */
+export function calculateVisibleRulerTicks(
+  duration = 10,
+  pixelsPerSecond = 60,
+  visibleStartTime = 0,
+  visibleEndTime = duration
+) {
+  const safeDur = Math.max(1, duration);
+  const step = calculateRulerStep(pixelsPerSecond);
+  const maxTime = safeDur + (step * 0.05);
+  const startT = Math.max(0, Number(visibleStartTime) || 0);
+  const endT = Math.min(maxTime, Math.max(startT, Number(visibleEndTime) || safeDur));
+
+  const firstIdx = Math.max(0, Math.floor(startT / step));
+  const lastIdx = Math.ceil(endT / step);
+  const ticks = [];
+
+  for (let index = firstIdx; index <= lastIdx; index++) {
+    const t = index * step;
+    if (t > maxTime) break;
+    ticks.push({
+      time: Math.round(t * 1000) / 1000,
+      isMajor: index % 2 === 0
+    });
+  }
+
+  return { ticks, step };
+}
+
 /**
  * Computes ruler ticks and intervals based on current pixels-per-second.
  */
 export function calculateRulerTicks(duration = 10, pixelsPerSecond = 60) {
-  const safeDur = Math.max(1, duration);
-  
-  // Decide tick step in seconds based on visual density
-  // Target: tick labels every ~80px
-  const targetPx = 80;
-  const rawStep = targetPx / pixelsPerSecond;
-
-  const candidateSteps = [0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60];
-  let step = candidateSteps[candidateSteps.length - 1];
-  for (const s of candidateSteps) {
-    if (s >= rawStep) {
-      step = s;
-      break;
-    }
-  }
-
-  const ticks = [];
-  let index = 0;
-  for (let t = 0; t <= safeDur + (step * 0.05); t += step) {
-    const roundedTime = Math.round(t * 1000) / 1000;
-    ticks.push({
-      time: roundedTime,
-      isMajor: index % 2 === 0
-    });
-    index++;
-  }
-
-  return { ticks, step };
+  return calculateVisibleRulerTicks(duration, pixelsPerSecond, 0, Math.max(1, duration));
 }
 
 /**

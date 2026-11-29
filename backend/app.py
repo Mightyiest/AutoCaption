@@ -24,7 +24,19 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import imageio_ffmpeg
-from transcriber import transcribe_media, scan_model_cache, trigger_model_download, get_model_download_status, delete_cached_model, get_models_cache_dir, setup_cuda_dlls, log_msg, LOG_HISTORY
+from transcriber import (
+    transcribe_media,
+    scan_model_cache,
+    trigger_model_download,
+    get_model_download_status,
+    delete_cached_model,
+    get_models_cache_dir,
+    setup_cuda_dlls,
+    log_msg,
+    LOG_HISTORY,
+    TranscriptionCancelledError,
+    probe_media_info,
+)
 from renderer import (
     render_captioned_video,
     render_hybrid_overlay_video,
@@ -66,8 +78,9 @@ FONTS_DIR = os.path.join(STORAGE_DIR, "fonts")
 DEMO_DIR = os.path.join(STORAGE_DIR, "demo")
 PROJECTS_DIR = os.path.join(STORAGE_DIR, "projects")
 THUMBNAILS_DIR = os.path.join(STORAGE_DIR, "thumbnails")
+WAVEFORMS_DIR = os.path.join(STORAGE_DIR, "waveforms")
 
-for d in [UPLOADS_DIR, EXPORTS_DIR, FONTS_DIR, DEMO_DIR, VOCALS_DIR, PROJECTS_DIR, THUMBNAILS_DIR]:
+for d in [UPLOADS_DIR, EXPORTS_DIR, FONTS_DIR, DEMO_DIR, VOCALS_DIR, PROJECTS_DIR, THUMBNAILS_DIR, WAVEFORMS_DIR]:
     os.makedirs(d, exist_ok=True)
 
 app = FastAPI(title="AutoCaption Studio API", version="2.0.0")
@@ -93,6 +106,9 @@ SEPARATION_JOBS: Dict[str, Dict[str, Any]] = {}
 ACTIVE_SEPARATION_PROCESSES: Dict[str, subprocess.Popen] = {}
 UPSCALE_JOBS: Dict[str, Dict[str, Any]] = {}
 ACTIVE_UPSCALE_PROCESSES: Dict[str, subprocess.Popen] = {}
+TRANSCRIBE_JOBS: Dict[str, Dict[str, Any]] = {}
+ACTIVE_TRANSCRIBE_EVENTS: Dict[str, threading.Event] = {}
+ACTIVE_TRANSCRIBE_PROCS: Dict[str, subprocess.Popen] = {}
 _JOBS_LOCK = threading.Lock()
 _GPU_STATS_CACHE: Dict[str, Any] = {"ts": 0.0, "info": None}
 
@@ -106,7 +122,10 @@ _WINDOWS_RESERVED_NAMES = {
     "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
     "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 }
-_ACTIVE_JOB_STATES = {"queued", "starting", "rendering", "upscaling", "processing", "preparing"}
+_ACTIVE_JOB_STATES = {
+    "queued", "starting", "rendering", "upscaling", "processing", "preparing",
+    "extracting_audio", "loading_model", "transcribing", "chunking", "cancelling",
+}
 
 
 def _is_valid_media_file(p: str) -> bool:
@@ -165,13 +184,14 @@ def _prune_old_jobs():
         _evict_terminal_jobs(RENDER_JOBS)
         _evict_terminal_jobs(SEPARATION_JOBS)
         _evict_terminal_jobs(UPSCALE_JOBS)
+        _evict_terminal_jobs(TRANSCRIBE_JOBS, max_entries=12, keep_count=4)
 
     # Clean up temporary export, debug, thumbnail, and vocal separation files older than 24 hours
     try:
         now = time.time()
         cutoff = now - (24 * 3600)
         debug_dir = os.path.join(STORAGE_DIR, "debug")
-        for folder in [EXPORTS_DIR, debug_dir, THUMBNAILS_DIR]:
+        for folder in [EXPORTS_DIR, debug_dir, THUMBNAILS_DIR, WAVEFORMS_DIR]:
             if os.path.exists(folder):
                 for fname in os.listdir(folder):
                     if fname.startswith(".gitkeep"):
@@ -841,7 +861,7 @@ def stream_media_endpoint(path: str, request: Request):
         content_disposition_type="inline",
         headers={
             "Accept-Ranges": "bytes",
-            "Cache-Control": "no-store",
+            "Cache-Control": "private, max-age=60",
         },
     )
 
@@ -849,12 +869,13 @@ def stream_media_endpoint(path: str, request: Request):
 def get_media_thumbnail_endpoint(
     filename: Optional[str] = None,
     path: Optional[str] = None,
-    time_offset: Optional[float] = 0.0
+    time_offset: Optional[float] = 0.0,
+    width: Optional[int] = 480
 ):
     """
     Extracts, caches, and streams a real video snapshot thumbnail from a video file.
     Supports linked direct disk files, uploaded files, and demo files.
-    Defaults to extracting the exact first frame (time_offset = 0.0s).
+    Defaults to extracting the exact first frame (time_offset = 0.0s) at width=480.
     """
     raw_path = urllib.parse.unquote(path) if path else None
     raw_filename = urllib.parse.unquote(filename) if filename else None
@@ -867,21 +888,22 @@ def get_media_thumbnail_endpoint(
         mtime = os.path.getmtime(source_path)
         size = os.path.getsize(source_path)
         offset = max(0.0, float(time_offset) if time_offset is not None else 0.0)
-        cache_key = hashlib.md5(f"{source_path}_{mtime}_{size}_{offset:.2f}".encode("utf-8")).hexdigest()
+        target_w = max(64, min(1920, int(width or 480)))
+        cache_key = hashlib.md5(f"{source_path}_{mtime}_{size}_{offset:.2f}_w{target_w}".encode("utf-8")).hexdigest()
         thumb_path = os.path.join(THUMBNAILS_DIR, f"{cache_key}.jpg")
 
         if os.path.isfile(thumb_path) and os.path.getsize(thumb_path) > 100:
-            return FileResponse(thumb_path, media_type="image/jpeg")
+            return FileResponse(thumb_path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 
-        # Extract first frame at specified offset (default 0.0s)
+        # Extract frame at specified offset (default 0.0s)
         cmd = [
             ffmpeg_exe, "-nostdin", "-y",
             "-ss", f"{offset:.2f}",
             "-i", source_path,
             "-vframes", "1",
-            "-vf", "scale=480:-2",
+            "-vf", f"scale={target_w}:-2",
             "-q:v", "3",
             thumb_path
         ]
@@ -902,7 +924,7 @@ def get_media_thumbnail_endpoint(
                 ffmpeg_exe, "-nostdin", "-y",
                 "-i", source_path,
                 "-vframes", "1",
-                "-vf", "scale=480:-2",
+                "-vf", f"scale={target_w}:-2",
                 "-q:v", "3",
                 thumb_path
             ]
@@ -918,7 +940,7 @@ def get_media_thumbnail_endpoint(
             )
 
         if os.path.isfile(thumb_path) and os.path.getsize(thumb_path) > 100:
-            return FileResponse(thumb_path, media_type="image/jpeg")
+            return FileResponse(thumb_path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
         else:
             raise HTTPException(status_code=404, detail="Could not extract video frame (audio-only or corrupt stream)")
     except HTTPException:
@@ -926,6 +948,172 @@ def get_media_thumbnail_endpoint(
     except Exception as e:
         log_msg("ERROR", f"Thumbnail generation error for '{source_path}': {e}")
         raise HTTPException(status_code=500, detail=f"Failed to generate thumbnail: {e}")
+
+
+@app.get("/api/media/waveform")
+def get_media_waveform_endpoint(
+    path: Optional[str] = None,
+    filename: Optional[str] = None,
+    bins: int = 4000,
+):
+    """
+    Streams 8kHz mono s16le PCM from FFmpeg in 64KB chunks (O(1) RAM) to compute
+    normalized 0..1 RMS audio peaks and caches the result on disk by md5(path+mtime+size+bins).
+    """
+    raw_path = urllib.parse.unquote(path) if path else None
+    raw_filename = urllib.parse.unquote(filename) if filename else None
+
+    source_path = resolve_media_path(raw_filename, raw_path)
+    if not source_path or not os.path.isfile(source_path):
+        raise HTTPException(status_code=404, detail="Media file not found for waveform generation")
+
+    target_bins = max(64, min(16000, int(bins or 4000)))
+    duration, has_audio = probe_media_info(source_path)
+
+    if not has_audio or duration <= 0:
+        return {
+            "peaks": [],
+            "bins": 0,
+            "duration": round(float(duration or 0.0), 2),
+            "has_audio": False,
+            "cached": False,
+        }
+
+    stat_res = os.stat(source_path)
+    cache_key = hashlib.md5(
+        f"{source_path}_{stat_res.st_mtime}_{stat_res.st_size}_{target_bins}".encode("utf-8")
+    ).hexdigest()
+    cache_file = os.path.join(WAVEFORMS_DIR, f"{cache_key}.json")
+
+    if os.path.isfile(cache_file) and os.path.getsize(cache_file) > 10:
+        try:
+            with open(cache_file, "r", encoding="utf-8") as cf:
+                cached_data = json.load(cf)
+            if isinstance(cached_data, dict) and isinstance(cached_data.get("peaks"), list):
+                return {
+                    "peaks": cached_data["peaks"],
+                    "bins": len(cached_data["peaks"]),
+                    "duration": cached_data.get("duration", round(duration, 2)),
+                    "has_audio": bool(cached_data.get("has_audio", len(cached_data["peaks"]) > 0)),
+                    "cached": True,
+                }
+        except Exception:
+            pass
+
+    import numpy as np
+
+    sample_rate = 8000
+    expected_samples = max(1, int(round(duration * sample_rate)))
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe, "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-i", source_path,
+        "-vn",
+        "-ac", "1",
+        "-ar", str(sample_rate),
+        "-f", "s16le",
+        "-"
+    ]
+
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+    )
+
+    sum_sq = np.zeros(target_bins, dtype=np.float64)
+    counts = np.zeros(target_bins, dtype=np.int64)
+    total_samples_read = 0
+    leftover = b""
+
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            if leftover:
+                chunk = leftover + chunk
+                leftover = b""
+            rem = len(chunk) & 1
+            if rem:
+                leftover = chunk[-1:]
+                chunk = chunk[:-1]
+            if not chunk:
+                continue
+
+            samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float64) / 32768.0
+            n_samp = samples.shape[0]
+            if n_samp == 0:
+                continue
+
+            indices = ((np.arange(total_samples_read, total_samples_read + n_samp, dtype=np.int64) * target_bins) // expected_samples)
+            np.clip(indices, 0, target_bins - 1, out=indices)
+            np.add.at(sum_sq, indices, samples * samples)
+            np.add.at(counts, indices, 1)
+            total_samples_read += n_samp
+
+        proc.wait(timeout=30)
+    except Exception as wf_err:
+        _kill_proc_tree(proc)
+        log_msg("WARN", f"Waveform extraction failed for '{os.path.basename(source_path)}': {wf_err}")
+        return {
+            "peaks": [],
+            "bins": 0,
+            "duration": round(duration, 2),
+            "has_audio": False,
+            "cached": False,
+        }
+    finally:
+        if proc.stdout:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+    if total_samples_read == 0:
+        return {
+            "peaks": [],
+            "bins": 0,
+            "duration": round(duration, 2),
+            "has_audio": False,
+            "cached": False,
+        }
+
+    rms = np.zeros(target_bins, dtype=np.float64)
+    valid_mask = counts > 0
+    rms[valid_mask] = np.sqrt(sum_sq[valid_mask] / counts[valid_mask])
+    max_val = float(np.max(rms)) if rms.size > 0 else 0.0
+    if max_val > 1e-6:
+        norm = rms / max_val
+    else:
+        norm = rms
+
+    peaks = [round(float(v), 4) for v in norm]
+    payload = {
+        "peaks": peaks,
+        "bins": len(peaks),
+        "duration": round(duration, 2),
+        "has_audio": True,
+        "cached": False,
+    }
+
+    tmp_cache = f"{cache_file}.{uuid.uuid4().hex[:6]}.tmp"
+    try:
+        with open(tmp_cache, "w", encoding="utf-8") as cf:
+            json.dump(payload, cf, separators=(",", ":"))
+        os.replace(tmp_cache, cache_file)
+    except Exception:
+        if os.path.exists(tmp_cache):
+            try:
+                os.remove(tmp_cache)
+            except Exception:
+                pass
+
+    return payload
 
 
 @app.post("/api/media/check-status")
@@ -1027,7 +1215,7 @@ def prune_storage_endpoint():
 # ---------------------------------------------------------------------------
 
 @app.get("/api/projects")
-def list_projects_endpoint():
+def list_projects_endpoint(include_segments: bool = False):
     projects = []
     if os.path.exists(PROJECTS_DIR):
         for fname in os.listdir(PROJECTS_DIR):
@@ -1038,6 +1226,16 @@ def list_projects_endpoint():
                         data = json.load(f)
                         if data.get("is_linked") and data.get("linked_path"):
                             data["media_online"] = os.path.isfile(data["linked_path"])
+                        segs = data.get("segments")
+                        if isinstance(segs, list):
+                            if "linesCount" not in data or data.get("linesCount") is None:
+                                data["linesCount"] = len(segs)
+                            if "wordsCount" not in data or data.get("wordsCount") is None:
+                                data["wordsCount"] = sum(len(s.get("words") or []) for s in segs if isinstance(s, dict))
+                            if not data.get("captionSnippet") and segs and isinstance(segs[0], dict):
+                                data["captionSnippet"] = segs[0].get("text") or ""
+                        if not include_segments:
+                            data.pop("segments", None)
                         projects.append(data)
                 except Exception:
                     pass
@@ -1060,7 +1258,7 @@ def save_project_endpoint(project_data: Dict[str, Any]):
     tmp_path = f"{fpath}.{uuid.uuid4().hex[:6]}.tmp"
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(project_data, f, indent=2)
+            json.dump(project_data, f, separators=(",", ":"))
         os.replace(tmp_path, fpath)
     finally:
         if os.path.exists(tmp_path):
@@ -1124,6 +1322,290 @@ def transcribe_saved_endpoint(req: TranscribeSavedRequest):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _do_transcribe_task(
+    job_id: str,
+    source_path: str,
+    video_filename: str,
+    model_name: str,
+    language: Optional[str],
+    max_words_per_segment: int,
+    remove_punctuation: bool,
+    stop_event: threading.Event,
+):
+    def on_proc(proc: Optional[subprocess.Popen]):
+        with _JOBS_LOCK:
+            if proc is None:
+                ACTIVE_TRANSCRIBE_PROCS.pop(job_id, None)
+            else:
+                ACTIVE_TRANSCRIBE_PROCS[job_id] = proc
+
+    def on_progress(p_data: Dict[str, Any]):
+        if stop_event.is_set():
+            return
+        with _JOBS_LOCK:
+            job = TRANSCRIBE_JOBS.get(job_id)
+            if not job or job.get("status") in ("cancelled", "cancelling"):
+                return
+            stage = p_data.get("stage", job.get("stage", "transcribing"))
+            job["stage"] = stage
+            job["status"] = "done" if stage == "done" else stage
+            if "stage_label" in p_data:
+                job["stage_label"] = p_data["stage_label"]
+            if "model_name" in p_data and p_data["model_name"]:
+                job["model_name"] = p_data["model_name"]
+            if "device" in p_data and p_data["device"]:
+                job["device"] = p_data["device"]
+            if "compute_type" in p_data and p_data["compute_type"]:
+                job["compute_type"] = p_data["compute_type"]
+            if "percent" in p_data and p_data["percent"] is not None:
+                job["percent"] = float(p_data["percent"])
+            if "extract_percent" in p_data and p_data["extract_percent"] is not None:
+                job["extract_percent"] = int(p_data["extract_percent"])
+            if "processed_seconds" in p_data and p_data["processed_seconds"] is not None:
+                job["processed_seconds"] = float(p_data["processed_seconds"])
+            if "total_duration" in p_data and p_data["total_duration"] is not None:
+                job["total_duration"] = float(p_data["total_duration"])
+            if "elapsed_seconds" in p_data and p_data["elapsed_seconds"] is not None:
+                job["elapsed_seconds"] = float(p_data["elapsed_seconds"])
+            if "eta_seconds" in p_data:
+                job["eta_seconds"] = p_data["eta_seconds"]
+            if "realtime_speed" in p_data:
+                job["realtime_speed"] = p_data["realtime_speed"]
+            if "language" in p_data and p_data["language"]:
+                job["language"] = p_data["language"]
+            if "language_probability" in p_data and p_data["language_probability"] is not None:
+                job["language_probability"] = float(p_data["language_probability"])
+            if "segment_count" in p_data and p_data["segment_count"] is not None:
+                job["segment_count"] = int(p_data["segment_count"])
+            if "word_count" in p_data and p_data["word_count"] is not None:
+                job["word_count"] = int(p_data["word_count"])
+
+            if p_data.get("reset_lines"):
+                job["_lines"] = []
+                job["latest_seq"] = 0
+                job["_reset_gen"] = job.get("_reset_gen", 0) + 1
+
+            new_line = p_data.get("new_line")
+            if isinstance(new_line, dict) and new_line.get("text"):
+                lines = job["_lines"]
+                lines.append(new_line)
+                if len(lines) > 500:
+                    del lines[:-500]
+                job["latest_seq"] = int(new_line.get("seq", job["latest_seq"] + 1))
+
+    try:
+        result = transcribe_media(
+            file_path=source_path,
+            model_name=model_name,
+            language=language,
+            max_words_per_segment=max_words_per_segment,
+            remove_punctuation=remove_punctuation,
+            progress_callback=on_progress,
+            stop_event=stop_event,
+            on_proc_ready=on_proc,
+        )
+        with _JOBS_LOCK:
+            job = TRANSCRIBE_JOBS.get(job_id)
+            if job and not stop_event.is_set() and job.get("status") not in ("cancelled", "cancelling"):
+                job["status"] = "done"
+                job["stage"] = "done"
+                job["stage_label"] = f"Complete ({len(result.get('segments') or [])} caption blocks)"
+                job["percent"] = 100.0
+                job["extract_percent"] = 100
+                job["processed_seconds"] = result.get("duration", job.get("total_duration", 0.0))
+                job["total_duration"] = result.get("duration", job.get("total_duration", 0.0))
+                job["elapsed_seconds"] = result.get("elapsed_seconds", job.get("elapsed_seconds", 0.0))
+                job["eta_seconds"] = 0.0
+                job["language"] = result.get("language", job.get("language"))
+                job["language_probability"] = result.get("language_probability", job.get("language_probability"))
+                job["word_count"] = result.get("total_words", job.get("word_count", 0))
+                job["result"] = {
+                    "video_filename": video_filename,
+                    "language": result["language"],
+                    "language_probability": result["language_probability"],
+                    "duration": result["duration"],
+                    "total_words": result["total_words"],
+                    "segments": result["segments"],
+                    "elapsed_seconds": result["elapsed_seconds"],
+                }
+    except TranscriptionCancelledError:
+        with _JOBS_LOCK:
+            job = TRANSCRIBE_JOBS.get(job_id)
+            if job:
+                job["status"] = "cancelled"
+                job["stage"] = "cancelled"
+                job["stage_label"] = "Cancelled by user"
+                job["error"] = "Cancelled by user"
+    except Exception as e:
+        with _JOBS_LOCK:
+            job = TRANSCRIBE_JOBS.get(job_id)
+            if job and not stop_event.is_set():
+                job["status"] = "error"
+                job["stage"] = "error"
+                job["stage_label"] = f"Error: {str(e)}"
+                job["error"] = str(e)
+        log_msg("ERROR", f"Async transcription job {job_id} failed: {e}")
+    finally:
+        with _JOBS_LOCK:
+            ACTIVE_TRANSCRIBE_EVENTS.pop(job_id, None)
+            ACTIVE_TRANSCRIBE_PROCS.pop(job_id, None)
+
+
+@app.post("/api/transcribe-start")
+def transcribe_start_endpoint(req: TranscribeSavedRequest):
+    source_path = resolve_media_path(req.video_filename, req.linked_path)
+    if not source_path:
+        log_msg("TRANSCRIBE", f"File not found: video_filename='{req.video_filename}', linked_path='{req.linked_path}'")
+        raise HTTPException(status_code=404, detail="Video file not found")
+
+    _prune_old_jobs()
+    job_id = f"tr_{uuid.uuid4().hex[:10]}"
+    model_name = req.model_name or "base"
+    probed_dur, _ = probe_media_info(source_path)
+    stop_event = threading.Event()
+    now_mono = time.monotonic()
+
+    with _JOBS_LOCK:
+        ACTIVE_TRANSCRIBE_EVENTS[job_id] = stop_event
+        TRANSCRIBE_JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "stage": "queued",
+            "stage_label": "Initializing transcription pipeline...",
+            "model_name": model_name,
+            "device": None,
+            "compute_type": None,
+            "percent": 0.0,
+            "extract_percent": 0,
+            "processed_seconds": 0.0,
+            "total_duration": round(probed_dur, 2),
+            "elapsed_seconds": 0.0,
+            "eta_seconds": None,
+            "realtime_speed": None,
+            "language": req.language if (req.language and req.language != "auto") else None,
+            "language_probability": None,
+            "segment_count": 0,
+            "word_count": 0,
+            "latest_seq": 0,
+            "_lines": [],
+            "_reset_gen": 0,
+            "_started_mono": now_mono,
+            "error": None,
+            "result": None,
+        }
+
+    worker = threading.Thread(
+        target=_do_transcribe_task,
+        args=(
+            job_id,
+            source_path,
+            req.video_filename or os.path.basename(source_path),
+            model_name,
+            req.language if (req.language and req.language != "auto") else None,
+            max(1, int(req.max_words_per_segment or 3)),
+            bool(req.remove_punctuation),
+            stop_event,
+        ),
+        daemon=True,
+    )
+    worker.start()
+
+    return {
+        "status": "queued",
+        "job_id": job_id,
+        "model_name": model_name,
+        "duration": round(probed_dur, 2),
+    }
+
+
+@app.get("/api/transcribe-progress/{job_id}")
+def get_transcribe_progress_endpoint(job_id: str, since_seq: int = 0):
+    with _JOBS_LOCK:
+        job = TRANSCRIBE_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Transcription job not found")
+
+        lines = job.get("_lines") or []
+        new_lines = [ln for ln in lines if int(ln.get("seq", 0)) > since_seq]
+        status = job.get("status", "queued")
+        elapsed = job.get("elapsed_seconds", 0.0)
+        if status in _ACTIVE_JOB_STATES and job.get("_started_mono"):
+            elapsed = round(max(elapsed, time.monotonic() - job["_started_mono"]), 1)
+
+        return {
+            "job_id": job["job_id"],
+            "status": status,
+            "stage": job.get("stage", status),
+            "stage_label": job.get("stage_label", ""),
+            "model_name": job.get("model_name", "base"),
+            "device": job.get("device"),
+            "compute_type": job.get("compute_type"),
+            "percent": job.get("percent", 0.0),
+            "extract_percent": job.get("extract_percent", 0),
+            "processed_seconds": job.get("processed_seconds", 0.0),
+            "total_duration": job.get("total_duration", 0.0),
+            "elapsed_seconds": elapsed,
+            "eta_seconds": job.get("eta_seconds"),
+            "realtime_speed": job.get("realtime_speed"),
+            "language": job.get("language"),
+            "language_probability": job.get("language_probability"),
+            "segment_count": job.get("segment_count", 0),
+            "word_count": job.get("word_count", 0),
+            "latest_seq": job.get("latest_seq", 0),
+            "reset_gen": job.get("_reset_gen", 0),
+            "new_lines": new_lines,
+            "error": job.get("error"),
+        }
+
+
+@app.get("/api/transcribe-result/{job_id}")
+def get_transcribe_result_endpoint(job_id: str):
+    with _JOBS_LOCK:
+        job = TRANSCRIBE_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Transcription job not found")
+        status = job.get("status")
+        if status == "cancelled" or status == "cancelling":
+            raise HTTPException(status_code=410, detail="Transcription job was cancelled")
+        if status == "error":
+            raise HTTPException(status_code=500, detail=job.get("error") or "Transcription failed")
+        if status != "done" or job.get("result") is None:
+            raise HTTPException(status_code=409, detail=f"Transcription job is not complete yet (status: {status})")
+        return job["result"]
+
+
+@app.post("/api/transcribe-cancel/{job_id}")
+def cancel_transcribe_endpoint(job_id: str):
+    proc_to_kill = None
+    with _JOBS_LOCK:
+        job = TRANSCRIBE_JOBS.get(job_id)
+        if not job:
+            return {"status": "cancelled", "job_id": job_id}
+
+        stop_event = ACTIVE_TRANSCRIBE_EVENTS.get(job_id)
+        if stop_event:
+            stop_event.set()
+
+        prev_status = job.get("status")
+        if prev_status in _ACTIVE_JOB_STATES:
+            job["status"] = "cancelling"
+            job["stage"] = "cancelling"
+            job["stage_label"] = "Cancelling transcription..."
+        elif prev_status not in ("done", "error"):
+            job["status"] = "cancelled"
+            job["stage"] = "cancelled"
+            job["stage_label"] = "Cancelled by user"
+            job["error"] = "Cancelled by user"
+
+        proc_to_kill = ACTIVE_TRANSCRIBE_PROCS.pop(job_id, None)
+
+    if proc_to_kill:
+        _kill_proc_tree(proc_to_kill)
+
+    log_msg("TRANSCRIBE", f"Transcription job {job_id} cancel requested by user")
+    return {"status": "cancelling", "job_id": job_id}
 
 @app.post("/api/transcribe")
 def transcribe_endpoint(

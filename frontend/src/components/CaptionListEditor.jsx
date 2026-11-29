@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import { 
   Play, 
   Trash2, 
@@ -17,31 +17,35 @@ import {
   Search,
   Zap,
   Smile,
-  Flame,
-  Star,
-  Wand2,
   Filter,
   Download
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
-import { formatTimecode, findActiveSegmentId } from '../engine/animator';
+import { formatTimecode, findActiveSegmentId, findActiveWordId } from '../engine/animator';
 import { isPowerKeyword } from '../engine/emphasisEngine';
 import { FullEmojiPicker } from './FullEmojiPicker';
+import { TranscriptionProgressPanel } from './TranscriptionProgressPanel';
 import { getAppleEmojiUrl } from '../engine/appleEmojiHelper';
 import { downloadSubtitleFile } from '../engine/subtitleExporter';
 
-const BACKEND_URL = 'http://127.0.0.1:8000';
+const ESTIMATED_CARD_HEIGHT = 96;
+const CARD_GAP = 6;
+const VIRTUAL_OVERSCAN = 6;
 
 const ExpandedWordBadges = React.memo(({
   seg,
+  isSegActive,
   style,
   seekTo,
   splitSegmentAtWord,
   setActiveEmojiPicker,
   toggleWordEmphasis
 }) => {
-  const currentTime = useEditorStore((s) => s.currentTime);
+  // Subscribe ONLY to active word ID when this segment is actively playing (never raw 60fps currentTime)
+  const activeWordId = useEditorStore((s) => (
+    isSegActive ? findActiveWordId(seg.words, s.currentTime) : null
+  ));
   const wordCount = seg.words?.length || 0;
 
   return (
@@ -57,7 +61,7 @@ const ExpandedWordBadges = React.memo(({
       position: 'relative'
     }}>
       {(seg.words || []).map((w, wIdx) => {
-        const isWordActive = currentTime >= w.start && currentTime <= w.end;
+        const isWordActive = isSegActive && activeWordId === (w.id ?? wIdx);
         const isEmphasized = (style?.autoEmphasisEnabled !== false) && (w.isEmphasized !== undefined ? Boolean(w.isEmphasized) : isPowerKeyword(w.word));
 
         return (
@@ -135,7 +139,7 @@ const ExpandedWordBadges = React.memo(({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    splitSegmentAtWord(seg.id, w.id);
+                    splitSegmentAtWord(seg.id, wIdx);
                   }}
                   style={{
                     background: 'none',
@@ -186,6 +190,360 @@ const ExpandedWordBadges = React.memo(({
   );
 });
 
+const CaptionCard = React.memo(({
+  seg,
+  isLastSegment,
+  isCurrentlyPlaying,
+  isSelected,
+  isEditing,
+  draftText,
+  isWordsExpanded,
+  style,
+  onSelect,
+  onSeek,
+  onStartEdit,
+  onDraftChange,
+  onSaveEdit,
+  onCancelEdit,
+  onMergeNext,
+  onDuplicate,
+  onSplitAtPlayhead,
+  onSplitAtWord,
+  onDelete,
+  onToggleWordsExpanded,
+  onOpenEmojiPicker,
+  onToggleWordEmphasis
+}) => {
+  return (
+    <div
+      onClick={() => onSelect(seg.id)}
+      style={{
+        borderRadius: 'var(--radius-md)',
+        padding: '8px 10px',
+        border: isSelected 
+          ? '1px solid var(--accent-primary)' 
+          : isCurrentlyPlaying 
+          ? '1px solid var(--accent-primary)' 
+          : '1px solid var(--border-subtle)',
+        backgroundColor: isSelected 
+          ? 'var(--accent-blue-subtle)' 
+          : isCurrentlyPlaying 
+          ? 'var(--accent-blue-subtle)' 
+          : 'var(--bg-surface)',
+        boxShadow: isSelected ? '0 1px 4px var(--accent-blue-subtle)' : 'none',
+        transition: 'background var(--transition-fast), border-color var(--transition-fast)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '5px',
+        cursor: 'pointer'
+      }}
+    >
+      {/* Line Card Header */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+          {/* Timecode & Seek Trigger */}
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onSeek(seg.start);
+            }}
+            style={{
+              background: 'var(--bg-canvas)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: '4px',
+              padding: '2px 5px',
+              color: isCurrentlyPlaying ? 'var(--accent-bright-blue)' : 'var(--text-secondary)',
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              fontSize: '10px',
+              fontFamily: 'SF Mono, Menlo, monospace',
+              fontWeight: '500'
+            }}
+            title="Jump playhead to start"
+          >
+            <Play size={8} fill={isCurrentlyPlaying ? 'currentColor' : 'none'} />
+            {formatTimecode(seg.start)} ➔ {formatTimecode(seg.end)}
+          </button>
+
+          {/* Segment Emoji Sticker Badge */}
+          {seg.emoji && (
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '2px',
+                padding: '1px 4px',
+                borderRadius: '4px',
+                background: 'var(--bg-active)',
+                border: '1px solid var(--border-subtle)',
+                fontSize: '11px',
+                lineHeight: 1
+              }}
+              title={`Viral Sticker: ${seg.emoji}`}
+            >
+              <img
+                src={getAppleEmojiUrl(seg.emoji)}
+                alt={seg.emoji}
+                style={{ width: '12px', height: '12px', objectFit: 'contain' }}
+                onError={(evt) => {
+                  evt.currentTarget.style.display = 'none';
+                  if (evt.currentTarget.nextSibling) evt.currentTarget.nextSibling.style.display = 'inline';
+                }}
+              />
+              <span style={{ display: 'none' }}>{seg.emoji}</span>
+            </span>
+          )}
+        </div>
+
+        {/* Actions Row */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
+          {/* Merge with Next */}
+          {!isLastSegment && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onMergeNext(seg.id);
+              }}
+              className="btn-ghost"
+              style={{ padding: '2px 4px', height: '18px' }}
+              title="Merge with next line"
+            >
+              <Combine size={10} />
+            </button>
+          )}
+
+          {/* Duplicate Line */}
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onDuplicate(seg.id);
+            }}
+            className="btn-ghost"
+            style={{ padding: '2px 4px', height: '18px' }}
+            title="Duplicate line"
+          >
+            <Copy size={10} />
+          </button>
+
+          {/* Split Line at Playhead */}
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onSplitAtPlayhead(seg.id);
+            }}
+            className="btn-ghost"
+            style={{ padding: '2px 4px', height: '18px' }}
+            title="Split line at playhead"
+          >
+            <Scissors size={10} />
+          </button>
+
+          {/* Delete Line */}
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onDelete(seg.id);
+            }}
+            className="btn-ghost"
+            style={{ padding: '2px 4px', height: '18px', color: 'var(--system-error)' }}
+            title="Delete line"
+          >
+            <Trash2 size={10} />
+          </button>
+        </div>
+      </div>
+
+      {/* Main Line Text */}
+      {isEditing ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '2px' }}>
+          <textarea
+            value={draftText}
+            autoFocus
+            rows={2}
+            onChange={(e) => onDraftChange(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                onSaveEdit(seg.id);
+              } else if (e.key === 'Escape') {
+                onCancelEdit();
+              }
+            }}
+            style={{
+              width: '100%',
+              background: 'var(--bg-canvas)',
+              border: '1px solid var(--accent-primary)',
+              color: 'var(--text-primary)',
+              fontSize: '12px',
+              fontFamily: 'inherit',
+              fontWeight: '500',
+              padding: '6px 8px',
+              borderRadius: 'var(--radius-sm)',
+              resize: 'vertical',
+              outline: 'none'
+            }}
+            placeholder="Type caption line text..."
+          />
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span style={{ fontSize: '9px', color: 'var(--text-tertiary)' }}>
+              Ctrl+Enter to save
+            </span>
+
+            <div style={{ display: 'flex', gap: '4px' }}>
+              <button
+                onClick={onCancelEdit}
+                className="btn-ghost"
+                style={{ padding: '2px 6px', fontSize: '10px' }}
+              >
+                Cancel
+              </button>
+
+              <button
+                onClick={() => onSaveEdit(seg.id)}
+                className="btn-primary"
+                style={{ padding: '2px 8px', fontSize: '10px' }}
+              >
+                <Check size={10} /> Save
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div
+          onClick={() => onStartEdit(seg)}
+          style={{
+            padding: '4px 6px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--bg-canvas)',
+            border: '1px solid var(--border-subtle)',
+            color: 'var(--text-primary)',
+            fontSize: '12px',
+            fontWeight: '500',
+            lineHeight: '1.4',
+            cursor: 'text',
+            minHeight: '24px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between'
+          }}
+          title="Click to edit text"
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '3px', alignItems: 'center' }}>
+            {seg.words && seg.words.length > 0 ? (
+              seg.words.map((w, wIdx) => {
+                const isEmph = (style?.autoEmphasisEnabled !== false) && Boolean(w.isEmphasized);
+                return (
+                  <span
+                    key={w.id || wIdx}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '2px',
+                      color: isEmph ? (style?.emphasisColor || 'var(--text-primary)') : 'var(--text-primary)',
+                      fontWeight: isEmph ? '700' : '500',
+                      backgroundColor: isEmph ? 'var(--accent-subtle)' : 'transparent',
+                      padding: isEmph ? '0 3px' : '0',
+                      borderRadius: '3px'
+                    }}
+                  >
+                    <span>{w.word || w.text}</span>
+                    {style?.autoEmojiEnabled !== false && w.emoji && (
+                      <img
+                        src={getAppleEmojiUrl(w.emoji)}
+                        alt={w.emoji}
+                        style={{ width: '11px', height: '11px', objectFit: 'contain', verticalAlign: 'middle' }}
+                        onError={(evt) => {
+                          evt.currentTarget.style.display = 'none';
+                          if (evt.currentTarget.nextSibling) evt.currentTarget.nextSibling.style.display = 'inline';
+                        }}
+                      />
+                    )}
+                    {style?.autoEmojiEnabled !== false && w.emoji && <span style={{ display: 'none', fontSize: '9px' }}>{w.emoji}</span>}
+                  </span>
+                );
+              })
+            ) : (
+              <span>{seg.text}</span>
+            )}
+          </div>
+          <Edit3 size={10} style={{ opacity: 0.35, flexShrink: 0, marginLeft: '4px' }} />
+        </div>
+      )}
+
+      {/* Expandable Words Sub-Section */}
+      <div>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleWordsExpanded(seg.id);
+          }}
+          className="btn-ghost"
+          style={{
+            padding: '1px 3px',
+            fontSize: '9px',
+            fontWeight: '500',
+            color: 'var(--text-tertiary)'
+          }}
+        >
+          {isWordsExpanded ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+          <span>Words ({seg.words?.length || 0})</span>
+        </button>
+
+        {isWordsExpanded && (
+          <ExpandedWordBadges
+            seg={seg}
+            isSegActive={isCurrentlyPlaying}
+            style={style}
+            seekTo={onSeek}
+            splitSegmentAtWord={onSplitAtWord}
+            setActiveEmojiPicker={onOpenEmojiPicker}
+            toggleWordEmphasis={onToggleWordEmphasis}
+          />
+        )}
+      </div>
+    </div>
+  );
+});
+
+const VirtualCaptionRow = React.memo(({ itemKey, offsetTop, onMeasure, children }) => {
+  const rowRef = useRef(null);
+
+  useEffect(() => {
+    const el = rowRef.current;
+    if (!el) return;
+
+    const report = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      if (h > 0) {
+        onMeasure(itemKey, h, offsetTop);
+      }
+    };
+
+    report();
+    const observer = new ResizeObserver(report);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [itemKey, offsetTop, onMeasure]);
+
+  return (
+    <div
+      ref={rowRef}
+      style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        right: 0,
+        transform: `translateY(${offsetTop}px)`
+      }}
+    >
+      {children}
+    </div>
+  );
+});
+
 export const CaptionListEditor = () => {
   const {
     segments,
@@ -200,14 +558,11 @@ export const CaptionListEditor = () => {
     splitSegmentAtWord,
     setSegments,
     isTranscribing,
-    setIsTranscribing,
     videoFile,
     videoFilename,
     style,
     pushHistoryState,
     selectedModel,
-    ensureModelDownloaded,
-    backendAvailable,
     triggerVideoPicker,
     setTranscribeModalOpen,
     clearAllSegments,
@@ -232,14 +587,11 @@ export const CaptionListEditor = () => {
     splitSegmentAtWord: s.splitSegmentAtWord,
     setSegments: s.setSegments,
     isTranscribing: s.isTranscribing,
-    setIsTranscribing: s.setIsTranscribing,
     videoFile: s.videoFile,
     videoFilename: s.videoFilename,
     style: s.style,
     pushHistoryState: s.pushHistoryState,
     selectedModel: s.selectedModel,
-    ensureModelDownloaded: s.ensureModelDownloaded,
-    backendAvailable: s.backendAvailable,
     triggerVideoPicker: s.triggerVideoPicker,
     setTranscribeModalOpen: s.setTranscribeModalOpen,
     clearAllSegments: s.clearAllSegments,
@@ -256,31 +608,116 @@ export const CaptionListEditor = () => {
 
   const [editingSegmentId, setEditingSegmentId] = useState(null);
   const [draftText, setDraftText] = useState('');
-  const [expandedWordSegmentIds, setExpandedWordSegmentIds] = useState(new Set());
+  const [expandedWordSegmentIds, setExpandedWordSegmentIds] = useState(() => new Set());
   const [searchFilter, setSearchFilter] = useState('');
   const [showClearConfirm, setShowClearConfirm] = useState(false);
-  const [activeEmojiPicker, setActiveEmojiPicker] = useState(null); // { segId, wordId }
+  const [activeEmojiPicker, setActiveEmojiPicker] = useState(null); // { segId, wordId, currentEmoji }
 
-  const handleStartEdit = (seg) => {
+  // Virtualized scroll container state
+  const scrollContainerRef = useRef(null);
+  const heightsMapRef = useRef(new Map());
+  const measureRafRef = useRef(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(500);
+  const [rowHeights, setRowHeights] = useState(() => new Map());
+
+  // Measure scroll viewport height & listen to passive scroll (RAF-throttled)
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    const resizeObs = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.contentRect.height > 0) {
+          setViewportHeight(Math.round(entry.contentRect.height));
+        }
+      }
+    });
+    resizeObs.observe(el);
+
+    let scrollRafId = null;
+    const onScroll = () => {
+      if (scrollRafId !== null) return;
+      scrollRafId = requestAnimationFrame(() => {
+        scrollRafId = null;
+        if (scrollContainerRef.current) {
+          setScrollTop(scrollContainerRef.current.scrollTop);
+        }
+      });
+    };
+
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      resizeObs.disconnect();
+      el.removeEventListener('scroll', onScroll);
+      if (scrollRafId !== null) cancelAnimationFrame(scrollRafId);
+      if (measureRafRef.current !== null) {
+        cancelAnimationFrame(measureRafRef.current);
+        measureRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // Reset scroll to top when search filter changes
+  useEffect(() => {
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+      setScrollTop(0);
+    }
+  }, [searchFilter]);
+
+  const handleRowMeasure = useCallback((itemKey, nextHeight, rowOffsetTop) => {
+    const prevHeight = heightsMapRef.current.get(itemKey);
+    const baseline = prevHeight ?? ESTIMATED_CARD_HEIGHT;
+    if (Math.abs(baseline - nextHeight) <= 1) return;
+
+    const delta = nextHeight - baseline;
+    heightsMapRef.current.set(itemKey, nextHeight);
+
+    // Prevent visual scroll jump if a row completely above the viewport changed height
+    const container = scrollContainerRef.current;
+    if (container && rowOffsetTop + baseline < container.scrollTop) {
+      container.scrollTop = Math.max(0, container.scrollTop + delta);
+    }
+
+    if (measureRafRef.current === null) {
+      measureRafRef.current = requestAnimationFrame(() => {
+        measureRafRef.current = null;
+        setRowHeights(new Map(heightsMapRef.current));
+      });
+    }
+  }, []);
+
+  const draftTextRef = useRef('');
+
+  const handleStartEdit = useCallback((seg) => {
     setEditingSegmentId(seg.id);
+    draftTextRef.current = seg.text;
     setDraftText(seg.text);
     setSelectedSegmentId(seg.id);
-  };
+  }, [setSelectedSegmentId]);
 
-  const handleSaveEdit = (segmentId) => {
-    if (draftText.trim()) {
-      pushHistoryState();
-      updateSegmentText(segmentId, draftText.trim());
+  const handleDraftChange = useCallback((val) => {
+    draftTextRef.current = val;
+    setDraftText(val);
+  }, []);
+
+  const handleSaveEdit = useCallback((segmentId) => {
+    const trimmed = draftTextRef.current.trim();
+    if (trimmed) {
+      // updateSegmentText already calls pushHistoryState() internally
+      updateSegmentText(segmentId, trimmed);
     }
     setEditingSegmentId(null);
-  };
+  }, [updateSegmentText]);
 
-  const handleCancelEdit = () => {
+  const handleCancelEdit = useCallback(() => {
     setEditingSegmentId(null);
+    draftTextRef.current = '';
     setDraftText('');
-  };
+  }, []);
 
-  const toggleWordsExpanded = (segmentId) => {
+  const toggleWordsExpanded = useCallback((segmentId) => {
     setExpandedWordSegmentIds((prev) => {
       const next = new Set(prev);
       if (next.has(segmentId)) {
@@ -290,9 +727,9 @@ export const CaptionListEditor = () => {
       }
       return next;
     });
-  };
+  }, []);
 
-  const handleAddNewSegment = () => {
+  const handleAddNewSegment = useCallback(() => {
     pushHistoryState();
     const newStart = Math.round(Math.max(0, useEditorStore.getState().currentTime) * 100) / 100;
     const newEnd = Math.round((newStart + 1.5) * 100) / 100;
@@ -307,19 +744,23 @@ export const CaptionListEditor = () => {
         { id: `w-${Math.random().toString(36).substring(2, 7)}`, word: 'LINE', start: newStart + 1.0, end: newEnd, confidence: 1.0 }
       ]
     };
-    setSegments([...segments, newSeg].sort((a, b) => a.start - b.start));
+    setSegments([...useEditorStore.getState().segments, newSeg].sort((a, b) => a.start - b.start));
     setSelectedSegmentId(newSeg.id);
-  };
+  }, [pushHistoryState, setSegments, setSelectedSegmentId]);
 
-  const handleTranscribeCurrent = () => {
+  const handleTranscribeCurrent = useCallback(() => {
     if (!videoFile && !videoFilename) {
       triggerVideoPicker();
       return;
     }
     setTranscribeModalOpen(true);
-  };
+  }, [videoFile, videoFilename, triggerVideoPicker, setTranscribeModalOpen]);
 
-  const handleClearAll = () => {
+  const handleExpandTranscribeModal = useCallback(() => {
+    setTranscribeModalOpen(true);
+  }, [setTranscribeModalOpen]);
+
+  const handleClearAll = useCallback(() => {
     if (showClearConfirm) {
       clearAllSegments();
       setShowClearConfirm(false);
@@ -329,11 +770,87 @@ export const CaptionListEditor = () => {
         setShowClearConfirm(false);
       }, 4000);
     }
-  };
+  }, [showClearConfirm, clearAllSegments]);
 
-  const filteredSegments = segments.filter((seg) => 
-    !searchFilter || seg.text.toLowerCase().includes(searchFilter.toLowerCase())
+  const filteredSegments = useMemo(() => {
+    const q = searchFilter.trim().toLowerCase();
+    if (!q) return segments;
+    return segments.filter((seg) => (seg.text || '').toLowerCase().includes(q));
+  }, [segments, searchFilter]);
+
+  const activeCleanupCount = useMemo(
+    () => (cleanupRules || []).filter((r) => r.enabled).length,
+    [cleanupRules]
   );
+
+  // Prefix-sum vertical layout offsets for variable-height virtualization
+  const virtualMetrics = useMemo(() => {
+    const count = filteredSegments.length;
+    const offsets = new Float64Array(count + 1);
+    let running = 0;
+    for (let i = 0; i < count; i++) {
+      offsets[i] = running;
+      const key = filteredSegments[i].id || `idx-${i}`;
+      const h = rowHeights.get(key) ?? ESTIMATED_CARD_HEIGHT;
+      running += h + CARD_GAP;
+    }
+    offsets[count] = running;
+    const totalHeight = count > 0 ? Math.max(0, running - CARD_GAP) : 0;
+    return { offsets, totalHeight, count };
+  }, [filteredSegments, rowHeights]);
+
+  // Binary search visible window [startIdx, endIdx]
+  const visibleSlice = useMemo(() => {
+    const { offsets, count } = virtualMetrics;
+    if (count === 0) return { startIdx: 0, endIdx: -1 };
+
+    // First index with bottom (offsets[i+1]) >= scrollTop
+    let lo = 0;
+    let hi = count - 1;
+    let firstVis = count;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid + 1] >= scrollTop) {
+        firstVis = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+
+    const viewBottom = scrollTop + Math.max(200, viewportHeight);
+    lo = Math.min(firstVis, count - 1);
+    hi = count - 1;
+    let lastVis = lo;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid] <= viewBottom) {
+        lastVis = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    const startIdx = Math.max(0, firstVis - VIRTUAL_OVERSCAN);
+    const endIdx = Math.min(count - 1, lastVis + VIRTUAL_OVERSCAN);
+    return { startIdx, endIdx };
+  }, [virtualMetrics, scrollTop, viewportHeight]);
+
+  const visibleItems = useMemo(() => {
+    const items = [];
+    for (let i = visibleSlice.startIdx; i <= visibleSlice.endIdx; i++) {
+      const seg = filteredSegments[i];
+      if (!seg) continue;
+      items.push({
+        seg,
+        index: i,
+        key: seg.id || `idx-${i}`,
+        offsetTop: virtualMetrics.offsets[i]
+      });
+    }
+    return items;
+  }, [filteredSegments, visibleSlice, virtualMetrics.offsets]);
 
   return (
     <aside className="studio-panel" style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden' }}>
@@ -476,7 +993,7 @@ export const CaptionListEditor = () => {
             title="Manage saved auto-replace & word-removal cleanup rules"
           >
             <Filter size={10} />
-            <span>Cleanup Rules{(cleanupRules || []).filter((r) => r.enabled).length > 0 ? ` (${(cleanupRules || []).filter((r) => r.enabled).length})` : ''}</span>
+            <span>Cleanup Rules{activeCleanupCount > 0 ? ` (${activeCleanupCount})` : ''}</span>
           </button>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
@@ -528,8 +1045,32 @@ export const CaptionListEditor = () => {
         </div>
       </div>
 
-      {/* Caption Cards List */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: '8px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+      {/* Live Compact Transcription Progress Banner (sticky above empty state or caption list) */}
+      {isTranscribing && (
+        <div style={{
+          padding: '8px 8px 0 8px',
+          flexShrink: 0,
+          position: 'sticky',
+          top: 0,
+          zIndex: 10
+        }}>
+          <TranscriptionProgressPanel
+            variant="compact"
+            onExpand={handleExpandTranscribeModal}
+          />
+        </div>
+      )}
+
+      {/* Virtualized Caption Cards List */}
+      <div
+        ref={scrollContainerRef}
+        style={{
+          flex: 1,
+          overflowY: 'auto',
+          padding: '8px',
+          position: 'relative'
+        }}
+      >
         {segments.length === 0 ? (
           <div style={{
             margin: '16px 4px',
@@ -598,310 +1139,64 @@ export const CaptionListEditor = () => {
               )}
             </button>
           </div>
+        ) : filteredSegments.length === 0 ? (
+          <div style={{
+            margin: '16px 4px',
+            padding: '18px 12px',
+            borderRadius: 'var(--radius-md)',
+            background: 'var(--bg-surface)',
+            border: '1px solid var(--border-subtle)',
+            textAlign: 'center',
+            fontSize: '11.5px',
+            color: 'var(--text-tertiary)'
+          }}>
+            No caption lines match "{searchFilter}".
+          </div>
         ) : (
-          filteredSegments.map((seg, sIdx) => {
-            const isCurrentlyPlaying = activeSegmentId === seg.id;
-            const isSelected = selectedSegmentId === seg.id;
-            const isEditing = editingSegmentId === seg.id;
-            const isWordsExpanded = expandedWordSegmentIds.has(seg.id);
-
-            return (
-              <div
-                key={seg.id || sIdx}
-                onClick={() => setSelectedSegmentId(seg.id)}
-                style={{
-                  borderRadius: 'var(--radius-md)',
-                  padding: '8px 10px',
-                  border: isSelected 
-                    ? '1px solid var(--accent-primary)' 
-                    : isCurrentlyPlaying 
-                    ? '1px solid var(--accent-primary)' 
-                    : '1px solid var(--border-subtle)',
-                  backgroundColor: isSelected 
-                    ? 'var(--accent-blue-subtle)' 
-                    : isCurrentlyPlaying 
-                    ? 'var(--accent-blue-subtle)' 
-                    : 'var(--bg-surface)',
-                  boxShadow: isSelected ? '0 1px 4px var(--accent-blue-subtle)' : 'none',
-                  transition: 'background var(--transition-fast), border-color var(--transition-fast)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '5px',
-                  cursor: 'pointer'
-                }}
-              >
-                {/* Line Card Header */}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
-                    {/* Timecode & Seek Trigger */}
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        seekTo(seg.start);
-                      }}
-                      style={{
-                        background: 'var(--bg-canvas)',
-                        border: '1px solid var(--border-subtle)',
-                        borderRadius: '4px',
-                        padding: '2px 5px',
-                        color: isCurrentlyPlaying ? 'var(--accent-bright-blue)' : 'var(--text-secondary)',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '4px',
-                        fontSize: '10px',
-                        fontFamily: 'SF Mono, Menlo, monospace',
-                        fontWeight: '500'
-                      }}
-                      title="Jump playhead to start"
-                    >
-                      <Play size={8} fill={isCurrentlyPlaying ? 'currentColor' : 'none'} />
-                      {formatTimecode(seg.start)} ➔ {formatTimecode(seg.end)}
-                    </button>
-
-                    {/* Segment Emoji Sticker Badge */}
-                    {seg.emoji && (
-                      <span
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '2px',
-                          padding: '1px 4px',
-                          borderRadius: '4px',
-                          background: 'var(--bg-active)',
-                          border: '1px solid var(--border-subtle)',
-                          fontSize: '11px',
-                          lineHeight: 1
-                        }}
-                        title={`Viral Sticker: ${seg.emoji}`}
-                      >
-                        <img
-                          src={getAppleEmojiUrl(seg.emoji)}
-                          alt={seg.emoji}
-                          style={{ width: '12px', height: '12px', objectFit: 'contain' }}
-                          onError={(evt) => {
-                            evt.currentTarget.style.display = 'none';
-                            if (evt.currentTarget.nextSibling) evt.currentTarget.nextSibling.style.display = 'inline';
-                          }}
-                        />
-                        <span style={{ display: 'none' }}>{seg.emoji}</span>
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Actions Row */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
-                    {/* Merge with Next */}
-                    {sIdx < segments.length - 1 && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          pushHistoryState();
-                          mergeSegmentWithNext(seg.id);
-                        }}
-                        className="btn-ghost"
-                        style={{ padding: '2px 4px', height: '18px' }}
-                        title="Merge with next line"
-                      >
-                        <Combine size={10} />
-                      </button>
-                    )}
-
-                    {/* Duplicate Line */}
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        pushHistoryState();
-                        duplicateSegment(seg.id);
-                      }}
-                      className="btn-ghost"
-                      style={{ padding: '2px 4px', height: '18px' }}
-                      title="Duplicate line"
-                    >
-                      <Copy size={10} />
-                    </button>
-
-                    {/* Split Line at Playhead */}
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        pushHistoryState();
-                        splitSegmentAtPlayhead(seg.id);
-                      }}
-                      className="btn-ghost"
-                      style={{ padding: '2px 4px', height: '18px' }}
-                      title="Split line at playhead"
-                    >
-                      <Scissors size={10} />
-                    </button>
-
-                    {/* Delete Line */}
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        pushHistoryState();
-                        deleteSegment(seg.id);
-                      }}
-                      className="btn-ghost"
-                      style={{ padding: '2px 4px', height: '18px', color: 'var(--system-error)' }}
-                      title="Delete line"
-                    >
-                      <Trash2 size={10} />
-                    </button>
-                  </div>
-                </div>
-
-                {/* Main Line Text */}
-                {isEditing ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '2px' }}>
-                    <textarea
-                      value={draftText}
-                      autoFocus
-                      rows={2}
-                      onChange={(e) => setDraftText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                          handleSaveEdit(seg.id);
-                        } else if (e.key === 'Escape') {
-                          handleCancelEdit();
-                        }
-                      }}
-                      style={{
-                        width: '100%',
-                        background: 'var(--bg-canvas)',
-                        border: '1px solid var(--accent-primary)',
-                        color: 'var(--text-primary)',
-                        fontSize: '12px',
-                        fontFamily: 'inherit',
-                        fontWeight: '500',
-                        padding: '6px 8px',
-                        borderRadius: 'var(--radius-sm)',
-                        resize: 'vertical',
-                        outline: 'none'
-                      }}
-                      placeholder="Type caption line text..."
-                    />
-
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: '9px', color: 'var(--text-tertiary)' }}>
-                        Ctrl+Enter to save
-                      </span>
-
-                      <div style={{ display: 'flex', gap: '4px' }}>
-                        <button
-                          onClick={handleCancelEdit}
-                          className="btn-ghost"
-                          style={{ padding: '2px 6px', fontSize: '10px' }}
-                        >
-                          Cancel
-                        </button>
-
-                        <button
-                          onClick={() => handleSaveEdit(seg.id)}
-                          className="btn-primary"
-                          style={{ padding: '2px 8px', fontSize: '10px' }}
-                        >
-                          <Check size={10} /> Save
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div
-                    onClick={() => handleStartEdit(seg)}
-                    style={{
-                      padding: '4px 6px',
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'var(--bg-canvas)',
-                      border: '1px solid var(--border-subtle)',
-                      color: 'var(--text-primary)',
-                      fontSize: '12px',
-                      fontWeight: '500',
-                      lineHeight: '1.4',
-                      cursor: 'text',
-                      minHeight: '24px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between'
-                    }}
-                    title="Click to edit text"
-                  >
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '3px', alignItems: 'center' }}>
-                      {seg.words && seg.words.length > 0 ? (
-                        seg.words.map((w, wIdx) => {
-                          const isEmph = (style?.autoEmphasisEnabled !== false) && Boolean(w.isEmphasized);
-                          return (
-                            <span
-                              key={w.id || wIdx}
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '2px',
-                                color: isEmph ? (style?.emphasisColor || 'var(--text-primary)') : 'var(--text-primary)',
-                                fontWeight: isEmph ? '700' : '500',
-                                backgroundColor: isEmph ? 'var(--accent-subtle)' : 'transparent',
-                                padding: isEmph ? '0 3px' : '0',
-                                borderRadius: '3px'
-                              }}
-                            >
-                              <span>{w.word || w.text}</span>
-                              {style?.autoEmojiEnabled !== false && w.emoji && (
-                                <img
-                                  src={getAppleEmojiUrl(w.emoji)}
-                                  alt={w.emoji}
-                                  style={{ width: '11px', height: '11px', objectFit: 'contain', verticalAlign: 'middle' }}
-                                  onError={(evt) => {
-                                    evt.currentTarget.style.display = 'none';
-                                    if (evt.currentTarget.nextSibling) evt.currentTarget.nextSibling.style.display = 'inline';
-                                  }}
-                                />
-                              )}
-                              {style?.autoEmojiEnabled !== false && w.emoji && <span style={{ display: 'none', fontSize: '9px' }}>{w.emoji}</span>}
-                            </span>
-                          );
-                        })
-                      ) : (
-                        <span>{seg.text}</span>
-                      )}
-                    </div>
-                    <Edit3 size={10} style={{ opacity: 0.35, flexShrink: 0, marginLeft: '4px' }} />
-                  </div>
-                )}
-
-                {/* Expandable Words Sub-Section */}
-                <div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      toggleWordsExpanded(seg.id);
-                    }}
-                    className="btn-ghost"
-                    style={{
-                      padding: '1px 3px',
-                      fontSize: '9px',
-                      fontWeight: '500',
-                      color: 'var(--text-tertiary)'
-                    }}
-                  >
-                    {isWordsExpanded ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
-                    <span>Words ({seg.words?.length || 0})</span>
-                  </button>
-
-                  {isWordsExpanded && (
-                    <ExpandedWordBadges
-                      seg={seg}
-                      style={style}
-                      seekTo={seekTo}
-                      splitSegmentAtWord={splitSegmentAtWord}
-                      setActiveEmojiPicker={setActiveEmojiPicker}
-                      toggleWordEmphasis={toggleWordEmphasis}
-                    />
-                  )}
-                </div>
-              </div>
-            );
-          })
+          <div
+            style={{
+              position: 'relative',
+              width: '100%',
+              height: `${virtualMetrics.totalHeight}px`
+            }}
+          >
+            {visibleItems.map(({ seg, index, key, offsetTop }) => {
+              const isEditing = editingSegmentId === seg.id;
+              return (
+                <VirtualCaptionRow
+                  key={key}
+                  itemKey={key}
+                  offsetTop={offsetTop}
+                  onMeasure={handleRowMeasure}
+                >
+                  <CaptionCard
+                    seg={seg}
+                    isLastSegment={index >= filteredSegments.length - 1}
+                    isCurrentlyPlaying={activeSegmentId === seg.id}
+                    isSelected={selectedSegmentId === seg.id}
+                    isEditing={isEditing}
+                    draftText={isEditing ? draftText : ''}
+                    isWordsExpanded={expandedWordSegmentIds.has(seg.id)}
+                    style={style}
+                    onSelect={setSelectedSegmentId}
+                    onSeek={seekTo}
+                    onStartEdit={handleStartEdit}
+                    onDraftChange={handleDraftChange}
+                    onSaveEdit={handleSaveEdit}
+                    onCancelEdit={handleCancelEdit}
+                    onMergeNext={mergeSegmentWithNext}
+                    onDuplicate={duplicateSegment}
+                    onSplitAtPlayhead={splitSegmentAtPlayhead}
+                    onSplitAtWord={splitSegmentAtWord}
+                    onDelete={deleteSegment}
+                    onToggleWordsExpanded={toggleWordsExpanded}
+                    onOpenEmojiPicker={setActiveEmojiPicker}
+                    onToggleWordEmphasis={toggleWordEmphasis}
+                  />
+                </VirtualCaptionRow>
+              );
+            })}
+          </div>
         )}
       </div>
 

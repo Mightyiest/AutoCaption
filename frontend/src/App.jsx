@@ -17,7 +17,9 @@ import { HelpModal } from './components/HelpModal';
 import { KeywordLibraryModal } from './components/KeywordLibraryModal';
 import { VocalExtractorModal } from './components/VocalExtractorModal';
 import { VideoUpscaleModal } from './components/VideoUpscaleModal';
-import { useEditorStore } from './store/useEditorStore';
+import { TabLockOverlay } from './components/TabLockOverlay';
+import { useEditorStore, parseEditorHashProjectId } from './store/useEditorStore';
+import { createTabInstanceLock } from './engine/tabInstanceLock';
 import { useGlobalShortcuts } from './engine/useGlobalShortcuts';
 import { browseLocalFile } from './engine/mediaLinker';
 import './App.css';
@@ -48,7 +50,12 @@ export function App() {
     isHelpModalOpen,
     isKeywordLibraryModalOpen,
     isVocalExtractorOpen,
-    isUpscaleModalOpen
+    isUpscaleModalOpen,
+    tabInstanceStatus,
+    tabLockReason,
+    tabLockOwnerMeta,
+    activeProjectTitle,
+    isTranscribing
   } = useEditorStore(useShallow((state) => ({
     currentView: state.currentView,
     setCurrentView: state.setCurrentView,
@@ -70,29 +77,124 @@ export function App() {
     isHelpModalOpen: state.isHelpModalOpen,
     isKeywordLibraryModalOpen: state.isKeywordLibraryModalOpen,
     isVocalExtractorOpen: state.isVocalExtractorOpen,
-    isUpscaleModalOpen: state.isUpscaleModalOpen
+    isUpscaleModalOpen: state.isUpscaleModalOpen,
+    tabInstanceStatus: state.tabInstanceStatus,
+    tabLockReason: state.tabLockReason,
+    tabLockOwnerMeta: state.tabLockOwnerMeta,
+    activeProjectTitle: state.activeProjectTitle,
+    isTranscribing: state.isTranscribing
   })));
   const fileInputRef = React.useRef(null);
+  const tabLockRef = React.useRef(null);
   const [timelineHeight, setTimelineHeight] = React.useState(212);
   const [isResizingTimeline, setIsResizingTimeline] = React.useState(false);
 
-  // Sync route with URL hash (#projects vs #editor)
+  // Single-Instance Tab Lock lifecycle (BroadcastChannel + localStorage heartbeat)
   useEffect(() => {
-    fetchProjectsList();
+    const lock = createTabInstanceLock({
+      getMeta: () => {
+        const st = useEditorStore.getState();
+        let activeJobLabel = null;
+        if (st.isTranscribing) activeJobLabel = 'AI Transcription';
+        else if (st.isExportModalOpen) activeJobLabel = 'Video Export';
+        else if (st.isBatchModalOpen) activeJobLabel = 'Batch Studio';
+        else if (st.isUpscaleModalOpen) activeJobLabel = 'AI Video Upscale';
+        else if (st.isVocalExtractorOpen) activeJobLabel = 'Vocal Extractor';
+        return {
+          activeProjectId: st.activeProjectId,
+          activeProjectTitle: st.activeProjectTitle,
+          currentView: st.currentView,
+          hasActiveJob: Boolean(activeJobLabel),
+          activeJobLabel
+        };
+      },
+      onActive: ({ tookOver }) => {
+        useEditorStore.getState().resumeFromTabLock({ tookOver });
+      },
+      onLocked: (reason, ownerMeta) => {
+        useEditorStore.getState().suspendForTabLock({ reason, ownerMeta });
+      },
+      onBeforeYield: async ({ reason }) => {
+        await useEditorStore.getState().suspendForTabLock({ reason });
+      },
+      onOwnerMetaUpdate: (ownerMeta) => {
+        useEditorStore.getState().setTabInstanceState({ tabLockOwnerMeta: ownerMeta });
+      }
+    });
+    tabLockRef.current = lock;
+    lock.start();
+    return () => {
+      lock.stop();
+      if (tabLockRef.current === lock) {
+        tabLockRef.current = null;
+      }
+    };
+  }, []);
+
+  // Keep active tab metadata synced in heartbeat lock for other tabs' lock overlay
+  useEffect(() => {
+    if (tabInstanceStatus === 'active') {
+      tabLockRef.current?.updateMeta();
+    }
+  }, [
+    tabInstanceStatus,
+    currentView,
+    activeProjectTitle,
+    isTranscribing,
+    isExportModalOpen,
+    isBatchModalOpen,
+    isUpscaleModalOpen,
+    isVocalExtractorOpen
+  ]);
+
+  // Sync route with URL hash (#projects vs #editor/<projectId>) when active instance
+  useEffect(() => {
+    if (tabInstanceStatus !== 'active') return;
 
     const handleHash = () => {
-      const hash = window.location.hash.toLowerCase();
-      if (hash === '#editor') {
-        setCurrentView('editor');
+      const store = useEditorStore.getState();
+      const rawHash = window.location.hash;
+      const hashLower = rawHash.toLowerCase();
+      const explicitProjectId = parseEditorHashProjectId(rawHash);
+
+      if (explicitProjectId) {
+        if (store.activeProjectId !== explicitProjectId) {
+          store.loadProject(explicitProjectId);
+        } else if (store.currentView !== 'editor') {
+          setCurrentView('editor');
+        }
+      } else if (hashLower === '#editor') {
+        if (store.activeProjectId) {
+          const targetHash = `#editor/${encodeURIComponent(store.activeProjectId)}`;
+          if (window.history && typeof window.history.replaceState === 'function') {
+            window.history.replaceState(null, '', targetHash);
+          }
+          if (store.currentView !== 'editor') {
+            setCurrentView('editor');
+          }
+        } else {
+          // Bare #editor with no active project must never auto-open another project
+          if (window.history && typeof window.history.replaceState === 'function') {
+            window.history.replaceState(null, '', '#projects');
+          } else {
+            window.location.hash = 'projects';
+          }
+          setCurrentView('hub');
+        }
       } else {
-        setCurrentView('hub');
+        // Navigating to #projects (including via Browser Back) closes any open project cleanly
+        if (store.activeProjectId) {
+          store.closeProject({ saveBeforeClose: true });
+        } else if (store.currentView !== 'hub') {
+          setCurrentView('hub');
+        }
       }
     };
 
     handleHash();
     window.addEventListener('hashchange', handleHash);
     return () => window.removeEventListener('hashchange', handleHash);
-  }, [fetchProjectsList, setCurrentView]);
+  }, [tabInstanceStatus, setCurrentView]);
 
   useEffect(() => {
     registerVideoPickerTrigger(async () => {
@@ -123,6 +225,7 @@ export function App() {
   }, [registerVideoPickerTrigger]);
 
   useEffect(() => {
+    if (tabInstanceStatus !== 'active') return;
     // Check backend health and fetch model cache status
     fetch(`${BACKEND_URL}/api/health`)
       .then((res) => {
@@ -131,6 +234,7 @@ export function App() {
           fetchModelsStatus();
           fetchCustomPresets();
           fetchCleanupRules();
+          fetchProjectsList();
         } else {
           setBackendAvailable(false);
         }
@@ -138,7 +242,7 @@ export function App() {
       .catch(() => {
         setBackendAvailable(false);
       });
-  }, [setBackendAvailable, fetchModelsStatus, fetchCustomPresets, fetchCleanupRules]);
+  }, [tabInstanceStatus, setBackendAvailable, fetchModelsStatus, fetchCustomPresets, fetchCleanupRules, fetchProjectsList]);
 
   // Draggable timeline height resize handler
   const handleTimelineResizeStart = (e) => {
@@ -170,9 +274,16 @@ export function App() {
     return (
       <div className="app-container" style={{ overflow: 'hidden', height: '100vh', display: 'flex', flexDirection: 'column' }}>
         <ProjectsHub />
-        <BatchExportModal />
-        <SettingsModal />
-        <HelpModal />
+        {isBatchModalOpen && <BatchExportModal />}
+        {isSettingsModalOpen && <SettingsModal />}
+        {isHelpModalOpen && <HelpModal />}
+        {tabInstanceStatus === 'locked' && (
+          <TabLockOverlay
+            reason={tabLockReason}
+            ownerMeta={tabLockOwnerMeta}
+            onTakeover={() => tabLockRef.current?.takeover()}
+          />
+        )}
       </div>
     );
   }
@@ -326,6 +437,14 @@ export function App() {
           )}
           <span>{studioToast.message}</span>
         </div>
+      )}
+      {/* Single-Instance Tab Lock Blocking Overlay */}
+      {tabInstanceStatus === 'locked' && (
+        <TabLockOverlay
+          reason={tabLockReason}
+          ownerMeta={tabLockOwnerMeta}
+          onTakeover={() => tabLockRef.current?.takeover()}
+        />
       )}
     </div>
   );

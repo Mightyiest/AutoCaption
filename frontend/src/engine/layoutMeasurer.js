@@ -58,11 +58,7 @@ export async function ensureFontLoaded(style = {}, containerHeight = null) {
   }
 }
 
-/**
- * Measures the exact word-wrapping lines and per-word bounding box coordinates
- * relative to the outer caption container center.
- */
-export function measureSegmentLines(words, style = {}, previewWidth = 360, containerHeight = null) {
+function computeSegmentMeasurementParams(style = {}, previewWidth = 360, containerHeight = null) {
   const resolvedHeight = Number(containerHeight) > 0 ? Number(containerHeight) : (previewWidth * (16 / 9));
   const scale = resolvedHeight / 1920;
   const containerWidthPercent = Math.max(40, Math.min(100, Number(style.containerWidthPercent ?? 90)));
@@ -76,88 +72,79 @@ export function measureSegmentLines(words, style = {}, previewWidth = 360, conta
   const fontWeightVal = String(style.fontWeight || '900');
   const fontStyleVal = style.fontStyle === 'italic' ? 'italic' : 'normal';
   const textAlignVal = style.textAlign || 'center';
-
-  if (!words || words.length === 0) {
-    return {
-      lines: [[]],
-      lineOffsets: [0],
-      lineHeight: 0,
-      wordBoxes: [],
-      outerRect: { width: boxWidthPx, height: 40 }
-    };
-  }
-
-  const host = getOrCreateHost();
-
-  if (!host) {
-    return {
-      lines: [words.map((_, i) => i)],
-      lineOffsets: [0],
-      lineHeight: scaledFontSize * lineHeightVal,
-      wordBoxes: words.map((_, i) => ({
-        index: i,
-        line: 0,
-        center_x: 0,
-        center_y: 0,
-        width: 50,
-        height: scaledFontSize * lineHeightVal
-      })),
-      outerRect: { width: boxWidthPx, height: 40 }
-    };
-  }
-
-  // 1. Replicate outer caption box (with padding & box-sizing)
-  const outer = document.createElement('div');
-  outer.style.width = `${Math.floor(boxWidthPx)}px`;
-  outer.style.maxWidth = `${Math.floor(boxWidthPx)}px`;
-  outer.style.boxSizing = 'border-box';
-  outer.style.textAlign = textAlignVal;
-  outer.style.padding = (padX > 0 || padY > 0) ? `${padY}px ${padX}px` : '0px';
-
-  // 2. Replicate inner text container
-  const inner = document.createElement('div');
-  inner.style.width = '100%';
-  inner.style.fontFamily = style.fontFamily || 'Montserrat';
-  inner.style.fontSize = `${scaledFontSize.toFixed(2)}px`;
-  inner.style.fontWeight = fontWeightVal;
-  inner.style.fontStyle = fontStyleVal;
-  inner.style.lineHeight = String(lineHeightVal);
-  inner.style.textTransform = style.textTransform || 'uppercase';
-  inner.style.letterSpacing = `${letterSpacingVal}px`;
-  inner.style.textAlign = textAlignVal;
-  inner.style.whiteSpace = 'normal';
-  inner.style.boxSizing = 'border-box';
-
   const strokeWidth = Number(style.strokeWidth ?? 0) * scale;
   const strokeColor = style.strokeColor || '#000000';
+  return {
+    resolvedHeight,
+    scale,
+    containerWidthPercent,
+    boxWidthPx,
+    scaledFontSize,
+    padX,
+    padY,
+    wordMarginPx,
+    letterSpacingVal,
+    lineHeightVal,
+    fontWeightVal,
+    fontStyleVal,
+    textAlignVal,
+    strokeWidth,
+    strokeColor,
+    fontFamily: style.fontFamily || 'Montserrat',
+    textTransform: style.textTransform || 'uppercase',
+    rawFontSize: style.fontSize || 34
+  };
+}
+
+function buildSegmentMeasureDom(words, params) {
+  const outer = document.createElement('div');
+  outer.style.width = `${Math.floor(params.boxWidthPx)}px`;
+  outer.style.maxWidth = `${Math.floor(params.boxWidthPx)}px`;
+  outer.style.boxSizing = 'border-box';
+  outer.style.textAlign = params.textAlignVal;
+  outer.style.padding = (params.padX > 0 || params.padY > 0) ? `${params.padY}px ${params.padX}px` : '0px';
+
+  const inner = document.createElement('div');
+  inner.style.width = '100%';
+  inner.style.fontFamily = params.fontFamily;
+  inner.style.fontSize = `${params.scaledFontSize.toFixed(2)}px`;
+  inner.style.fontWeight = params.fontWeightVal;
+  inner.style.fontStyle = params.fontStyleVal;
+  inner.style.lineHeight = String(params.lineHeightVal);
+  inner.style.textTransform = params.textTransform;
+  inner.style.letterSpacing = `${params.letterSpacingVal}px`;
+  inner.style.textAlign = params.textAlignVal;
+  inner.style.whiteSpace = 'normal';
+  inner.style.boxSizing = 'border-box';
 
   const spans = words.map((w, idx) => {
     const span = document.createElement('span');
     span.textContent = (w.word || '').trim();
     span.dataset.idx = idx;
     span.style.display = 'inline-block';
-    span.style.margin = `0 ${wordMarginPx}px`;
-    span.style.letterSpacing = `${letterSpacingVal}px`;
-    span.style.fontStyle = fontStyleVal;
-    span.style.fontWeight = fontWeightVal;
+    span.style.margin = `0 ${params.wordMarginPx}px`;
+    span.style.letterSpacing = `${params.letterSpacingVal}px`;
+    span.style.fontStyle = params.fontStyleVal;
+    span.style.fontWeight = params.fontWeightVal;
     span.style.boxSizing = 'border-box';
     span.style.paintOrder = 'stroke fill';
     span.style.transformOrigin = 'center center';
-    if (strokeWidth > 0) {
-      span.style.webkitTextStroke = `${strokeWidth}px ${strokeColor}`;
+    if (params.strokeWidth > 0) {
+      span.style.webkitTextStroke = `${params.strokeWidth}px ${params.strokeColor}`;
     }
     inner.appendChild(span);
     return span;
   });
 
   outer.appendChild(inner);
-  host.appendChild(outer);
+  return { outer, spans };
+}
 
+function readSegmentMeasureDom(outer, spans, words, params) {
   const outerRect = outer.getBoundingClientRect();
   const outerCenterX = outerRect.left + outerRect.width / 2.0;
   const outerCenterY = outerRect.top + outerRect.height / 2.0;
 
-  // Group spans into lines using spanRect.top with 2.5px tolerance
   const lineTolerance = 2.5;
   const linesGroup = [];
 
@@ -165,13 +152,7 @@ export function measureSegmentLines(words, style = {}, previewWidth = 360, conta
     const rect = span.getBoundingClientRect();
     const centerX = rect.left + rect.width / 2.0 - outerCenterX;
     const centerY = rect.top + rect.height / 2.0 - outerCenterY;
-
-    return {
-      index: idx,
-      rect,
-      centerX,
-      centerY
-    };
+    return { index: idx, rect, centerX, centerY };
   });
 
   spanInfos.forEach((info) => {
@@ -179,18 +160,13 @@ export function measureSegmentLines(words, style = {}, previewWidth = 360, conta
       (l) => Math.abs(l.top - info.rect.top) <= lineTolerance
     );
     if (!matchedLine) {
-      matchedLine = {
-        top: info.rect.top,
-        indices: [],
-        infos: []
-      };
+      matchedLine = { top: info.rect.top, indices: [], infos: [] };
       linesGroup.push(matchedLine);
     }
     matchedLine.indices.push(info.index);
     matchedLine.infos.push(info);
   });
 
-  // Sort lines top-to-bottom
   linesGroup.sort((a, b) => a.top - b.top);
 
   const lines = linesGroup.map((l) => l.indices);
@@ -214,7 +190,6 @@ export function measureSegmentLines(words, style = {}, previewWidth = 360, conta
     });
   });
 
-  // Sort word boxes by word index
   wordBoxes.sort((a, b) => a.index - b.index);
 
   const avgLineHeight = linesGroup.length > 0
@@ -222,9 +197,7 @@ export function measureSegmentLines(words, style = {}, previewWidth = 360, conta
         const lHeight = l.infos.reduce((s, inf) => s + inf.rect.height, 0) / l.infos.length;
         return sum + lHeight;
       }, 0) / linesGroup.length
-    : (style.fontSize || 34) * lineHeightVal;
-
-  host.removeChild(outer);
+    : params.rawFontSize * params.lineHeightVal;
 
   return {
     lines: lines.length > 0 ? lines : [words.map((_, i) => i)],
@@ -239,38 +212,149 @@ export function measureSegmentLines(words, style = {}, previewWidth = 360, conta
 }
 
 /**
- * Measures layout for all segments in batch.
- * Attaches measured_lines, measured_line_offsets, and measured_word_boxes.
+ * Measures the exact word-wrapping lines and per-word bounding box coordinates
+ * relative to the outer caption container center.
+ */
+export function measureSegmentLines(words, style = {}, previewWidth = 360, containerHeight = null) {
+  const params = computeSegmentMeasurementParams(style, previewWidth, containerHeight);
+
+  if (!words || words.length === 0) {
+    return {
+      lines: [[]],
+      lineOffsets: [0],
+      lineHeight: 0,
+      wordBoxes: [],
+      outerRect: { width: params.boxWidthPx, height: 40 }
+    };
+  }
+
+  const host = getOrCreateHost();
+
+  if (!host) {
+    return {
+      lines: [words.map((_, i) => i)],
+      lineOffsets: [0],
+      lineHeight: params.scaledFontSize * params.lineHeightVal,
+      wordBoxes: words.map((_, i) => ({
+        index: i,
+        line: 0,
+        center_x: 0,
+        center_y: 0,
+        width: 50,
+        height: params.scaledFontSize * params.lineHeightVal
+      })),
+      outerRect: { width: params.boxWidthPx, height: 40 }
+    };
+  }
+
+  const { outer, spans } = buildSegmentMeasureDom(words, params);
+  host.appendChild(outer);
+  const measured = readSegmentMeasureDom(outer, spans, words, params);
+  host.removeChild(outer);
+  return measured;
+}
+
+/**
+ * Measures layout for all segments in chunked batches (100 segments/chunk:
+ * single DocumentFragment write -> batch getBoundingClientRect read -> yield)
+ * to eliminate forced synchronous layout thrashing on 1,000-3,000+ segment videos.
  */
 export async function measureAllSegmentsLayout(segments, style, previewWidth, previewHeight) {
   await ensureFontLoaded(style, previewHeight);
 
-  const containerWidthPercent = Math.max(40, Math.min(100, Number(style.containerWidthPercent ?? 90)));
-  const boxWidthPx = previewWidth * (containerWidthPercent / 100.0);
+  const list = Array.isArray(segments) ? segments : [];
+  const params = computeSegmentMeasurementParams(style, previewWidth, previewHeight);
+  const host = getOrCreateHost();
+  const CHUNK_SIZE = 100;
+
   let totalOuterHeight = 0;
+  const measuredSegments = new Array(list.length);
 
-  const measuredSegments = (segments || []).map((seg) => {
-    const words = seg.words || [];
-    const { lines, lineOffsets, lineHeight, wordBoxes, outerRect } = measureSegmentLines(words, style, previewWidth, previewHeight);
-    totalOuterHeight = Math.max(totalOuterHeight, outerRect.height);
+  if (!host) {
+    for (let i = 0; i < list.length; i++) {
+      const seg = list[i];
+      const words = seg.words || [];
+      const { lines, lineOffsets, lineHeight, wordBoxes, outerRect } = measureSegmentLines(words, style, previewWidth, previewHeight);
+      totalOuterHeight = Math.max(totalOuterHeight, outerRect.height);
+      measuredSegments[i] = {
+        ...seg,
+        measured_lines: lines,
+        measured_line_offsets: lineOffsets,
+        measured_line_height: lineHeight,
+        measured_word_boxes: wordBoxes
+      };
+    }
+  } else {
+    for (let offset = 0; offset < list.length; offset += CHUNK_SIZE) {
+      const end = Math.min(list.length, offset + CHUNK_SIZE);
+      const fragment = document.createDocumentFragment();
+      const pendingNodes = [];
 
-    return {
-      ...seg,
-      measured_lines: lines,
-      measured_line_offsets: lineOffsets,
-      measured_line_height: lineHeight,
-      measured_word_boxes: wordBoxes
-    };
-  });
+      // 1. Batch write phase
+      for (let i = offset; i < end; i++) {
+        const seg = list[i];
+        const words = seg.words || [];
+        if (words.length === 0) {
+          totalOuterHeight = Math.max(totalOuterHeight, 40);
+          measuredSegments[i] = {
+            ...seg,
+            measured_lines: [[]],
+            measured_line_offsets: [0],
+            measured_line_height: 0,
+            measured_word_boxes: []
+          };
+          continue;
+        }
+        const { outer, spans } = buildSegmentMeasureDom(words, params);
+        fragment.appendChild(outer);
+        pendingNodes.push({ index: i, seg, words, outer, spans });
+      }
+
+      if (pendingNodes.length > 0) {
+        host.appendChild(fragment);
+
+        // 2. Batch read phase (single layout calculation for entire chunk)
+        for (let k = 0; k < pendingNodes.length; k++) {
+          const item = pendingNodes[k];
+          const { lines, lineOffsets, lineHeight, wordBoxes, outerRect } = readSegmentMeasureDom(
+            item.outer,
+            item.spans,
+            item.words,
+            params
+          );
+          totalOuterHeight = Math.max(totalOuterHeight, outerRect.height);
+          measuredSegments[item.index] = {
+            ...item.seg,
+            measured_lines: lines,
+            measured_line_offsets: lineOffsets,
+            measured_line_height: lineHeight,
+            measured_word_boxes: wordBoxes
+          };
+        }
+
+        // 3. Clean up chunk DOM nodes
+        for (let k = 0; k < pendingNodes.length; k++) {
+          if (pendingNodes[k].outer.parentNode === host) {
+            host.removeChild(pendingNodes[k].outer);
+          }
+        }
+      }
+
+      // 4. Yield to main thread between chunks so UI remains responsive
+      if (end < list.length) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+  }
 
   const previewMetrics = {
     version: 2,
     container_width: previewWidth,
     container_height: previewHeight,
-    caption_outer_width: Math.round(boxWidthPx * 100) / 100,
+    caption_outer_width: Math.round(params.boxWidthPx * 100) / 100,
     caption_outer_height: Math.round(totalOuterHeight * 100) / 100,
     background_padding: Number(style.backgroundPadding ?? 0),
-    box_width: boxWidthPx,
+    box_width: params.boxWidthPx,
     font_size: style.fontSize,
     stroke_width: Number(style.strokeWidth ?? 0),
     shadow_blur: Number(style.shadowBlur ?? 0),

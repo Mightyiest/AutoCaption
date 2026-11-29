@@ -26,6 +26,9 @@ export function useGlobalShortcuts() {
 
       const store = useEditorStore.getState();
 
+      // Disable all keyboard shortcuts when this tab is locked by another active instance
+      if (store.tabInstanceStatus !== 'active') return;
+
       // Escape always blurs active element or closes open modals
       if (e.key === 'Escape') {
         if (isAnyInput) {

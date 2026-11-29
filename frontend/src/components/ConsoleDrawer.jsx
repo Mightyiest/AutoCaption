@@ -23,12 +23,14 @@ export const ConsoleDrawer = () => {
   const [copied, setCopied] = useState(false);
   const logContainerRef = useRef(null);
 
-  const { isTranscribing, transcribeProgress } = useEditorStore(useShallow((s) => ({
+  const { isTranscribing, transcribeProgress, tabInstanceStatus } = useEditorStore(useShallow((s) => ({
     isTranscribing: s.isTranscribing,
-    transcribeProgress: s.transcribeProgress
+    transcribeProgress: s.transcribeProgress,
+    tabInstanceStatus: s.tabInstanceStatus
   })));
 
   useEffect(() => {
+    if (tabInstanceStatus !== 'active') return;
     let isMounted = true;
     const pollInterval = isOpen || isTranscribing ? 1000 : 5000;
 
@@ -54,7 +56,7 @@ export const ConsoleDrawer = () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [isOpen, isTranscribing]);
+  }, [isOpen, isTranscribing, tabInstanceStatus]);
 
   useEffect(() => {
     if (logContainerRef.current) {

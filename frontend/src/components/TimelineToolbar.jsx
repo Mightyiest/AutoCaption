@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef, useEffect } from 'react';
 import { 
   Layers, 
   Trash2, 
@@ -18,8 +18,30 @@ import { formatTimecode } from '../engine/animator';
 import { useEditorStore } from '../store/useEditorStore';
 
 const TimecodeBadge = React.memo(({ propCurrentTime, totalDuration }) => {
-  const storeCurrentTime = useEditorStore((s) => s.currentTime);
-  const currentTime = propCurrentTime !== undefined ? propCurrentTime : storeCurrentTime;
+  const currentSpanRef = useRef(null);
+
+  useEffect(() => {
+    const syncText = (t) => {
+      if (currentSpanRef.current) {
+        currentSpanRef.current.textContent = formatTimecode(t);
+      }
+    };
+    if (propCurrentTime !== undefined) {
+      syncText(propCurrentTime);
+      return;
+    }
+    syncText(useEditorStore.getState().currentTime);
+    return useEditorStore.subscribe((next, prev) => {
+      if (next.currentTime !== prev.currentTime) {
+        syncText(next.currentTime);
+      }
+    });
+  }, [propCurrentTime]);
+
+  const initialTime = propCurrentTime !== undefined
+    ? propCurrentTime
+    : useEditorStore.getState().currentTime;
+
   return (
     <div style={{
       display: 'flex',
@@ -31,8 +53,8 @@ const TimecodeBadge = React.memo(({ propCurrentTime, totalDuration }) => {
       border: '1px solid var(--border-subtle)',
       fontFamily: 'SF Mono, Menlo, monospace'
     }}>
-      <span style={{ color: 'var(--accent-primary)', fontWeight: '700', fontSize: '11px' }}>
-        {formatTimecode(currentTime)}
+      <span ref={currentSpanRef} style={{ color: 'var(--accent-primary)', fontWeight: '700', fontSize: '11px' }}>
+        {formatTimecode(initialTime)}
       </span>
       <span style={{ color: 'var(--text-tertiary)', fontSize: '10px' }}>/</span>
       <span style={{ color: 'var(--text-secondary)', fontWeight: '600', fontSize: '11px' }}>
@@ -42,7 +64,7 @@ const TimecodeBadge = React.memo(({ propCurrentTime, totalDuration }) => {
   );
 });
 
-export const TimelineToolbar = ({
+export const TimelineToolbar = React.memo(({
   currentTime,
   totalDuration = 10,
   historyPast = [],
@@ -57,6 +79,7 @@ export const TimelineToolbar = ({
   timelineSnapEnabled = true,
   followPlayhead = false,
   timelineZoom = 1.0,
+  isFitToView = false,
   onUndo,
   onRedo,
   onSplitSelected,
@@ -310,9 +333,9 @@ export const TimelineToolbar = ({
         }}>
           <button
             onClick={onZoomOut}
-            disabled={timelineZoom <= 0.5}
+            disabled={isFitToView}
             className="btn-ghost"
-            style={{ padding: '1px 3px', height: '18px' }}
+            style={{ padding: '1px 3px', height: '18px', opacity: isFitToView ? 0.35 : 1 }}
             title="Zoom Out"
           >
             <ZoomOut size={10} />
@@ -326,12 +349,12 @@ export const TimelineToolbar = ({
             textAlign: 'center', 
             color: 'var(--text-secondary)' 
           }}>
-            {timelineZoom.toFixed(1)}x
+            {isFitToView ? 'Fit' : `${timelineZoom.toFixed(1)}x`}
           </span>
 
           <button
             onClick={onZoomIn}
-            disabled={timelineZoom >= 20.0}
+            disabled={!isFitToView && timelineZoom >= 20.0}
             className="btn-ghost"
             style={{ padding: '1px 3px', height: '18px' }}
             title="Zoom In"
@@ -342,7 +365,15 @@ export const TimelineToolbar = ({
           <button
             onClick={onZoomFit}
             className="btn-ghost"
-            style={{ padding: '1px 4px', height: '18px', fontSize: '10px', fontWeight: '600', color: 'var(--accent-primary)' }}
+            style={{
+              padding: '1px 4px',
+              height: '18px',
+              fontSize: '10px',
+              fontWeight: '600',
+              color: isFitToView ? '#FFFFFF' : 'var(--accent-primary)',
+              background: isFitToView ? 'var(--accent-primary)' : 'transparent',
+              borderRadius: '3px'
+            }}
             title="Fit entire duration"
           >
             Fit
@@ -351,4 +382,4 @@ export const TimelineToolbar = ({
       </div>
     </div>
   );
-};
+});

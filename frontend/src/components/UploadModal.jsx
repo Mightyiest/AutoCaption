@@ -7,10 +7,13 @@ import {
   Play, 
   AlertCircle,
   Loader2,
-  Settings
+  Settings,
+  XCircle,
+  Minimize2
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
+import { TranscriptionProgressPanel } from './TranscriptionProgressPanel';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
 
@@ -23,17 +26,18 @@ export const UploadModal = () => {
     fetchModelsStatus,
     selectedModel,
     setSelectedModel,
-    ensureModelDownloaded,
     setVideo,
-    setSegments,
-    setIsTranscribing,
     isTranscribing,
-    transcribeProgress,
+    transcribeJob,
+    startTranscriptionJob,
+    cancelTranscriptionJob,
     backendAvailable,
     videoFilename,
+    videoUrl,
     removePunctuation,
     setRemovePunctuation,
-    linkedSourcePath
+    linkedSourcePath,
+    autoApplyCleanupRules
   } = useEditorStore(useShallow((s) => ({
     isUploadModalOpen: s.isUploadModalOpen,
     setUploadModalOpen: s.setUploadModalOpen,
@@ -42,17 +46,18 @@ export const UploadModal = () => {
     fetchModelsStatus: s.fetchModelsStatus,
     selectedModel: s.selectedModel,
     setSelectedModel: s.setSelectedModel,
-    ensureModelDownloaded: s.ensureModelDownloaded,
     setVideo: s.setVideo,
-    setSegments: s.setSegments,
-    setIsTranscribing: s.setIsTranscribing,
     isTranscribing: s.isTranscribing,
-    transcribeProgress: s.transcribeProgress,
+    transcribeJob: s.transcribeJob,
+    startTranscriptionJob: s.startTranscriptionJob,
+    cancelTranscriptionJob: s.cancelTranscriptionJob,
     backendAvailable: s.backendAvailable,
     videoFilename: s.videoFilename,
+    videoUrl: s.videoUrl,
     removePunctuation: s.removePunctuation,
     setRemovePunctuation: s.setRemovePunctuation,
-    linkedSourcePath: s.linkedSourcePath
+    linkedSourcePath: s.linkedSourcePath,
+    autoApplyCleanupRules: s.autoApplyCleanupRules
   })));
 
   const [selectedFile, setSelectedFile] = useState(null);
@@ -70,6 +75,8 @@ export const UploadModal = () => {
   }, [isUploadModalOpen, removePunctuation]);
 
   if (!isUploadModalOpen) return null;
+
+  const isCancelling = transcribeJob?.stage === 'cancelling';
 
   const handleFileDrop = async (e) => {
     e.preventDefault();
@@ -108,73 +115,43 @@ export const UploadModal = () => {
   };
 
   const handleTranscribeNow = async () => {
-    if (!selectedFile && !videoFilename) return;
+    if ((!selectedFile && !videoFilename && !linkedSourcePath) || isTranscribing) return;
+    if (!backendAvailable) {
+      setErrorMsg('Backend server is offline. Please run the local FastAPI service.');
+      return;
+    }
     setErrorMsg(null);
-    setIsTranscribing(true, `Checking AI model '${selectedModel}'...`);
+    setRemovePunctuation(stripPunct);
 
     try {
-      await ensureModelDownloaded(selectedModel, (dlState) => {
-        setIsTranscribing(
-          true,
-          `Downloading Whisper ${selectedModel} model (${dlState.percent}% - ${dlState.downloaded_mb || '0 MB'})...`
-        );
+      const hasBackendUpload = Boolean(
+        videoFilename && (!selectedFile || (videoUrl && !videoUrl.startsWith('blob:')))
+      );
+      const effectiveFilename = linkedSourcePath
+        ? (videoFilename || linkedSourcePath.split(/[/\\]/).pop())
+        : (hasBackendUpload ? videoFilename : null);
+
+      const res = await startTranscriptionJob({
+        file: (linkedSourcePath || hasBackendUpload) ? null : selectedFile,
+        videoFilename: effectiveFilename,
+        linkedPath: linkedSourcePath || null,
+        modelName: selectedModel,
+        language: language !== 'auto' ? language : null,
+        maxWordsPerSegment: wordsPerChunk,
+        removePunctuation: stripPunct,
+        applyCleanupRules: Boolean(autoApplyCleanupRules)
       });
 
-      if (backendAvailable && selectedFile) {
-        const formData = new FormData();
-        formData.append('file', selectedFile);
-        formData.append('model_name', selectedModel);
-        if (language !== 'auto') formData.append('language', language);
-        formData.append('max_words_per_segment', wordsPerChunk);
-        formData.append('remove_punctuation', stripPunct);
-
-        setIsTranscribing(true, `Running Whisper ${selectedModel.toUpperCase()} speech alignment...`);
-        const response = await fetch(`${BACKEND_URL}/api/transcribe`, {
-          method: 'POST',
-          body: formData
-        });
-
-        if (!response.ok) {
-          const errData = await response.json().catch(() => ({}));
-          throw new Error(errData.detail || 'Transcription failed on server');
-        }
-
-        const data = await response.json();
-        setRemovePunctuation(stripPunct);
-        setVideo(selectedFile, `${BACKEND_URL}${data.video_url}`, data.video_filename, data.duration);
-        setSegments(data.segments);
-      } else if (backendAvailable && (videoFilename || linkedSourcePath)) {
-        setIsTranscribing(true, `Running Whisper ${selectedModel.toUpperCase()} speech alignment...`);
-        const effectiveFilename = videoFilename || (linkedSourcePath ? linkedSourcePath.split(/[/\\]/).pop() : '');
-        const response = await fetch(`${BACKEND_URL}/api/transcribe-saved`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            video_filename: effectiveFilename,
-            linked_path: linkedSourcePath || null,
-            model_name: selectedModel,
-            language: language !== 'auto' ? language : null,
-            max_words_per_segment: wordsPerChunk,
-            remove_punctuation: stripPunct
-          })
-        });
-
-        if (!response.ok) {
-          const errData = await response.json().catch(() => ({}));
-          throw new Error(errData.detail || 'Transcription failed on server');
-        }
-
-        const data = await response.json();
-        setRemovePunctuation(stripPunct);
-        setSegments(data.segments);
+      if (res && res.success) {
+        setUploadModalOpen(false);
+      } else if (res && res.error) {
+        setErrorMsg(res.error);
       }
-
-      setIsTranscribing(false, '');
-      setUploadModalOpen(false);
     } catch (err) {
-      console.error(err);
-      setErrorMsg(err.message || 'An error occurred during transcription.');
-      setIsTranscribing(false, '');
+      if (err?.name !== 'AbortError') {
+        console.error(err);
+        setErrorMsg(err.message || 'An error occurred during transcription.');
+      }
     }
   };
 
@@ -343,6 +320,7 @@ export const UploadModal = () => {
               >
                 <option value="auto" style={{ background: 'var(--bg-panel)', color: 'var(--text-primary)' }}>Auto-Detect</option>
                 <option value="en" style={{ background: 'var(--bg-panel)', color: 'var(--text-primary)' }}>English</option>
+                <option value="tl" style={{ background: 'var(--bg-panel)', color: 'var(--text-primary)' }}>Filipino / Tagalog</option>
                 <option value="es" style={{ background: 'var(--bg-panel)', color: 'var(--text-primary)' }}>Spanish</option>
                 <option value="fr" style={{ background: 'var(--bg-panel)', color: 'var(--text-primary)' }}>French</option>
                 <option value="de" style={{ background: 'var(--bg-panel)', color: 'var(--text-primary)' }}>German</option>
@@ -432,20 +410,12 @@ export const UploadModal = () => {
           )}
 
           {isTranscribing && (
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              padding: '10px',
-              borderRadius: 'var(--radius-md)',
-              background: 'rgba(0, 113, 227, 0.12)',
-              border: '1px solid rgba(0, 113, 227, 0.3)',
-              color: 'var(--accent-bright-blue)',
-              fontSize: '12px'
-            }}>
-              <Loader2 size={15} className="animate-spin" />
-              <span>{transcribeProgress || 'Processing audio with Whisper AI...'}</span>
-            </div>
+            <TranscriptionProgressPanel
+              variant="modal"
+              job={transcribeJob}
+              onCancel={cancelTranscriptionJob}
+              onMinimize={() => setUploadModalOpen(false)}
+            />
           )}
         </div>
 
@@ -469,23 +439,51 @@ export const UploadModal = () => {
           </button>
 
           <div style={{ display: 'flex', gap: '6px' }}>
-            <button
-              onClick={() => setUploadModalOpen(false)}
-              className="btn-secondary"
-              disabled={isTranscribing}
-            >
-              Cancel
-            </button>
+            {isTranscribing ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setUploadModalOpen(false)}
+                  className="btn-secondary"
+                >
+                  <Minimize2 size={12} />
+                  <span>Background</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => cancelTranscriptionJob()}
+                  disabled={isCancelling}
+                  className="btn-secondary"
+                  style={{
+                    color: 'var(--system-error)',
+                    borderColor: 'rgba(255, 69, 58, 0.4)',
+                    background: 'rgba(255, 69, 58, 0.1)'
+                  }}
+                >
+                  {isCancelling ? <Loader2 size={12} className="animate-spin" /> : <XCircle size={12} />}
+                  <span>{isCancelling ? 'Cancelling...' : 'Cancel'}</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  onClick={() => setUploadModalOpen(false)}
+                  className="btn-secondary"
+                >
+                  Cancel
+                </button>
 
-            <button
-              onClick={handleTranscribeNow}
-              className="btn-primary"
-              disabled={!selectedFile || isTranscribing}
-              style={{ opacity: !selectedFile || isTranscribing ? 0.5 : 1 }}
-            >
-              <Sparkles size={13} />
-              <span>{isTranscribing ? 'Transcribing...' : 'Transcribe'}</span>
-            </button>
+                <button
+                  onClick={handleTranscribeNow}
+                  className="btn-primary"
+                  disabled={!selectedFile && !videoFilename && !linkedSourcePath}
+                  style={{ opacity: (!selectedFile && !videoFilename && !linkedSourcePath) ? 0.5 : 1 }}
+                >
+                  <Sparkles size={13} />
+                  <span>Transcribe</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
       </div>

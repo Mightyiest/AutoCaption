@@ -1,15 +1,18 @@
 import React, { useRef, useEffect, useCallback } from 'react';
-import { Volume2, Loader2, Music } from 'lucide-react';
+import { Loader2 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
 import { contentXToTime, snapTime } from '../engine/timelineGeometry';
-import { timelineToSourceTime, getCutMarkerTimes } from '../engine/clipTimeline';
+import { getCutMarkerTimes } from '../engine/clipTimeline';
 
-const MAX_CANVAS_BACKING_PX = 8192;
+const MAX_SLICE_CANVAS_PX = 4096;
 
-export const AudioWaveformTrack = ({
+export const AudioWaveformTrack = React.memo(({
   totalDuration,
   pps,
+  visibleStartPx = 0,
+  visibleEndPx = 1200,
+  trackPadding = 16,
   onSeek
 }) => {
   const canvasRef = useRef(null);
@@ -39,7 +42,14 @@ export const AudioWaveformTrack = ({
   const trackWidth = Math.max(10, totalDuration * pps);
   const trackHeight = 36;
 
-  // Draw static Audio Waveform on Canvas (independent of currentTime so 60fps playback never redraws)
+  // Compute exact visible horizontal slice within this track so the canvas stays viewport-sized
+  // and razor-sharp at 1:1 DPR even on 37-minute timelines zoomed to 20x.
+  const rawSliceStart = Math.max(0, Math.floor(visibleStartPx - trackPadding));
+  const rawSliceEnd = Math.min(Math.ceil(trackWidth), Math.ceil(visibleEndPx - trackPadding));
+  const sliceLeft = Math.min(rawSliceStart, Math.max(0, Math.floor(trackWidth - 10)));
+  const sliceWidth = Math.max(10, Math.min(MAX_SLICE_CANVAS_PX, Math.max(10, rawSliceEnd - sliceLeft)));
+
+  // Draw ONLY the visible Audio Waveform slice on a viewport-sized Canvas
   const drawWaveform = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -47,14 +57,10 @@ export const AudioWaveformTrack = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const width = Math.max(10, Math.floor(trackWidth));
+    const width = sliceWidth;
     const height = trackHeight;
-
-    // Cap backing store to browser-safe limit (8192px) so ultra-zoomed long timelines never go blank
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const desiredBackingW = width * dpr;
-    const scaleRatio = desiredBackingW > MAX_CANVAS_BACKING_PX ? (MAX_CANVAS_BACKING_PX / desiredBackingW) : 1;
-    const backingW = Math.max(1, Math.floor(desiredBackingW * scaleRatio));
+    const backingW = Math.max(1, Math.floor(width * dpr));
     const backingH = Math.max(1, Math.floor(height * dpr));
 
     if (canvas.width !== backingW || canvas.height !== backingH) {
@@ -65,7 +71,7 @@ export const AudioWaveformTrack = ({
     }
 
     ctx.save();
-    ctx.scale(dpr * scaleRatio, dpr);
+    ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, width, height);
 
     const centerY = height / 2;
@@ -92,10 +98,12 @@ export const AudioWaveformTrack = ({
     if (!audioPeaks || audioPeaks.length === 0) {
       // Empty or loading state placeholder bars
       ctx.fillStyle = placeholderColor;
-      const step = Math.max(4, Math.ceil(width / 2048));
-      for (let x = 0; x < width; x += step) {
-        const h = 4 + Math.sin(x * 0.05) * 3;
-        ctx.fillRect(x, centerY - h / 2, 2, h);
+      const step = 4;
+      const firstGlobalX = Math.floor(sliceLeft / step) * step;
+      for (let gx = firstGlobalX; gx < sliceLeft + width; gx += step) {
+        const localX = gx - sliceLeft;
+        const h = 4 + Math.sin(gx * 0.05) * 3;
+        ctx.fillRect(localX, centerY - h / 2, 2, h);
       }
       ctx.restore();
       return;
@@ -104,52 +112,69 @@ export const AudioWaveformTrack = ({
     const totalSamples = audioPeaks.length;
     const rawDuration = Math.max(0.1, sourceDuration || totalDuration);
     const samplesPerSec = totalSamples / rawDuration;
+    const hasClips = Array.isArray(videoClips) && videoClips.length > 0;
+    let clipCursor = 0;
 
-    // Render bar-by-bar mapped through active Video V1 clips so cut sections ripple seamlessly
+    // Render bar-by-bar aligned to global grid so bars never shimmer while scrolling
     const barWidth = pps > 100 ? 2 : pps > 40 ? 1.5 : 1;
-    const minStep = Math.max(barWidth + (barWidth <= 1 ? 1 : 2), width / 4096);
+    const step = barWidth + (barWidth <= 1 ? 1 : 2);
+    const firstGlobalX = Math.floor(sliceLeft / step) * step;
+    const endGlobalX = Math.min(trackWidth, sliceLeft + width);
 
     ctx.fillStyle = barColor;
-    for (let x = 0; x < width; x += minStep) {
-      const timeAtX = x / pps;
-      const { sourceTime } = timelineToSourceTime(timeAtX, videoClips, rawDuration);
-      const sampleIdx = Math.floor(sourceTime * samplesPerSec);
+    for (let gx = firstGlobalX; gx < endGlobalX; gx += step) {
+      const localX = gx - sliceLeft;
+      const timeAtX = gx / pps;
+      let sourceTime = timeAtX;
 
+      if (hasClips) {
+        while (clipCursor + 1 < videoClips.length && timeAtX >= videoClips[clipCursor].end - 0.0005) {
+          clipCursor++;
+        }
+        const clip = videoClips[clipCursor];
+        const offset = Math.max(0, Math.min(clip.end - clip.start, timeAtX - clip.start));
+        sourceTime = clip.sourceStart + offset;
+      }
+
+      const sampleIdx = Math.floor(sourceTime * samplesPerSec);
       if (sampleIdx >= 0 && sampleIdx < totalSamples) {
         const amp = audioPeaks[sampleIdx] || 0.05;
         const barHeight = Math.max(2, amp * (height - 6));
         const topY = centerY - barHeight / 2;
-        ctx.fillRect(x, topY, barWidth, barHeight);
+        ctx.fillRect(localX, topY, barWidth, barHeight);
       }
     }
 
-    // Draw vertical cut-seam dividers matching V1 clip boundaries
+    // Draw vertical cut-seam dividers inside the visible slice only
     const cutTimes = getCutMarkerTimes(videoClips);
     if (cutTimes.length > 0) {
       ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
       ctx.lineWidth = 1.5;
       for (const ct of cutTimes) {
-        const seamX = Math.round(ct * pps);
+        const seamGlobalX = Math.round(ct * pps);
+        if (seamGlobalX < sliceLeft - 2 || seamGlobalX > sliceLeft + width + 2) continue;
+        const seamLocalX = seamGlobalX - sliceLeft;
         ctx.beginPath();
-        ctx.moveTo(seamX, 1);
-        ctx.lineTo(seamX, height - 1);
+        ctx.moveTo(seamLocalX, 1);
+        ctx.lineTo(seamLocalX, height - 1);
         ctx.stroke();
       }
     }
 
     ctx.restore();
-  }, [trackWidth, trackHeight, pps, totalDuration, sourceDuration, videoClips, audioPeaks, theme]);
+  }, [sliceLeft, sliceWidth, trackWidth, trackHeight, pps, totalDuration, sourceDuration, videoClips, audioPeaks, theme]);
 
   useEffect(() => {
     drawWaveform();
   }, [drawWaveform]);
 
-  // Lightweight 60fps played-progress overlay via direct store subscription (zero React re-renders)
+  // GPU-composited 60fps played-progress overlay via transform: scaleX (zero layout reflow, zero React re-renders)
   useEffect(() => {
+    const safeDur = Math.max(0.001, totalDuration);
     const updateProgressOverlay = (timeVal) => {
       if (!progressOverlayRef.current) return;
-      const px = Math.max(0, Math.min(trackWidth, (Number(timeVal) || 0) * pps));
-      progressOverlayRef.current.style.width = `${px}px`;
+      const ratio = Math.max(0, Math.min(1, (Number(timeVal) || 0) / safeDur));
+      progressOverlayRef.current.style.transform = `scaleX(${ratio})`;
     };
     updateProgressOverlay(useEditorStore.getState().currentTime);
     return useEditorStore.subscribe((state, prevState) => {
@@ -157,7 +182,7 @@ export const AudioWaveformTrack = ({
         updateProgressOverlay(state.currentTime);
       }
     });
-  }, [pps, trackWidth]);
+  }, [totalDuration]);
 
   // Direct Click/Drag Scrub on Waveform
   const handlePointerDown = (e) => {
@@ -208,18 +233,20 @@ export const AudioWaveformTrack = ({
       }}
       title="Audio Waveform Track (Click/Drag to scrub)"
     >
-      {/* Waveform Canvas */}
+      {/* Viewport-Sized Crisp Waveform Canvas */}
       <canvas
         ref={canvasRef}
         style={{
           display: 'block',
           position: 'absolute',
-          inset: 0,
+          left: 0,
+          top: 0,
+          transform: `translate3d(${sliceLeft}px, 0, 0)`,
           pointerEvents: 'none'
         }}
       />
 
-      {/* Lightweight GPU-friendly Played Region Tint */}
+      {/* GPU-Composited Played Region Tint (scaleX, zero layout reflow) */}
       <div
         ref={progressOverlayRef}
         style={{
@@ -227,10 +254,12 @@ export const AudioWaveformTrack = ({
           left: 0,
           top: 0,
           bottom: 0,
-          width: '0px',
+          width: '100%',
+          transformOrigin: 'left center',
+          transform: 'scaleX(0)',
           backgroundColor: theme === 'light' ? 'rgba(15, 23, 42, 0.10)' : 'rgba(56, 189, 248, 0.14)',
           pointerEvents: 'none',
-          willChange: 'width'
+          willChange: 'transform'
         }}
       />
 
@@ -238,7 +267,7 @@ export const AudioWaveformTrack = ({
       {isExtractingAudio && (
         <div style={{
           position: 'absolute',
-          left: '8px',
+          left: `${sliceLeft + 8}px`,
           top: '6px',
           display: 'flex',
           alignItems: 'center',
@@ -260,4 +289,4 @@ export const AudioWaveformTrack = ({
       )}
     </div>
   );
-};
+});

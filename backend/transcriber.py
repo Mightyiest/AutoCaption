@@ -9,8 +9,14 @@ import subprocess
 import datetime
 import threading
 import shutil
+from typing import Any, Callable, Dict, Optional, Tuple
 import imageio_ffmpeg
 from faster_whisper import WhisperModel
+
+
+class TranscriptionCancelledError(Exception):
+    """Raised when an active transcription job is cancelled by the user."""
+    pass
 
 try:
     from huggingface_hub.constants import HUGGINGFACE_HUB_CACHE
@@ -82,6 +88,7 @@ SUPPORTED_MODELS = [
 ]
 
 _MODEL_CACHE = {}
+_MODEL_META_CACHE: Dict[int, Tuple[str, str]] = {}
 MODEL_DOWNLOAD_STATUS = {}
 LOG_HISTORY = []
 _LOG_LOCK = threading.Lock()
@@ -91,6 +98,20 @@ _CUDA_SETUP_DONE = False
 
 def get_models_cache_dir() -> str:
     return DEFAULT_CACHE_DIR
+
+def get_model_repo_id(model_name: str) -> str:
+    try:
+        from faster_whisper.utils import _MODELS
+        if model_name in _MODELS:
+            return _MODELS[model_name]
+    except Exception:
+        pass
+    if model_name in ("large-v3-turbo", "turbo"):
+        return "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+    return f"Systran/faster-whisper-{model_name}"
+
+def get_model_cache_folder(model_name: str) -> str:
+    return "models--" + get_model_repo_id(model_name).replace("/", "--")
 
 def get_directory_size(path: str) -> int:
     total = 0
@@ -113,7 +134,7 @@ def scan_model_cache() -> dict:
 
     for m in SUPPORTED_MODELS:
         mid = m["id"]
-        folder_name = f"models--Systran--faster-whisper-{mid}"
+        folder_name = get_model_cache_folder(mid)
         target_path = os.path.join(cache_dir, folder_name)
 
         is_downloaded = False
@@ -164,15 +185,15 @@ def _download_worker(model_name: str):
     target_model = next((m for m in SUPPORTED_MODELS if m["id"] == model_name), None)
     approx_bytes = target_model["approx_size_bytes"] if target_model else 500 * 1024 * 1024
     cache_dir = get_models_cache_dir()
-    repo_id = f"Systran/faster-whisper-{model_name}"
+    repo_id = get_model_repo_id(model_name)
 
     try:
         log_msg("AI", f"Connecting to Hugging Face Hub for '{repo_id}'...")
         api = HfApi()
-        info = api.repo_info(repo_id)
+        info = api.repo_info(repo_id, files_metadata=True)
         commit_hash = info.sha
 
-        folder_name = f"models--Systran--faster-whisper-{model_name}"
+        folder_name = get_model_cache_folder(model_name)
         target_dir = os.path.join(cache_dir, folder_name)
         snapshot_dir = os.path.join(target_dir, "snapshots", commit_hash)
         os.makedirs(snapshot_dir, exist_ok=True)
@@ -264,7 +285,7 @@ def _download_worker(model_name: str):
         try:
             log_msg("WARN", f"Direct stream encountered error ({e}), running fallback loader...")
             WhisperModel(model_name, device="cpu", compute_type="int8")
-            final_bytes = get_directory_size(os.path.join(cache_dir, f"models--Systran--faster-whisper-{model_name}"))
+            final_bytes = get_directory_size(os.path.join(cache_dir, get_model_cache_folder(model_name)))
             final_mb_str = f"{round(final_bytes / (1024 * 1024), 1)} MB"
             with _DOWNLOAD_LOCK:
                 MODEL_DOWNLOAD_STATUS[model_name] = {
@@ -325,7 +346,7 @@ def get_model_download_status(model_name: str) -> dict:
 
 def delete_cached_model(model_name: str) -> bool:
     cache_dir = get_models_cache_dir()
-    folder_name = f"models--Systran--faster-whisper-{model_name}"
+    folder_name = get_model_cache_folder(model_name)
     target_path = os.path.join(cache_dir, folder_name)
 
     with _TRANSCRIBE_LOCK:
@@ -459,6 +480,7 @@ def get_ffmpeg_path() -> str:
 def _evict_model_cache():
     if _MODEL_CACHE:
         _MODEL_CACHE.clear()
+        _MODEL_META_CACHE.clear()
         gc.collect()
         try:
             import torch
@@ -466,6 +488,17 @@ def _evict_model_cache():
                 torch.cuda.empty_cache()
         except Exception:
             pass
+
+
+def get_model_runtime_info(model: Any) -> Tuple[str, str]:
+    """Returns (device, compute_type) for a loaded WhisperModel instance."""
+    meta = _MODEL_META_CACHE.get(id(model))
+    if meta:
+        return meta
+    inner = getattr(model, "model", None)
+    dev = getattr(inner, "device", None) or getattr(model, "device", None) or "cpu"
+    ctype = getattr(inner, "compute_type", None) or getattr(model, "compute_type", None) or ("float16" if dev == "cuda" else "int8")
+    return str(dev), str(ctype)
 
 
 def get_whisper_model(model_size: str = "base", device: str = "auto", compute_type: str = "default") -> WhisperModel:
@@ -484,6 +517,7 @@ def get_whisper_model(model_size: str = "base", device: str = "auto", compute_ty
             log_msg("AI", f"Initializing Whisper '{model_size}' on NVIDIA GPU (CUDA float16)...")
             model = WhisperModel(model_size, device="cuda", compute_type="float16")
             _MODEL_CACHE[cache_key] = model
+            _MODEL_META_CACHE[id(model)] = ("cuda", "float16")
             log_msg("AI", f"Whisper '{model_size}' initialized on GPU.")
             return model
         except Exception as cuda_err:
@@ -494,12 +528,14 @@ def get_whisper_model(model_size: str = "base", device: str = "auto", compute_ty
     try:
         model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=num_threads, num_workers=1)
         _MODEL_CACHE[f"{model_size}_cpu_int8"] = model
+        _MODEL_META_CACHE[id(model)] = ("cpu", "int8")
         log_msg("AI", f"Whisper '{model_size}' initialized on CPU (int8).")
         return model
     except Exception as cpu_err:
         log_msg("ERROR", f"CPU int8 init failed ({cpu_err}), using default CPU...")
         model = WhisperModel(model_size, device="cpu", compute_type="default", cpu_threads=num_threads, num_workers=1)
         _MODEL_CACHE[f"{model_size}_cpu_default"] = model
+        _MODEL_META_CACHE[id(model)] = ("cpu", "default")
         return model
 
 
@@ -544,8 +580,44 @@ def probe_video_duration(file_path: str) -> float:
     return dur
 
 
-def extract_audio(video_path: str, output_wav_path: str) -> bool:
+def _kill_subprocess_tree(proc: Optional[subprocess.Popen]) -> None:
+    if not proc:
+        return
+    try:
+        import psutil
+        parent = psutil.Process(proc.pid)
+        for child in parent.children(recursive=True):
+            try:
+                child.kill()
+            except Exception:
+                pass
+        parent.kill()
+        proc.wait(timeout=1.5)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.5)
+        except Exception:
+            pass
+
+
+_FFMPEG_TIME_RE = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def extract_audio(
+    video_path: str,
+    output_wav_path: str,
+    total_duration: Optional[float] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+    on_proc_ready: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
+    timeout_seconds: float = 600.0,
+) -> bool:
+    if stop_event and stop_event.is_set():
+        raise TranscriptionCancelledError("Transcription cancelled by user")
+
     dur, has_audio = probe_media_info(video_path)
+    effective_dur = dur if dur > 0 else float(total_duration or 0.0)
     if not has_audio:
         log_msg("WARN", f"'{os.path.basename(video_path)}' has no audio track (video-only / silent). Skipping audio extraction.")
         return False
@@ -563,28 +635,123 @@ def extract_audio(video_path: str, output_wav_path: str) -> bool:
         "-ac", "1",
         output_wav_path
     ]
-    result = subprocess.run(
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180
+        creationflags=creationflags,
     )
-    if result.returncode != 0:
-        err_out = result.stderr or ""
+    if on_proc_ready:
+        try:
+            on_proc_ready(proc)
+        except Exception:
+            pass
+
+    stderr_chunks = []
+    last_emit = [0.0]
+
+    def _read_stderr():
+        if not proc.stderr:
+            return
+        buf = ""
+        try:
+            while True:
+                raw = proc.stderr.read(1024)
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace")
+                stderr_chunks.append(text)
+                if len(stderr_chunks) > 256:
+                    del stderr_chunks[:-128]
+                buf += text
+                if "\r" in buf or "\n" in buf:
+                    parts = re.split(r"[\r\n]+", buf)
+                    buf = parts.pop() if parts else ""
+                    if progress_callback and effective_dur > 0:
+                        for line in reversed(parts):
+                            m = _FFMPEG_TIME_RE.search(line)
+                            if m:
+                                now_t = time.monotonic()
+                                if now_t - last_emit[0] >= 0.2:
+                                    last_emit[0] = now_t
+                                    h_v, m_v, s_v = m.groups()
+                                    cur_sec = int(h_v) * 3600 + int(m_v) * 60 + float(s_v)
+                                    pct = min(99, max(0, int((cur_sec / effective_dur) * 100)))
+                                    try:
+                                        progress_callback({
+                                            "stage": "extracting_audio",
+                                            "extract_percent": pct,
+                                            "extracted_seconds": round(min(cur_sec, effective_dur), 2),
+                                            "total_duration": round(effective_dur, 2),
+                                        })
+                                    except Exception:
+                                        pass
+                                break
+        except Exception:
+            pass
+
+    reader_thread = threading.Thread(target=_read_stderr, daemon=True)
+    reader_thread.start()
+
+    start_mono = time.monotonic()
+    try:
+        while proc.poll() is None:
+            if stop_event and stop_event.is_set():
+                _kill_subprocess_tree(proc)
+                reader_thread.join(timeout=1.0)
+                if os.path.exists(output_wav_path):
+                    try:
+                        os.remove(output_wav_path)
+                    except Exception:
+                        pass
+                raise TranscriptionCancelledError("Transcription cancelled during audio extraction")
+            if time.monotonic() - start_mono > timeout_seconds:
+                _kill_subprocess_tree(proc)
+                reader_thread.join(timeout=1.0)
+                raise RuntimeError(f"FFmpeg audio extraction timed out after {int(timeout_seconds)}s")
+            time.sleep(0.1)
+
+        reader_thread.join(timeout=2.0)
+    finally:
+        if proc.stderr:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+        if on_proc_ready:
+            try:
+                on_proc_ready(None)
+            except Exception:
+                pass
+
+    if stop_event and stop_event.is_set():
+        raise TranscriptionCancelledError("Transcription cancelled during audio extraction")
+
+    err_out = "".join(stderr_chunks)
+    if proc.returncode != 0:
         if "Output file does not contain any stream" in err_out or "does not contain any stream" in err_out:
             log_msg("WARN", f"No audio stream found in '{os.path.basename(video_path)}'.")
             return False
-        log_msg("ERROR", f"FFmpeg extraction error: {result.stderr}")
-        raise RuntimeError(f"FFmpeg audio extraction failed: {result.stderr}")
-        
+        log_msg("ERROR", f"FFmpeg extraction error: {err_out[-1000:]}")
+        raise RuntimeError(f"FFmpeg audio extraction failed: {err_out[-1000:]}")
+
     if not os.path.exists(output_wav_path) or os.path.getsize(output_wav_path) < 500:
         log_msg("WARN", f"Extracted audio from '{os.path.basename(video_path)}' is empty or silent.")
         return False
-        
+
+    if progress_callback:
+        try:
+            progress_callback({
+                "stage": "extracting_audio",
+                "extract_percent": 100,
+                "extracted_seconds": round(effective_dur, 2),
+                "total_duration": round(effective_dur, 2),
+            })
+        except Exception:
+            pass
+
     log_msg("FFMPEG", f"Audio extraction complete -> {os.path.basename(output_wav_path)}")
     return True
 
@@ -652,27 +819,98 @@ def chunk_word_tokens(words_list: list, max_words: int = 3, max_gap: float = 0.3
     return segments
 
 def transcribe_media(
-    file_path: str, 
-    model_name: str = "base", 
-    language: str = None, 
+    file_path: str,
+    model_name: str = "base",
+    language: str = None,
     max_words_per_segment: int = 3,
-    remove_punctuation: bool = False
+    remove_punctuation: bool = False,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+    on_proc_ready: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
 ) -> dict:
     t_start = time.time()
+    mono_start = time.monotonic()
     punct_label = " (No Punctuation)" if remove_punctuation else ""
     log_msg("TRANSCRIBE", f"Starting job for '{os.path.basename(file_path)}' (Model: {model_name}, Max words/line: {max_words_per_segment}{punct_label})")
-    
+
+    def _emit(payload: Dict[str, Any]) -> None:
+        if not progress_callback:
+            return
+        try:
+            progress_callback(payload)
+        except Exception:
+            pass
+
+    def _check_cancelled() -> None:
+        if stop_event and stop_event.is_set():
+            raise TranscriptionCancelledError("Transcription cancelled by user")
+
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_audio:
         tmp_audio_path = tmp_audio.name
-        
+
     try:
-        audio_extracted = extract_audio(file_path, tmp_audio_path)
-        
+        _check_cancelled()
+        probed_dur, has_audio = probe_media_info(file_path)
+
+        _emit({
+            "stage": "extracting_audio",
+            "stage_label": "Extracting 16kHz audio track...",
+            "model_name": model_name,
+            "percent": 0.0,
+            "extract_percent": 0,
+            "processed_seconds": 0.0,
+            "total_duration": round(probed_dur, 2),
+            "elapsed_seconds": round(time.monotonic() - mono_start, 1),
+            "eta_seconds": None,
+            "realtime_speed": None,
+            "segment_count": 0,
+            "word_count": 0,
+        })
+
+        def _on_extract_progress(ex_data: Dict[str, Any]) -> None:
+            _emit({
+                "stage": "extracting_audio",
+                "stage_label": f"Extracting audio track ({ex_data.get('extract_percent', 0)}%)...",
+                "model_name": model_name,
+                "percent": 0.0,
+                "extract_percent": ex_data.get("extract_percent", 0),
+                "processed_seconds": 0.0,
+                "total_duration": ex_data.get("total_duration", round(probed_dur, 2)),
+                "elapsed_seconds": round(time.monotonic() - mono_start, 1),
+            })
+
+        audio_extracted = False
+        if has_audio:
+            audio_extracted = extract_audio(
+                file_path,
+                tmp_audio_path,
+                total_duration=probed_dur,
+                progress_callback=_on_extract_progress,
+                stop_event=stop_event,
+                on_proc_ready=on_proc_ready,
+            )
+
+        _check_cancelled()
+
         # Verify extracted audio is present and non-empty
         if not audio_extracted or not os.path.exists(tmp_audio_path) or os.path.getsize(tmp_audio_path) < 500:
-            probed_dur = probe_video_duration(file_path)
             t_elapsed = round(time.time() - t_start, 2)
             log_msg("SUCCESS", f"Processed media without speech/audio track in {t_elapsed}s. (0 speech segments detected)")
+            _emit({
+                "stage": "done",
+                "stage_label": "No speech or audio track detected.",
+                "model_name": model_name,
+                "percent": 100.0,
+                "extract_percent": 100,
+                "processed_seconds": round(probed_dur, 2),
+                "total_duration": round(probed_dur, 2),
+                "elapsed_seconds": t_elapsed,
+                "eta_seconds": 0.0,
+                "language": "en",
+                "language_probability": 1.0,
+                "segment_count": 0,
+                "word_count": 0,
+            })
             return {
                 "language": "en",
                 "language_probability": 1.0,
@@ -681,7 +919,7 @@ def transcribe_media(
                 "total_words": 0,
                 "elapsed_seconds": t_elapsed
             }
-        
+
         transcribe_kwargs = {
             "vad_filter": True,
             "vad_parameters": dict(min_silence_duration_ms=300),
@@ -692,59 +930,225 @@ def transcribe_media(
         }
         if language and language != "auto":
             transcribe_kwargs["language"] = language
-            
+
         log_msg("TRANSCRIBE", "Running Whisper inference with word timestamp alignment...")
-        
-        with _TRANSCRIBE_LOCK:
+
+        # Cancellable lock acquisition so queued jobs can abort immediately
+        lock_acquired = False
+        queued_notified = False
+        while not lock_acquired:
+            _check_cancelled()
+            lock_acquired = _TRANSCRIBE_LOCK.acquire(timeout=0.25)
+            if not lock_acquired and not queued_notified:
+                queued_notified = True
+                _emit({
+                    "stage": "queued",
+                    "stage_label": "Waiting for active Whisper transcription to finish...",
+                    "model_name": model_name,
+                    "percent": 0.0,
+                    "extract_percent": 100,
+                    "total_duration": round(probed_dur, 2),
+                    "elapsed_seconds": round(time.monotonic() - mono_start, 1),
+                })
+
+        try:
+            _check_cancelled()
+            _emit({
+                "stage": "loading_model",
+                "stage_label": f"Loading Whisper '{model_name}' model...",
+                "model_name": model_name,
+                "percent": 0.0,
+                "extract_percent": 100,
+                "processed_seconds": 0.0,
+                "total_duration": round(probed_dur, 2),
+                "elapsed_seconds": round(time.monotonic() - mono_start, 1),
+            })
+
             model = get_whisper_model(model_size=model_name, device="auto")
-            
-            try:
-                raw_segments, info = model.transcribe(tmp_audio_path, **transcribe_kwargs)
-                # Materialize generator cleanly
-                segments_list = list(raw_segments)
-            except Exception as inf_err:
-                err_str = str(inf_err).lower()
-                log_msg("WARN", f"Primary inference encountered issue ({inf_err}). Retrying with CPU int8...")
-                # Invalidate any problematic model from cache
-                _MODEL_CACHE.clear()
-                cpu_model = get_whisper_model(model_size=model_name, device="cpu", compute_type="int8")
-                raw_segments, info = cpu_model.transcribe(tmp_audio_path, **transcribe_kwargs)
-                segments_list = list(raw_segments)
-        
-        all_words = []
-        segment_count = 0
-        
-        for segment in segments_list:
-            segment_count += 1
-            log_msg("TRANSCRIBE", f"Processed speech segment {segment_count}: '{segment.text.strip()}' ({segment.start:.2f}s - {segment.end:.2f}s)")
-            if segment.words:
-                for w in segment.words:
-                    raw_word_str = w.word
-                    display_word = strip_punctuation_token(raw_word_str) if remove_punctuation else raw_word_str
-                    if display_word.strip():
-                        all_words.append({
-                            "id": f"w-{uuid.uuid4().hex[:8]}",
-                            "word": raw_word_str,
-                            "_raw_word": raw_word_str,
-                            "start": round(float(w.start), 3),
-                            "end": round(float(w.end), 3),
-                            "confidence": round(float(w.probability), 3)
+            active_device, active_compute = get_model_runtime_info(model)
+            _check_cancelled()
+
+            def _run_incremental_inference(active_model: Any, dev_label: str, compute_label: str, is_retry: bool = False):
+                raw_segments, info = active_model.transcribe(tmp_audio_path, **transcribe_kwargs)
+                info_dur = float(getattr(info, "duration", 0.0) or 0.0)
+                total_dur = info_dur if info_dur > 0 else probed_dur
+                detected_lang = getattr(info, "language", None) or (language if (language and language != "auto") else "en")
+                detected_prob = round(float(getattr(info, "language_probability", 1.0) or 0.0), 3)
+                decode_mono_start = time.monotonic()
+
+                _emit({
+                    "stage": "transcribing",
+                    "stage_label": f"Transcribing with Whisper {model_name} ({dev_label.upper()} {compute_label})...",
+                    "model_name": model_name,
+                    "device": dev_label,
+                    "compute_type": compute_label,
+                    "percent": 0.0,
+                    "extract_percent": 100,
+                    "processed_seconds": 0.0,
+                    "total_duration": round(total_dur, 2),
+                    "elapsed_seconds": round(time.monotonic() - mono_start, 1),
+                    "eta_seconds": None,
+                    "realtime_speed": None,
+                    "language": detected_lang,
+                    "language_probability": detected_prob,
+                    "segment_count": 0,
+                    "word_count": 0,
+                    "reset_lines": is_retry,
+                })
+
+                collected_words = []
+                seg_count = 0
+                try:
+                    for segment in raw_segments:
+                        _check_cancelled()
+                        seg_count += 1
+                        seg_text = (getattr(segment, "text", "") or "").strip()
+                        seg_start = float(getattr(segment, "start", 0.0) or 0.0)
+                        seg_end = float(getattr(segment, "end", seg_start) or seg_start)
+                        log_msg("TRANSCRIBE", f"Processed speech segment {seg_count}: '{seg_text}' ({seg_start:.2f}s - {seg_end:.2f}s)")
+
+                        seg_words = getattr(segment, "words", None)
+                        if seg_words:
+                            for w in seg_words:
+                                raw_word_str = w.word
+                                display_word = strip_punctuation_token(raw_word_str) if remove_punctuation else raw_word_str
+                                if display_word.strip():
+                                    collected_words.append({
+                                        "id": f"w-{uuid.uuid4().hex[:8]}",
+                                        "word": raw_word_str,
+                                        "_raw_word": raw_word_str,
+                                        "start": round(float(w.start), 3),
+                                        "end": round(float(w.end), 3),
+                                        "confidence": round(float(w.probability), 3)
+                                    })
+
+                        now_mono = time.monotonic()
+                        proc_sec = min(seg_end, total_dur) if total_dur > 0 else seg_end
+                        pct = min(99.0, round((proc_sec / total_dur) * 100.0, 1)) if total_dur > 0 else 0.0
+                        decode_elapsed = max(0.05, now_mono - decode_mono_start)
+                        rt_speed = round(proc_sec / decode_elapsed, 2) if (proc_sec >= 1.5 and decode_elapsed >= 0.5) else None
+                        eta_sec = (
+                            round(max(0.0, total_dur - proc_sec) / rt_speed, 1)
+                            if (rt_speed and rt_speed > 0.05 and total_dur > 0)
+                            else None
+                        )
+
+                        _emit({
+                            "stage": "transcribing",
+                            "stage_label": f"Transcribing with Whisper {model_name}...",
+                            "model_name": model_name,
+                            "device": dev_label,
+                            "compute_type": compute_label,
+                            "percent": pct,
+                            "extract_percent": 100,
+                            "processed_seconds": round(proc_sec, 2),
+                            "total_duration": round(total_dur, 2),
+                            "elapsed_seconds": round(now_mono - mono_start, 1),
+                            "eta_seconds": eta_sec,
+                            "realtime_speed": rt_speed,
+                            "language": detected_lang,
+                            "language_probability": detected_prob,
+                            "segment_count": seg_count,
+                            "word_count": len(collected_words),
+                            "new_line": {
+                                "seq": seg_count,
+                                "start": round(seg_start, 2),
+                                "end": round(seg_end, 2),
+                                "text": seg_text,
+                            } if seg_text else None,
                         })
-                    
+                finally:
+                    close_fn = getattr(raw_segments, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+
+                return collected_words, total_dur, detected_lang, detected_prob, dev_label, compute_label
+
+            try:
+                all_words, final_duration, final_lang, final_prob, active_device, active_compute = _run_incremental_inference(
+                    model, active_device, active_compute, is_retry=False
+                )
+            except TranscriptionCancelledError:
+                raise
+            except Exception as inf_err:
+                log_msg("WARN", f"Primary inference encountered issue ({inf_err}). Retrying with CPU int8...")
+                _evict_model_cache()
+                _emit({
+                    "stage": "loading_model",
+                    "stage_label": "GPU fallback — loading Whisper on CPU (int8)...",
+                    "model_name": model_name,
+                    "device": "cpu",
+                    "compute_type": "int8",
+                    "percent": 0.0,
+                    "processed_seconds": 0.0,
+                    "total_duration": round(probed_dur, 2),
+                    "elapsed_seconds": round(time.monotonic() - mono_start, 1),
+                    "reset_lines": True,
+                })
+                cpu_model = get_whisper_model(model_size=model_name, device="cpu", compute_type="int8")
+                cpu_dev, cpu_comp = get_model_runtime_info(cpu_model)
+                _check_cancelled()
+                all_words, final_duration, final_lang, final_prob, active_device, active_compute = _run_incremental_inference(
+                    cpu_model, cpu_dev, cpu_comp, is_retry=True
+                )
+        finally:
+            _TRANSCRIBE_LOCK.release()
+
+        _check_cancelled()
+        _emit({
+            "stage": "chunking",
+            "stage_label": f"Formatting {len(all_words)} words into caption lines...",
+            "model_name": model_name,
+            "device": active_device,
+            "compute_type": active_compute,
+            "percent": 99.0,
+            "extract_percent": 100,
+            "processed_seconds": round(final_duration, 2),
+            "total_duration": round(final_duration, 2),
+            "elapsed_seconds": round(time.monotonic() - mono_start, 1),
+            "eta_seconds": 0.0,
+            "language": final_lang,
+            "language_probability": final_prob,
+            "word_count": len(all_words),
+        })
+
         log_msg("TRANSCRIBE", f"Applying short-form viral chunking to {len(all_words)} total words...")
         chunked_segments = chunk_word_tokens(all_words, max_words=max_words_per_segment, remove_punctuation=remove_punctuation)
-        
+
         t_elapsed = time.time() - t_start
         log_msg("SUCCESS", f"Transcription complete in {t_elapsed:.2f}s! ({len(chunked_segments)} caption segments generated)")
-        
+
+        _emit({
+            "stage": "done",
+            "stage_label": f"Complete ({len(chunked_segments)} caption blocks)",
+            "model_name": model_name,
+            "device": active_device,
+            "compute_type": active_compute,
+            "percent": 100.0,
+            "extract_percent": 100,
+            "processed_seconds": round(final_duration, 2),
+            "total_duration": round(final_duration, 2),
+            "elapsed_seconds": round(t_elapsed, 2),
+            "eta_seconds": 0.0,
+            "language": final_lang,
+            "language_probability": final_prob,
+            "word_count": len(all_words),
+        })
+
         return {
-            "language": info.language,
-            "language_probability": round(info.language_probability, 3),
-            "duration": round(info.duration, 2),
+            "language": final_lang,
+            "language_probability": final_prob,
+            "duration": round(final_duration, 2),
             "segments": chunked_segments,
             "total_words": len(all_words),
             "elapsed_seconds": round(t_elapsed, 2)
         }
+    except TranscriptionCancelledError:
+        log_msg("TRANSCRIBE", f"Transcription cancelled for '{os.path.basename(file_path)}'")
+        raise
     except Exception as e:
         log_msg("ERROR", f"Transcription failed: {str(e)}")
         raise

@@ -3,6 +3,7 @@ import { createCaptionScene } from './captionScene';
 import { detectEmojiForWord } from './emojiEngine';
 import { isPowerKeyword } from './emphasisEngine';
 import { loadAppleEmojiImage } from './appleEmojiHelper';
+import { isSortedSegments } from './animator';
 
 // Memoized per-segment layout cache keyed by style/canvas dimensions
 const layoutCache = new WeakMap();
@@ -114,6 +115,11 @@ export function findActiveSegment(segments = [], currentTime = 0) {
     if (currentTime >= (seg.start - 0.05) && currentTime <= (seg.end + 0.1)) {
       return seg;
     }
+  }
+
+  // Skip O(N) linear scans during silence gaps when segments are sorted
+  if (isSortedSegments(segments)) {
+    return null;
   }
 
   // Fallback linear scan in case segments are unsorted
@@ -850,8 +856,10 @@ export function renderPreviewOverlay({ canvas, scene, currentTime, isPlaying = f
   // Clear previous frame
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-  // Trigger font preloader in background if not cached yet
-  ensureFontLoaded(scene.style.fontFamily, scene.style.fontWeight, scene.style.fontStyle).catch(() => {});
+  // Trigger font preloader in background only if not already ready
+  if (!isFontFamilyReady(scene.style.fontFamily, scene.style.fontWeight, scene.style.fontStyle)) {
+    ensureFontLoaded(scene.style.fontFamily, scene.style.fontWeight, scene.style.fontStyle).catch(() => {});
+  }
 
   // Find active segment
   const activeSegment = findActiveSegment(scene.segments, currentTime);

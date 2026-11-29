@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
-import { renderPreviewOverlay } from '../engine/captionCanvasRenderer';
+import { renderPreviewOverlay, findActiveSegment } from '../engine/captionCanvasRenderer';
 import { createCaptionScene } from '../engine/captionScene';
 import { findActiveSegmentId } from '../engine/animator';
 import { ensureFontLoaded, onFontLoaded } from '../engine/fontLoader';
@@ -52,6 +52,7 @@ export const VideoPlayer = () => {
   const stageViewportRef = useRef(null);
   const isRenderingRef = useRef(false);
   const lastDrawnTimeRef = useRef(-1);
+  const wasCanvasEmptyRef = useRef(false);
 
   const {
     videoFile,
@@ -353,56 +354,134 @@ export const VideoPlayer = () => {
     return () => el.removeEventListener('wheel', onWheel);
   }, []);
 
-  // Render Canvas Caption Overlay Frame
-  const drawOverlay = useCallback((time) => {
-    if (!canvasRef.current) return;
+  // Cap preview overlay canvas backing pixels to viewport * dpr (preserving exact aspect ratio & scaleFactor = h / 1920)
+  // so 4K videos don't clear/shadow-blur 33 MB RGBA buffers at 60fps when previewed at ~450px.
+  const previewCanvasDims = useMemo(() => {
+    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    const desiredW = Math.max(64, Math.ceil(transform.displayW * dpr));
+    const desiredH = Math.max(64, Math.ceil(transform.displayH * dpr));
+    const scaleDown = Math.min(
+      1,
+      desiredW / Math.max(1, canonical.exportW),
+      desiredH / Math.max(1, canonical.exportH)
+    );
+    return {
+      width: Math.max(64, Math.round(canonical.exportW * scaleDown)),
+      height: Math.max(64, Math.round(canonical.exportH * scaleDown))
+    };
+  }, [transform.displayW, transform.displayH, canonical.exportW, canonical.exportH]);
+
+  // Memoize custom dictionary & emphasis keywords directly from customKeywordRules so CaptionCanvasRenderer layoutCache achieves >98% hit rate
+  const memoCustomDictionary = useMemo(() => {
+    const dict = {};
+    for (const r of customKeywordRules || []) {
+      if (r?.keyword && r?.emoji) {
+        const clean = String(r.keyword).toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (clean) dict[clean] = r.emoji;
+      }
+    }
+    return dict;
+  }, [customKeywordRules]);
+
+  const memoCustomEmphasisKeywords = useMemo(() => {
+    return (customKeywordRules || [])
+      .filter((r) => r?.isEmphasized)
+      .map((r) => String(r.keyword).toLowerCase().replace(/[^a-z0-9$%]/g, ''))
+      .filter(Boolean);
+  }, [customKeywordRules]);
+
+  // Memoize base CaptionScene outside 60fps drawOverlay so sanitizeStyle() never runs per-frame
+  const baseCaptionScene = useMemo(() => createCaptionScene({
+    style,
+    segments,
+    canvasSize: {
+      width: previewCanvasDims.width,
+      height: previewCanvasDims.height,
+      fps: videoFps || 30
+    },
+    currentTime: 0,
+    videoInfo: {
+      file: videoFile,
+      url: videoUrl,
+      duration
+    },
+    customDictionary: memoCustomDictionary,
+    customEmphasisKeywords: memoCustomEmphasisKeywords
+  }), [
+    style,
+    segments,
+    previewCanvasDims.width,
+    previewCanvasDims.height,
+    videoFps,
+    videoFile,
+    videoUrl,
+    duration,
+    memoCustomDictionary,
+    memoCustomEmphasisKeywords
+  ]);
+
+  // Render Canvas Caption Overlay Frame (reuses memoized baseCaptionScene & skips redundant empty clears)
+  const drawOverlay = useCallback((time, force = false) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
 
     try {
-      const customDict = typeof getCustomDictionary === 'function' ? getCustomDictionary() : {};
-      const customEmphasis = typeof getCustomEmphasisKeywords === 'function' ? getCustomEmphasisKeywords() : [];
+      const activeSegment = findActiveSegment(baseCaptionScene.segments, time);
+      if (!activeSegment) {
+        if (!force && wasCanvasEmptyRef.current) return;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          if (canvas.width !== baseCaptionScene.canvas.width || canvas.height !== baseCaptionScene.canvas.height) {
+            canvas.width = baseCaptionScene.canvas.width;
+            canvas.height = baseCaptionScene.canvas.height;
+          }
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+        wasCanvasEmptyRef.current = true;
+        return;
+      }
 
-      const scene = createCaptionScene({
-        style,
-        segments,
-        canvasSize: { width: canonical.exportW, height: canonical.exportH, fps: videoFps || 30 },
-        currentTime: time,
-        videoInfo: {
-          file: videoFile,
-          url: videoUrl,
-          duration
-        },
-        customDictionary: customDict,
-        customEmphasisKeywords: customEmphasis
-      });
+      wasCanvasEmptyRef.current = false;
+      const fps = baseCaptionScene.canvas.fps || 30;
+      const frameScene = {
+        ...baseCaptionScene,
+        timing: {
+          currentTime: Number(time) || 0,
+          frameIndex: Math.max(0, Math.floor((Number(time) || 0) * fps)),
+          fps
+        }
+      };
 
       renderPreviewOverlay({
-        canvas: canvasRef.current,
-        scene,
+        canvas,
+        scene: frameScene,
         currentTime: time,
         isPlaying: useEditorStore.getState().isPlaying
       });
     } catch (err) {
       console.warn('Canvas render error:', err);
     }
-  }, [style, segments, canonical.exportW, canonical.exportH, videoFile, videoUrl, duration, videoFps, customKeywordRules, getCustomDictionary, getCustomEmphasisKeywords]);
+  }, [baseCaptionScene]);
 
-  // Re-render canvas when paused/seeking or on state / style changes
+  // Re-render canvas when paused/seeking or on state / style / canvas resize changes
   useEffect(() => {
+    lastDrawnTimeRef.current = -1;
+    wasCanvasEmptyRef.current = false;
     const state = useEditorStore.getState();
-    drawOverlay(state.currentTime);
+    drawOverlay(state.currentTime, true);
     const unsub = useEditorStore.subscribe((next, prev) => {
       if (!next.isPlaying && (next.currentTime !== prev.currentTime || prev.isPlaying)) {
-        drawOverlayRef.current?.(next.currentTime);
+        drawOverlayRef.current?.(next.currentTime, false);
       }
     });
     return unsub;
-  }, [drawOverlay, style, segments, aspectRatio, customKeywordRules]);
+  }, [drawOverlay]);
 
   // Ensure selected font (including Adobe CC / PC fonts) is loaded and redraw overlay when ready
   useEffect(() => {
     ensureFontLoaded(style?.fontFamily, style?.fontWeight || '900', style?.fontStyle || 'normal')
       .then(() => {
-        drawOverlayRef.current?.(useEditorStore.getState().currentTime);
+        drawOverlayRef.current?.(useEditorStore.getState().currentTime, true);
       })
       .catch(() => {});
   }, [style?.fontFamily, style?.fontWeight, style?.fontStyle]);
@@ -411,7 +490,7 @@ export const VideoPlayer = () => {
     return onFontLoaded((loadedFamily) => {
       const activeFamily = String(useEditorStore.getState().style?.fontFamily || '').trim().toLowerCase();
       if (!loadedFamily || String(loadedFamily).trim().toLowerCase() === activeFamily) {
-        drawOverlayRef.current?.(useEditorStore.getState().currentTime);
+        drawOverlayRef.current?.(useEditorStore.getState().currentTime, true);
       }
     });
   }, []);
@@ -791,8 +870,11 @@ export const VideoPlayer = () => {
         if (video.readyState >= 1 && !video.paused && !video.ended && !video.seeking && pendingSeekTimeRef.current === null) {
           const rawSource = video.currentTime;
           if (!clips) {
-            setCurrentTime(rawSource);
-            drawOverlayRef.current?.(rawSource);
+            if (Math.abs(rawSource - lastDrawnTimeRef.current) >= 0.0005) {
+              lastDrawnTimeRef.current = rawSource;
+              setCurrentTime(rawSource);
+              drawOverlayRef.current?.(rawSource);
+            }
           } else {
             const mapped = sourceToTimelineTime(rawSource, clips);
             const activeClip = clips[mapped.clipIndex];
@@ -807,8 +889,9 @@ export const VideoPlayer = () => {
                 const finalEnd = clips[clips.length - 1].end;
                 video.pause();
                 setIsPlaying(false);
+                lastDrawnTimeRef.current = finalEnd;
                 setCurrentTime(finalEnd);
-                drawOverlayRef.current?.(finalEnd);
+                drawOverlayRef.current?.(finalEnd, true);
               } else if (nextIdx >= 0) {
                 const nextClip = clips[nextIdx];
                 if (Math.abs(nextClip.sourceStart - rawSource) > 0.025) {
@@ -829,14 +912,17 @@ export const VideoPlayer = () => {
                   try {
                     video.currentTime = nextClip.sourceStart;
                   } catch (_) {}
+                  lastDrawnTimeRef.current = nextClip.start;
                   setCurrentTime(nextClip.start);
                   drawOverlayRef.current?.(nextClip.start);
-                } else {
+                } else if (Math.abs(nextClip.start - lastDrawnTimeRef.current) >= 0.0005) {
+                  lastDrawnTimeRef.current = nextClip.start;
                   setCurrentTime(nextClip.start);
                   drawOverlayRef.current?.(nextClip.start);
                 }
               }
-            } else {
+            } else if (Math.abs(mapped.timelineTime - lastDrawnTimeRef.current) >= 0.0005) {
+              lastDrawnTimeRef.current = mapped.timelineTime;
               setCurrentTime(mapped.timelineTime);
               drawOverlayRef.current?.(mapped.timelineTime);
             }
@@ -848,9 +934,11 @@ export const VideoPlayer = () => {
         const cur = useEditorStore.getState().currentTime;
         const nextTime = cur + delta * (playbackRate || 1.0);
         if (nextTime >= maxDur) {
+          lastDrawnTimeRef.current = 0;
           setCurrentTime(0);
           if (drawOverlayRef.current) drawOverlayRef.current(0);
         } else {
+          lastDrawnTimeRef.current = nextTime;
           setCurrentTime(nextTime);
           if (drawOverlayRef.current) drawOverlayRef.current(nextTime);
         }
@@ -868,13 +956,28 @@ export const VideoPlayer = () => {
   }, [isPlaying, videoUrl, isMediaLinked, mediaOffline, mediaLoadError, effectiveDuration, playbackRate, setCurrentTime, setIsPlaying]);
 
   // Unified seek helper (same coalesced pipeline as timeline scrubbing)
-  const seek = (time) => {
+  const seek = useCallback((time) => {
     useEditorStore.getState().seekTo(time);
-  };
+  }, []);
 
-  const handleSeekChange = (e) => {
+  const handleSeekChange = useCallback((e) => {
     seek(parseFloat(e.target.value));
-  };
+  }, [seek]);
+
+  const handleTransportSplitClip = useCallback(() => {
+    splitClipAtPlayhead();
+  }, [splitClipAtPlayhead]);
+
+  const handleSetPlaybackRate = useCallback((rate) => {
+    setPlaybackRate(rate);
+    if (videoRef.current) videoRef.current.playbackRate = rate;
+  }, [setPlaybackRate]);
+
+  const cutMarkerTimes = useMemo(() => getCutMarkerTimes(videoClips), [videoClips]);
+  const isVideoEditedFlag = useMemo(
+    () => isTimelineEdited(videoClips, sourceDuration || effectiveDuration),
+    [videoClips, sourceDuration, effectiveDuration]
+  );
 
   // Drag-to-position caption overlay
   const handleCaptionMouseDown = (e) => {
@@ -1648,11 +1751,11 @@ export const VideoPlayer = () => {
             </div>
           )}
 
-          {/* Canvas 2D Caption Overlay */}
+          {/* Canvas 2D Caption Overlay (viewport-capped backing resolution for crisp 60fps performance) */}
           <canvas
             ref={canvasRef}
-            width={canonical.exportW}
-            height={canonical.exportH}
+            width={previewCanvasDims.width}
+            height={previewCanvasDims.height}
             style={{
               position: 'absolute',
               inset: 0,
@@ -1756,19 +1859,16 @@ export const VideoPlayer = () => {
             volume={volume}
             isMuted={isMuted}
             playbackRate={playbackRate}
-            cutMarkerTimes={getCutMarkerTimes(videoClips)}
-            isVideoEdited={isTimelineEdited(videoClips, sourceDuration || effectiveDuration)}
-            onSplitClip={() => splitClipAtPlayhead()}
+            cutMarkerTimes={cutMarkerTimes}
+            isVideoEdited={isVideoEditedFlag}
+            onSplitClip={handleTransportSplitClip}
             onResetTrim={resetVideoClips}
             onTogglePlay={togglePlay}
             onSeek={seek}
             onSeekChange={handleSeekChange}
             onSetVolume={setVolume}
             onSetIsMuted={setIsMuted}
-            onSetPlaybackRate={(rate) => {
-              setPlaybackRate(rate);
-              if (videoRef.current) videoRef.current.playbackRate = rate;
-            }}
+            onSetPlaybackRate={handleSetPlaybackRate}
           />
         </div>
       )}

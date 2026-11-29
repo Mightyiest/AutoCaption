@@ -64,6 +64,13 @@ import { createCaptionScene } from '../engine/captionScene';
 import { videoSourceCache } from '../engine/videoSourceCache';
 import { BUILT_IN_FONTS, ensureFontLoaded } from '../engine/fontLoader';
 import { isTimelineEdited, getEditedDuration, projectSourceSegmentsToTimeline } from '../engine/clipTimeline';
+import { getProjectById } from '../engine/projectStorage';
+import {
+  runAsyncTranscription,
+  uploadVideoWithProgress,
+  formatDurationClock,
+  formatEtaShort
+} from '../engine/transcribeClient';
 
 const BACKEND_URL = 'http://127.0.0.1:8000';
 
@@ -87,6 +94,7 @@ const WHISPER_MODELS = [
 const LANGUAGE_OPTIONS = [
   { code: 'auto', label: 'Auto-Detect Spoken Language' },
   { code: 'en', label: 'English' },
+  { code: 'tl', label: 'Filipino / Tagalog' },
   { code: 'es', label: 'Spanish' },
   { code: 'fr', label: 'French' },
   { code: 'de', label: 'German' },
@@ -322,6 +330,7 @@ export const BatchExportModal = () => {
   const pollIntervalRef = useRef(null);
   const clientExporterRef = useRef(null);
   const activeJobIdRef = useRef(null);
+  const activeTranscribeAbortRef = useRef(null);
   const transcribeQueueRef = useRef([]);
   const isTranscribeWorkerRunningRef = useRef(false);
   const wasBatchModalOpenRef = useRef(false);
@@ -356,6 +365,12 @@ export const BatchExportModal = () => {
       if (activeJobIdRef.current) {
         fetch(`${BACKEND_URL}/api/render-cancel/${activeJobIdRef.current}`, { method: 'POST' }).catch(() => {});
         activeJobIdRef.current = null;
+      }
+      if (activeTranscribeAbortRef.current) {
+        try {
+          activeTranscribeAbortRef.current.abort();
+        } catch (_) {}
+        activeTranscribeAbortRef.current = null;
       }
       videoSourceCache.clear();
     };
@@ -552,31 +567,37 @@ export const BatchExportModal = () => {
     }
 
     // 3. Sync with updated projectsList from database ONLY for idle/pending items that don't have newer active state
+    const idsToHydrate = [];
     if (projectsList && projectsList.length > 0) {
       updatedQueue = updatedQueue.map((item) => {
         if (item.projectId && item.projectId !== activeProjectId && !activeStatuses.has(item.status)) {
           const p = projectsList.find((proj) => proj.id === item.projectId);
-          if (p && p.segments && p.segments.length > 0 && (!item.segments || item.segments.length === 0)) {
-            hasChanges = true;
-            return {
-              ...item,
-              projectTitle: p.title || item.projectTitle,
-              backendFilename: p.videoFilename || item.backendFilename || null,
-              videoFilename: p.videoFilename || item.videoFilename || null,
-              uploadedToBackend: Boolean(p.videoFilename || item.uploadedToBackend),
-              segments: p.segments,
-              style: p.style ? sanitizeStyle(p.style) : item.style,
-              presetId: p.activePresetId || item.presetId,
-              hasCustomStyle: Boolean(p.style || p.activePresetId),
-              width: p.width || p.videoWidth || item.width,
-              height: p.height || p.videoHeight || item.height,
-              fps: p.fps || p.videoFps || item.fps,
-              duration: p.duration || item.duration,
-              sourceDuration: p.sourceDuration || p.duration || item.sourceDuration || item.duration,
-              videoClips: (Array.isArray(p.videoClips) && p.videoClips.length > 0) ? p.videoClips : item.videoClips,
-              thumbnail: p.thumbnailUrl || item.thumbnail,
-              stageText: `Project captions updated (${p.segments.length} blocks)`
-            };
+          if (p && (!item.segments || item.segments.length === 0)) {
+            if (Array.isArray(p.segments) && p.segments.length > 0) {
+              hasChanges = true;
+              return {
+                ...item,
+                projectTitle: p.title || item.projectTitle,
+                backendFilename: p.videoFilename || item.backendFilename || null,
+                videoFilename: p.videoFilename || item.videoFilename || null,
+                uploadedToBackend: Boolean(p.videoFilename || item.uploadedToBackend),
+                segments: p.segments,
+                style: p.style ? sanitizeStyle(p.style) : item.style,
+                presetId: p.activePresetId || item.presetId,
+                hasCustomStyle: Boolean(p.style || p.activePresetId),
+                width: p.width || p.videoWidth || item.width,
+                height: p.height || p.videoHeight || item.height,
+                fps: p.fps || p.videoFps || item.fps,
+                duration: p.duration || item.duration,
+                sourceDuration: p.sourceDuration || p.duration || item.sourceDuration || item.duration,
+                videoClips: (Array.isArray(p.videoClips) && p.videoClips.length > 0) ? p.videoClips : item.videoClips,
+                thumbnail: p.thumbnailUrl || item.thumbnail,
+                stageText: `Project captions updated (${p.segments.length} blocks)`
+              };
+            }
+            if (Number(p.linesCount || 0) > 0) {
+              idsToHydrate.push({ itemId: item.id, projectId: p.id });
+            }
           }
         }
         return item;
@@ -585,6 +606,45 @@ export const BatchExportModal = () => {
 
     if (hasChanges) {
       setBatchQueue(updatedQueue);
+    }
+
+    if (idsToHydrate.length > 0) {
+      let cancelled = false;
+      Promise.all(
+        idsToHydrate.map(async ({ itemId, projectId }) => {
+          try {
+            const full = await getProjectById(projectId);
+            return full && Array.isArray(full.segments) && full.segments.length > 0
+              ? { itemId, full }
+              : null;
+          } catch (_) {
+            return null;
+          }
+        })
+      ).then((hydratedList) => {
+        if (cancelled) return;
+        const valid = hydratedList.filter(Boolean);
+        if (valid.length === 0) return;
+        const byItemId = new Map(valid.map((v) => [v.itemId, v.full]));
+        setBatchQueue(
+          (useEditorStore.getState().batchQueue || []).map((it) => {
+            const full = byItemId.get(it.id);
+            if (!full || activeStatuses.has(it.status) || (it.segments && it.segments.length > 0)) {
+              return it;
+            }
+            return {
+              ...it,
+              segments: full.segments,
+              style: full.style ? sanitizeStyle(full.style) : it.style,
+              presetId: full.activePresetId || it.presetId,
+              stageText: `Project captions ready (${full.segments.length} blocks)`
+            };
+          })
+        );
+      });
+      return () => {
+        cancelled = true;
+      };
     }
   }, [isBatchModalOpen, projectsList]);
 
@@ -1014,11 +1074,25 @@ export const BatchExportModal = () => {
     }
   };
 
-  // Handle Importing from Existing Projects Modal
-  const handleImportSelectedProjects = () => {
+  // Handle Importing from Existing Projects Modal (hydrate full segments if projectsList contains lightweight summaries)
+  const handleImportSelectedProjects = async () => {
     const projectsToQueue = projectsList.filter((p) => selectedProjectPickerIds.has(p.id));
     if (projectsToQueue.length > 0) {
-      addProjectsToBatchQueue(projectsToQueue);
+      const hydrated = await Promise.all(
+        projectsToQueue.map(async (p) => {
+          if (Array.isArray(p.segments) && p.segments.length > 0) {
+            return p;
+          }
+          if (p.id && Number(p.linesCount || 0) > 0) {
+            try {
+              const full = await getProjectById(p.id);
+              if (full) return { ...p, ...full };
+            } catch (_) {}
+          }
+          return p;
+        })
+      );
+      await addProjectsToBatchQueue(hydrated);
       setSelectedProjectPickerIds(new Set());
       setIsProjectPickerOpen(false);
     }
@@ -1145,7 +1219,14 @@ export const BatchExportModal = () => {
       pollIntervalRef.current = null;
     }
 
-    // 3. Cancel active backend render process if any
+    // 3. Cancel active backend render or transcription job if any
+    if (activeTranscribeAbortRef.current) {
+      try {
+        activeTranscribeAbortRef.current.abort();
+      } catch (_) {}
+      activeTranscribeAbortRef.current = null;
+    }
+
     const activeItem = getLiveQueue().find((i) => i.jobId && ['uploading', 'transcribing', 'chunking', 'rendering'].includes(i.status));
     const activeJobId = activeItem?.jobId || activeJobIdRef.current;
     if (activeJobId) {
@@ -1156,7 +1237,7 @@ export const BatchExportModal = () => {
     // 4. Immediately reset all active & processing items back to clean status with zero freeze
     setQueue((prev) => prev.map((it) => {
       if (['uploading', 'transcribing', 'chunking', 'rendering'].includes(it.status)) {
-        return { ...it, status: 'pending', stageText: 'Cancelled', progress: 0 };
+        return { ...it, status: 'pending', stageText: 'Cancelled', progress: 0, transcribeStats: null };
       }
       return it;
     }));
@@ -1179,157 +1260,209 @@ export const BatchExportModal = () => {
     let backendFilename = currentItem.backendFilename || currentItem.videoFilename || currentItem.name;
     let uploadedToBackend = Boolean(currentItem.uploadedToBackend || currentItem.backendFilename || currentItem.linkedPath);
 
-    if (currentItem.file instanceof File && !currentItem.linkedPath && !uploadedToBackend) {
+    const abortController = new AbortController();
+    activeTranscribeAbortRef.current = abortController;
+
+    try {
+      if (currentItem.file instanceof File && !currentItem.linkedPath && !uploadedToBackend) {
+        updateItemState({
+          status: 'uploading',
+          progress: standalone ? 4 : 2,
+          stageText: 'Uploading video for transcription...',
+          transcribeStats: null
+        });
+
+        const upData = await uploadVideoWithProgress(currentItem.file, {
+          signal: abortController.signal,
+          onProgress: ({ percent }) => {
+            if (isCancelledRef.current) return;
+            const mapped = standalone
+              ? Math.round(percent * 0.15)
+              : Math.round(percent * 0.08);
+            updateItemState({
+              status: 'uploading',
+              progress: mapped,
+              stageText: `Uploading video (${percent}%)...`
+            });
+          }
+        });
+        backendFilename = upData.video_filename;
+        uploadedToBackend = true;
+        updateItemState({
+          backendFilename,
+          videoFilename: backendFilename,
+          uploadedToBackend: true
+        });
+      }
+
+      if (isCancelledRef.current || abortController.signal.aborted) return null;
+
+      const targetModel = settings.whisperModel || 'base';
+      if (typeof ensureModelDownloaded === 'function') {
+        await ensureModelDownloaded(targetModel, (dlState) => {
+          if (isCancelledRef.current) return;
+          const dlPct = Math.max(0, Math.min(100, Number(dlState?.percent) || 0));
+          updateItemState({
+            status: 'transcribing',
+            progress: standalone ? (15 + Math.round(dlPct * 0.15)) : (8 + Math.round(dlPct * 0.06)),
+            stageText: `Downloading Whisper '${targetModel}' (${dlPct}%)...`
+          });
+        });
+      }
+
+      if (isCancelledRef.current || abortController.signal.aborted) return null;
+
       updateItemState({
-        status: 'uploading',
-        progress: standalone ? 15 : 8,
-        stageText: 'Uploading video for transcription...'
+        status: 'transcribing',
+        progress: standalone ? 18 : 12,
+        stageText: `Preparing Whisper (${targetModel})...`,
+        transcribeStats: {
+          stage: 'extracting_audio',
+          processedSeconds: 0,
+          totalDuration: currentItem.duration || 0,
+          etaSeconds: null,
+          realtimeSpeed: null,
+          language: null,
+          languageProbability: null,
+          latestLineText: '',
+          modelName: targetModel
+        }
       });
 
-      const formData = new FormData();
-      formData.append('file', currentItem.file);
-      const uploadRes = await fetch(`${BACKEND_URL}/api/upload-video`, {
-        method: 'POST',
-        body: formData
+      const transData = await runAsyncTranscription({
+        videoFilename: backendFilename,
+        linkedPath: currentItem.linkedPath || null,
+        modelName: targetModel,
+        language: settings.language === 'auto' ? null : settings.language,
+        maxWordsPerSegment: settings.maxWordsPerLine || 3,
+        removePunctuation: settings.removePunctuation,
+        signal: abortController.signal,
+        onProgress: (snap) => {
+          if (isCancelledRef.current) return;
+          const rawPct = Math.max(0, Math.min(100, Number(snap.percent || 0)));
+          const mappedPct = standalone
+            ? Math.min(92, 18 + Math.round(rawPct * 0.72))
+            : Math.min(42, 12 + Math.round(rawPct * 0.28));
+          const lastLn = Array.isArray(snap.recentLines) && snap.recentLines.length > 0
+            ? snap.recentLines[snap.recentLines.length - 1]
+            : null;
+          const stageMsg = snap.stage === 'transcribing' && snap.totalDuration > 0
+            ? `Whisper (${targetModel}) • ${formatDurationClock(snap.processedSeconds)} / ${formatDurationClock(snap.totalDuration)}`
+            : (snap.stageLabel || `Transcribing audio (${targetModel})...`);
+
+          updateItemState({
+            status: 'transcribing',
+            progress: mappedPct,
+            stageText: stageMsg,
+            transcribeStats: {
+              stage: snap.stage,
+              processedSeconds: snap.processedSeconds || 0,
+              totalDuration: snap.totalDuration || currentItem.duration || 0,
+              etaSeconds: snap.etaSeconds,
+              realtimeSpeed: snap.realtimeSpeed,
+              language: snap.language,
+              languageProbability: snap.languageProbability,
+              device: snap.device,
+              latestLineText: lastLn?.text || '',
+              latestLineStart: lastLn?.start ?? null,
+              modelName: snap.modelName || targetModel
+            }
+          });
+        }
       });
-      if (!uploadRes.ok) {
-        const errData = await uploadRes.json().catch(() => ({}));
-        throw new Error(errData.detail || 'Failed to upload video file');
-      }
-      const upData = await uploadRes.json();
-      backendFilename = upData.video_filename;
-      uploadedToBackend = true;
+
+      const rawSegments = transData.segments || [];
+      const transDuration = transData.duration || currentItem.duration || 10;
+
+      if (isCancelledRef.current || abortController.signal.aborted) return null;
+
       updateItemState({
+        status: 'chunking',
+        progress: standalone ? 94 : 44,
+        stageText: 'Chunking words & applying cleanup rules...',
+        transcribeStats: null
+      });
+
+      const latestPreChunkItem = getLiveQueue().find((it) => it.id === itemId) || currentItem;
+      const itemHasClipEdits = isTimelineEdited(
+        latestPreChunkItem.videoClips,
+        latestPreChunkItem.sourceDuration || transDuration
+      );
+      const projectedRawSegments = itemHasClipEdits
+        ? projectSourceSegmentsToTimeline(rawSegments, latestPreChunkItem.videoClips)
+        : rawSegments;
+      const effectiveDuration = itemHasClipEdits
+        ? getEditedDuration(latestPreChunkItem.videoClips, latestPreChunkItem.sourceDuration || transDuration)
+        : transDuration;
+
+      const allWords = extractAllWords(projectedRawSegments, settings.removePunctuation);
+      let styledSegments = chunkWordsIntoSegments(
+        allWords,
+        settings.maxWordsPerLine || 3,
+        1.0,
+        settings.removePunctuation
+      );
+
+      const activeCleanupRules = (useEditorStore.getState().cleanupRules || []).filter((r) => r.enabled);
+      if (settings.applyCleanupRules !== false && activeCleanupRules.length > 0) {
+        styledSegments = applyCleanupRulesToSegments(styledSegments, activeCleanupRules).segments;
+      }
+
+      if (settings.autoEmojiEnabled) {
+        styledSegments = autoAssignEmojis(styledSegments, { customDictionary });
+      }
+      if (settings.autoEmphasisEnabled) {
+        styledSegments = autoApplyEmphasis(styledSegments, { customKeywords: customEmphasisKeywords });
+      }
+
+      const latestItem = getLiveQueue().find((it) => it.id === itemId) || latestPreChunkItem;
+      const finalStyle = getEffectiveStyleForItem(latestItem, settings);
+
+      if (latestItem.projectId) {
+        syncBatchItemToProject(latestItem.projectId, {
+          segments: styledSegments,
+          style: finalStyle,
+          activePresetId: latestItem.presetId || settings.presetId,
+          videoFilename: uploadedToBackend ? backendFilename : null,
+          width: latestItem.width,
+          height: latestItem.height,
+          fps: latestItem.fps,
+          duration: effectiveDuration,
+          thumbnailUrl: latestItem.thumbnail,
+          captionSnippet: styledSegments[0]?.text || ''
+        });
+      }
+
+      updateItemState({
+        status: standalone ? 'pending' : 'chunking',
+        progress: standalone ? 0 : 45,
+        stageText: `Captioned (${styledSegments.length} blocks) — Ready to preview & export`,
+        segments: styledSegments,
+        duration: effectiveDuration,
+        sourceDuration: latestItem.sourceDuration || transDuration,
         backendFilename,
         videoFilename: backendFilename,
-        uploadedToBackend: true
+        uploadedToBackend,
+        transcribeStats: null,
+        error: null
       });
+
+      return {
+        styledSegments,
+        transDuration: effectiveDuration,
+        backendFilename,
+        uploadedToBackend
+      };
+    } catch (err) {
+      if (err?.name === 'AbortError' || isCancelledRef.current) {
+        return null;
+      }
+      throw err;
+    } finally {
+      if (activeTranscribeAbortRef.current === abortController) {
+        activeTranscribeAbortRef.current = null;
+      }
     }
-
-    if (isCancelledRef.current) return null;
-
-    const targetModel = settings.whisperModel || 'base';
-    if (typeof ensureModelDownloaded === 'function') {
-      await ensureModelDownloaded(targetModel, (dlState) => {
-        if (isCancelledRef.current) return;
-        const dlPct = Math.max(0, Math.min(100, Number(dlState?.percent) || 0));
-        updateItemState({
-          status: 'transcribing',
-          progress: standalone ? (20 + Math.round(dlPct * 0.25)) : (10 + Math.round(dlPct * 0.1)),
-          stageText: `Downloading Whisper '${targetModel}' (${dlPct}%)...`
-        });
-      });
-    }
-
-    if (isCancelledRef.current) return null;
-
-    updateItemState({
-      status: 'transcribing',
-      progress: standalone ? 50 : 20,
-      stageText: `Transcribing audio (${targetModel})...`
-    });
-
-    const transcribePayload = {
-      video_filename: backendFilename,
-      model_name: targetModel,
-      language: settings.language === 'auto' ? null : settings.language,
-      max_words_per_segment: settings.maxWordsPerLine || 3,
-      remove_punctuation: settings.removePunctuation,
-      linked_path: currentItem.linkedPath || null
-    };
-
-    const transRes = await fetch(`${BACKEND_URL}/api/transcribe-saved`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(transcribePayload)
-    });
-
-    if (!transRes.ok) {
-      const errData = await transRes.json().catch(() => ({}));
-      throw new Error(errData.detail || 'Whisper speech transcription failed');
-    }
-
-    const transData = await transRes.json();
-    const rawSegments = transData.segments || [];
-    const transDuration = transData.duration || currentItem.duration || 10;
-
-    if (isCancelledRef.current) return null;
-
-    updateItemState({
-      status: 'chunking',
-      progress: standalone ? 85 : 40,
-      stageText: 'Chunking words & applying cleanup rules...'
-    });
-
-    const latestPreChunkItem = getLiveQueue().find((it) => it.id === itemId) || currentItem;
-    const itemHasClipEdits = isTimelineEdited(
-      latestPreChunkItem.videoClips,
-      latestPreChunkItem.sourceDuration || transDuration
-    );
-    const projectedRawSegments = itemHasClipEdits
-      ? projectSourceSegmentsToTimeline(rawSegments, latestPreChunkItem.videoClips)
-      : rawSegments;
-    const effectiveDuration = itemHasClipEdits
-      ? getEditedDuration(latestPreChunkItem.videoClips, latestPreChunkItem.sourceDuration || transDuration)
-      : transDuration;
-
-    const allWords = extractAllWords(projectedRawSegments, settings.removePunctuation);
-    let styledSegments = chunkWordsIntoSegments(
-      allWords,
-      settings.maxWordsPerLine || 3,
-      1.0,
-      settings.removePunctuation
-    );
-
-    const activeCleanupRules = (useEditorStore.getState().cleanupRules || []).filter((r) => r.enabled);
-    if (settings.applyCleanupRules !== false && activeCleanupRules.length > 0) {
-      styledSegments = applyCleanupRulesToSegments(styledSegments, activeCleanupRules).segments;
-    }
-
-    if (settings.autoEmojiEnabled) {
-      styledSegments = autoAssignEmojis(styledSegments, { customDictionary });
-    }
-    if (settings.autoEmphasisEnabled) {
-      styledSegments = autoApplyEmphasis(styledSegments, { customKeywords: customEmphasisKeywords });
-    }
-
-    const latestItem = getLiveQueue().find((it) => it.id === itemId) || latestPreChunkItem;
-    const finalStyle = getEffectiveStyleForItem(latestItem, settings);
-
-    if (latestItem.projectId) {
-      syncBatchItemToProject(latestItem.projectId, {
-        segments: styledSegments,
-        style: finalStyle,
-        activePresetId: latestItem.presetId || settings.presetId,
-        videoFilename: uploadedToBackend ? backendFilename : null,
-        width: latestItem.width,
-        height: latestItem.height,
-        fps: latestItem.fps,
-        duration: effectiveDuration,
-        thumbnailUrl: latestItem.thumbnail,
-        captionSnippet: styledSegments[0]?.text || ''
-      });
-    }
-
-    updateItemState({
-      status: standalone ? 'pending' : 'chunking',
-      progress: standalone ? 0 : 45,
-      stageText: `Captioned (${styledSegments.length} blocks) — Ready to preview & export`,
-      segments: styledSegments,
-      duration: effectiveDuration,
-      sourceDuration: latestItem.sourceDuration || transDuration,
-      backendFilename,
-      videoFilename: backendFilename,
-      uploadedToBackend,
-      error: null
-    });
-
-    return {
-      styledSegments,
-      transDuration: effectiveDuration,
-      backendFilename,
-      uploadedToBackend
-    };
   };
 
   // Sequential background auto-transcription worker (runs immediately on upload/link when enabled or on Transcribe All)
@@ -2833,24 +2966,64 @@ export const BatchExportModal = () => {
                         </div>
                       </div>
 
-                      {/* Active Progress Bar */}
+                      {/* Active Progress Bar + Live Transcription Telemetry */}
                       {isItemActive && (
-                        <div style={{ marginTop: '2px' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: 'var(--text-secondary)', marginBottom: '2px' }}>
-                            <span>{item.stageText}</span>
-                            <span style={{ fontWeight: '700', color: '#A855F7' }}>{item.progress}%</span>
+                        <div style={{ marginTop: '2px', display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '10px', color: 'var(--text-secondary)', gap: '6px' }}>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.stageText}</span>
+                            <span style={{ fontWeight: '700', color: '#A855F7', flexShrink: 0, fontFamily: 'SF Mono, monospace', fontVariantNumeric: 'tabular-nums' }}>{item.progress}%</span>
                           </div>
-                          <div style={{ width: '100%', height: '3px', borderRadius: '999px', backgroundColor: 'var(--bg-surface)', overflow: 'hidden' }}>
+                          <div style={{ width: '100%', height: '4px', borderRadius: '999px', backgroundColor: 'var(--bg-surface)', overflow: 'hidden' }}>
                             <div
                               style={{
                                 width: `${item.progress}%`,
                                 height: '100%',
-                                backgroundColor: '#A855F7',
+                                background: item.status === 'transcribing'
+                                  ? 'linear-gradient(90deg, #38BDF8, #A855F7)'
+                                  : '#A855F7',
                                 borderRadius: '999px',
                                 transition: 'width 200ms ease'
                               }}
                             />
                           </div>
+                          {item.status === 'transcribing' && item.transcribeStats && (
+                            <>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '9.5px', color: 'var(--text-tertiary)', fontFamily: 'SF Mono, monospace', fontVariantNumeric: 'tabular-nums' }}>
+                                <span>
+                                  {item.transcribeStats.language ? `${String(item.transcribeStats.language).toUpperCase()}` : ''}
+                                  {item.transcribeStats.languageProbability ? ` ${Math.round(item.transcribeStats.languageProbability * 100)}%` : ''}
+                                  {item.transcribeStats.device ? ` • ${String(item.transcribeStats.device).toUpperCase()}` : ''}
+                                </span>
+                                <span>
+                                  {item.transcribeStats.realtimeSpeed ? `${Number(item.transcribeStats.realtimeSpeed).toFixed(1)}×` : ''}
+                                  {item.transcribeStats.etaSeconds != null ? ` • ETA ${formatEtaShort(item.transcribeStats.etaSeconds)}` : ''}
+                                </span>
+                              </div>
+                              {item.transcribeStats.latestLineText && (
+                                <div
+                                  style={{
+                                    fontSize: '10px',
+                                    color: 'var(--text-secondary)',
+                                    backgroundColor: 'rgba(0, 0, 0, 0.22)',
+                                    border: '1px solid var(--border-subtle)',
+                                    borderRadius: '4px',
+                                    padding: '2px 6px',
+                                    whiteSpace: 'nowrap',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis'
+                                  }}
+                                  title={item.transcribeStats.latestLineText}
+                                >
+                                  {item.transcribeStats.latestLineStart != null && (
+                                    <span style={{ color: '#38BDF8', fontFamily: 'SF Mono, monospace', marginRight: '5px' }}>
+                                      [{formatDurationClock(item.transcribeStats.latestLineStart)}]
+                                    </span>
+                                  )}
+                                  {item.transcribeStats.latestLineText}
+                                </div>
+                              )}
+                            </>
+                          )}
                         </div>
                       )}
                     </div>
@@ -4813,7 +4986,10 @@ export const BatchExportModal = () => {
                     {filteredPickerProjects.map((proj) => {
                       const isSelected = selectedProjectPickerIds.has(proj.id);
                       const isAlreadyQueued = queue.some((q) => q.projectId === proj.id);
-                      const hasCaptions = proj.segments && Array.isArray(proj.segments) && proj.segments.length > 0;
+                      const captionCount = Array.isArray(proj.segments)
+                        ? proj.segments.length
+                        : Number(proj.linesCount || 0);
+                      const hasCaptions = captionCount > 0;
                       const aspect = proj.aspectRatio || '9:16';
                       const durText = typeof proj.duration === 'number' ? formatDuration(proj.duration) : (proj.duration || '00:30');
 
@@ -4872,7 +5048,7 @@ export const BatchExportModal = () => {
                                 <span>{durText}</span>
                               </div>
                               <div style={{ fontSize: '9.5px', color: hasCaptions ? '#10B981' : 'var(--text-tertiary)', marginTop: '2px' }}>
-                                {hasCaptions ? `✓ ${proj.segments.length} caption blocks` : '• No captions yet'}
+                                {hasCaptions ? `✓ ${captionCount} caption blocks` : '• No captions yet'}
                               </div>
                             </div>
 

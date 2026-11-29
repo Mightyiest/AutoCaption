@@ -36,16 +36,44 @@ export async function getAllProjects() {
     const res = await fetch(`${BACKEND_URL}/api/projects`);
     if (res.ok) {
       const data = await res.json();
-      if (data && Array.isArray(data.projects) && data.projects.length > 0) {
+      if (data && Array.isArray(data.projects)) {
         const backendProjects = data.projects.filter(p => !isDemoPlaceholder(p.id));
-        
-        // Sync to IndexedDB for seamless offline caching
+        const backendIdSet = new Set(backendProjects.map(p => p.id));
+
+        // Sync to IndexedDB for seamless offline caching without clobbering cached segments
         try {
           const db = await openIndexedDB();
-          const writeTx = db.transaction(STORE_NAME, 'readwrite');
-          const writeStore = writeTx.objectStore(STORE_NAME);
-          backendProjects.forEach(p => writeStore.put(p));
+          await new Promise((resolve) => {
+            const tx = db.transaction(STORE_NAME, 'readwrite');
+            const store = tx.objectStore(STORE_NAME);
+            const allReq = store.getAll();
+            allReq.onsuccess = () => {
+              const existingList = Array.isArray(allReq.result) ? allReq.result : [];
+              const existingMap = new Map(existingList.map((item) => [item.id, item]));
+              for (const existing of existingList) {
+                if (!backendIdSet.has(existing.id)) {
+                  store.delete(existing.id);
+                }
+              }
+              for (const p of backendProjects) {
+                const prev = existingMap.get(p.id);
+                const merged = (!Array.isArray(p.segments) && Array.isArray(prev?.segments))
+                  ? { ...prev, ...p, segments: prev.segments }
+                  : p;
+                store.put(merged);
+              }
+            };
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          });
         } catch (_) {}
+
+        if (backendProjects.length === 0) {
+          try {
+            localStorage.removeItem(STORAGE_KEY_LOCAL);
+          } catch (_) {}
+          return [];
+        }
 
         backendProjects.sort((a, b) => new Date(b.updated_at || b.updatedAt || 0) - new Date(a.updated_at || a.updatedAt || 0));
         return backendProjects;
@@ -151,6 +179,7 @@ export async function saveProject(project) {
     createdAt: project.createdAt || now
   };
 
+  let savedToIndexedDB = false;
   try {
     const db = await openIndexedDB();
     await new Promise((resolve, reject) => {
@@ -160,48 +189,47 @@ export async function saveProject(project) {
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
+    savedToIndexedDB = true;
   } catch (err) {
-    console.warn('IndexedDB save failed, using localStorage:', err);
+    console.warn('IndexedDB save failed, using localStorage fallback:', err);
   }
 
-  // Also sync lightweight summary to localStorage without blocking on network getAllProjects()
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY_LOCAL);
-    const existing = saved ? JSON.parse(saved) : [];
-    const all = Array.isArray(existing) ? existing : [];
-    const summaryProj = {
-      ...fullProj,
-      segments: (fullProj.segments || []).slice(0, 50)
-    };
-    const idx = all.findIndex(p => p.id === fullProj.id);
-    if (idx >= 0) {
-      all[idx] = summaryProj;
-    } else {
-      all.unshift(summaryProj);
-    }
+  // Only write lightweight metadata-only fallback to localStorage if IndexedDB is unavailable
+  if (!savedToIndexedDB) {
     try {
-      localStorage.setItem(STORAGE_KEY_LOCAL, JSON.stringify(all));
-    } catch (quotaErr) {
-      // If quota exceeded, store compact metadata-only list
-      const minimal = all.slice(0, 20).map(p => ({
-        id: p.id,
-        title: p.title,
-        updatedAt: p.updatedAt,
-        createdAt: p.createdAt,
-        aspectRatio: p.aspectRatio,
-        duration: p.duration,
-        videoFilename: p.videoFilename
-      }));
-      localStorage.setItem(STORAGE_KEY_LOCAL, JSON.stringify(minimal));
+      const saved = localStorage.getItem(STORAGE_KEY_LOCAL);
+      const existing = saved ? JSON.parse(saved) : [];
+      const all = Array.isArray(existing) ? existing : [];
+      const { segments: _omitSegments, ...summaryProj } = fullProj;
+      const idx = all.findIndex(p => p.id === fullProj.id);
+      if (idx >= 0) {
+        all[idx] = summaryProj;
+      } else {
+        all.unshift(summaryProj);
+      }
+      try {
+        localStorage.setItem(STORAGE_KEY_LOCAL, JSON.stringify(all));
+      } catch (quotaErr) {
+        const minimal = all.slice(0, 20).map(p => ({
+          id: p.id,
+          title: p.title,
+          updatedAt: p.updatedAt,
+          createdAt: p.createdAt,
+          aspectRatio: p.aspectRatio,
+          duration: p.duration,
+          videoFilename: p.videoFilename
+        }));
+        localStorage.setItem(STORAGE_KEY_LOCAL, JSON.stringify(minimal));
+      }
+    } catch (e) {
+      console.warn('localStorage save warning:', e);
     }
-  } catch (e) {
-    console.warn('localStorage save warning:', e);
   }
 
-  // Backend sync if available
+  // Backend sync if available (15s timeout to handle large multi-MB 37-minute projects)
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4000);
+    const timeout = setTimeout(() => controller.abort(), 15000);
     await fetch(`${BACKEND_URL}/api/projects`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

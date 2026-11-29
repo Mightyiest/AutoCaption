@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef, useEffect } from 'react';
 import { 
   Play, 
   Pause, 
@@ -12,7 +12,7 @@ import {
 import { formatTimecode } from '../engine/animator';
 import { useEditorStore } from '../store/useEditorStore';
 
-export const TransportControls = ({
+export const TransportControls = React.memo(({
   currentTime: propCurrentTime,
   duration = 0,
   isPlaying = false,
@@ -30,9 +30,39 @@ export const TransportControls = ({
   onSetIsMuted,
   onSetPlaybackRate
 }) => {
-  const storeCurrentTime = useEditorStore((s) => s.currentTime);
-  const currentTime = propCurrentTime !== undefined ? propCurrentTime : storeCurrentTime;
   const safeMax = Math.max(0.1, duration || 1);
+  const timeTextRef = useRef(null);
+  const rangeInputRef = useRef(null);
+
+  // Sync 60fps currentTime directly to DOM refs without re-rendering React tree
+  useEffect(() => {
+    const syncTime = (t) => {
+      const clamped = Math.max(0, Math.min(safeMax, Number(t) || 0));
+      if (timeTextRef.current) {
+        timeTextRef.current.textContent = formatTimecode(clamped);
+      }
+      if (rangeInputRef.current && document.activeElement !== rangeInputRef.current) {
+        rangeInputRef.current.value = String(clamped);
+      }
+    };
+
+    if (propCurrentTime !== undefined) {
+      syncTime(propCurrentTime);
+      return;
+    }
+
+    syncTime(useEditorStore.getState().currentTime);
+    return useEditorStore.subscribe((next, prev) => {
+      if (next.currentTime !== prev.currentTime) {
+        syncTime(next.currentTime);
+      }
+    });
+  }, [propCurrentTime, safeMax]);
+
+  const initialTime = propCurrentTime !== undefined
+    ? propCurrentTime
+    : useEditorStore.getState().currentTime;
+
   return (
     <div style={{
       width: '100%',
@@ -49,17 +79,26 @@ export const TransportControls = ({
     }}>
       {/* Scrubber Line with Cut Markers */}
       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-        <span style={{ fontSize: '11px', fontFamily: 'SF Mono, Menlo, monospace', fontWeight: '600', color: 'var(--text-primary)', minWidth: '46px' }}>
-          {formatTimecode(currentTime)}
+        <span
+          ref={timeTextRef}
+          style={{ fontSize: '11px', fontFamily: 'SF Mono, Menlo, monospace', fontWeight: '600', color: 'var(--text-primary)', minWidth: '46px' }}
+        >
+          {formatTimecode(initialTime)}
         </span>
         <div style={{ position: 'relative', flex: 1, display: 'flex', alignItems: 'center' }}>
           <input
+            ref={rangeInputRef}
             type="range"
             min={0}
             max={safeMax}
             step={0.02}
-            value={Math.min(safeMax, currentTime)}
-            onChange={onSeekChange}
+            defaultValue={Math.min(safeMax, initialTime)}
+            onChange={(e) => {
+              if (timeTextRef.current) {
+                timeTextRef.current.textContent = formatTimecode(parseFloat(e.target.value));
+              }
+              onSeekChange?.(e);
+            }}
             style={{
               width: '100%',
               cursor: 'pointer'
@@ -97,7 +136,10 @@ export const TransportControls = ({
         {/* Playback step, play/pause, & quick clip split */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
           <button
-            onClick={() => onSeek(Math.max(0, currentTime - 2))}
+            onClick={() => {
+              const cur = propCurrentTime !== undefined ? propCurrentTime : useEditorStore.getState().currentTime;
+              onSeek(Math.max(0, cur - 2));
+            }}
             className="btn-ghost"
             style={{ padding: '4px 6px', color: 'var(--text-secondary)' }}
             title="Step Back 2s (Left Arrow)"
@@ -122,7 +164,10 @@ export const TransportControls = ({
             {isPlaying ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" style={{ marginLeft: '2px' }} />}
           </button>
           <button
-            onClick={() => onSeek(Math.min(duration, currentTime + 2))}
+            onClick={() => {
+              const cur = propCurrentTime !== undefined ? propCurrentTime : useEditorStore.getState().currentTime;
+              onSeek(Math.min(duration, cur + 2));
+            }}
             className="btn-ghost"
             style={{ padding: '4px 6px', color: 'var(--text-secondary)' }}
             title="Step Forward 2s (Right Arrow)"
@@ -237,4 +282,4 @@ export const TransportControls = ({
       </div>
     </div>
   );
-};
+});

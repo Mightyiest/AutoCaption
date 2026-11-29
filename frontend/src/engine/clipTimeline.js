@@ -600,6 +600,7 @@ export function projectSourceSegmentsToTimeline(rawSourceSegments, videoClips) {
   if (!Array.isArray(videoClips) || videoClips.length === 0) return rawSourceSegments;
 
   const projected = [];
+  const seenIds = new Set();
 
   for (const seg of rawSourceSegments) {
     const words = Array.isArray(seg.words) ? seg.words : [];
@@ -610,7 +611,11 @@ export function projectSourceSegmentsToTimeline(rawSourceSegments, videoClips) {
       const s = roundMs(clip.start + (Math.max(clip.sourceStart, seg.start) - clip.sourceStart));
       const e = roundMs(clip.start + (Math.min(clip.sourceEnd, seg.end) - clip.sourceStart));
       if (e - s >= 0.04) {
-        projected.push({ ...seg, start: s, end: e });
+        const nextId = seenIds.has(seg.id)
+          ? `seg-${Math.random().toString(36).substring(2, 9)}`
+          : seg.id;
+        seenIds.add(nextId);
+        projected.push({ ...seg, id: nextId, start: s, end: e });
       }
       continue;
     }
@@ -621,11 +626,13 @@ export function projectSourceSegmentsToTimeline(rawSourceSegments, videoClips) {
 
     const flushGroup = () => {
       if (currentGroup.length === 0) return;
+      const nextId = seenIds.has(seg.id)
+        ? `seg-${Math.random().toString(36).substring(2, 9)}`
+        : seg.id;
+      seenIds.add(nextId);
       projected.push({
         ...seg,
-        id: projected.some((p) => p.id === seg.id)
-          ? `seg-${Math.random().toString(36).substring(2, 9)}`
-          : seg.id,
+        id: nextId,
         start: currentGroup[0].start,
         end: currentGroup[currentGroup.length - 1].end,
         text: currentGroup.map((w) => (w.word || '').trim()).filter(Boolean).join(' '),
@@ -673,14 +680,20 @@ export function unprojectTimelineSegmentsToSource(timelineSegments, videoClips, 
   if (!Array.isArray(videoClips) || videoClips.length === 0) return timelineSegments;
 
   const restored = [];
+  const seenIds = new Set();
   for (const seg of timelineSegments) {
     const words = Array.isArray(seg.words) ? seg.words : [];
     if (words.length === 0) {
       const mappedStart = timelineToSourceTime(seg.start, videoClips, sourceDuration);
       const mappedEnd = timelineToSourceTime(seg.end, videoClips, sourceDuration);
       if (mappedEnd.sourceTime > mappedStart.sourceTime) {
+        const nextId = seenIds.has(seg.id)
+          ? `seg-${Math.random().toString(36).substring(2, 9)}`
+          : seg.id;
+        seenIds.add(nextId);
         restored.push({
           ...seg,
+          id: nextId,
           start: mappedStart.sourceTime,
           end: mappedEnd.sourceTime
         });
@@ -693,11 +706,13 @@ export function unprojectTimelineSegmentsToSource(timelineSegments, videoClips, 
 
     const flushGroup = () => {
       if (currentGroup.length === 0) return;
+      const nextId = seenIds.has(seg.id)
+        ? `seg-${Math.random().toString(36).substring(2, 9)}`
+        : seg.id;
+      seenIds.add(nextId);
       restored.push({
         ...seg,
-        id: restored.some((r) => r.id === seg.id)
-          ? `seg-${Math.random().toString(36).substring(2, 9)}`
-          : seg.id,
+        id: nextId,
         start: currentGroup[0].start,
         end: currentGroup[currentGroup.length - 1].end,
         text: currentGroup.map((w) => (w.word || '').trim()).filter(Boolean).join(' '),

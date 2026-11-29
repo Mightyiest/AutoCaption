@@ -28,6 +28,8 @@ backend/storage/demo/*
 backend/storage/temp/*
 backend/storage/thumbnails/*
 !backend/storage/thumbnails/.gitkeep
+backend/storage/waveforms/*
+!backend/storage/waveforms/.gitkeep
 *.ass
 backend/*.ass
 backend/test_sub_out.mp4

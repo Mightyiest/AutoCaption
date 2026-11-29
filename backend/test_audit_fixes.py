@@ -137,7 +137,7 @@ class TestAuditFixes(unittest.TestCase):
             )
             self.assertEqual(res_head_open.status_code, 206)
             self.assertEqual(res_head_open.headers.get("accept-ranges"), "bytes")
-            self.assertEqual(res_head_open.headers.get("cache-control"), "no-store")
+            self.assertEqual(res_head_open.headers.get("cache-control"), "private, max-age=60")
             self.assertEqual(res_head_open.headers.get("content-range"), f"bytes 0-{len(payload_bytes) - 1}/{len(payload_bytes)}")
             self.assertEqual(res_head_open.content, payload_bytes)
 

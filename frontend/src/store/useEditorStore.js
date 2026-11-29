@@ -9,6 +9,7 @@ import { detectNativeVideoFps, videoSourceCache } from '../engine/videoSourceCac
 import { browseLocalFile, linkLocalPath, getStreamUrl, checkMediaStatus, isTempOrGeneratedName, isUuid } from '../engine/mediaLinker';
 import { getAllProjects, getProjectById, saveProject, deleteProject as dbDeleteProject, INITIAL_SHOWCASE_PROJECTS } from '../engine/projectStorage';
 import { BUILT_IN_FONTS, ensureFontLoaded, registerSystemFontLibrary } from '../engine/fontLoader';
+import { runAsyncTranscription } from '../engine/transcribeClient';
 import {
   createDefaultVideoClips,
   normalizeVideoClips,
@@ -18,19 +19,56 @@ import {
   applyClipSourceTrim,
   splitVideoClipAtTime,
   deleteVideoClip,
+  projectSourceSegmentsToTimeline,
   unprojectTimelineSegmentsToSource
 } from '../engine/clipTimeline';
 
 let _autoSaveTimer = null;
+let _autoSaveDeferredWhilePlaying = false;
 let _waveformReqId = 0;
 let _waveformAbortController = null;
+let _waveformSourceKey = null;
 let _importReqId = 0;
+let _loadProjectReqId = 0;
+let _loadingProjectId = null;
+let _transcribeAbortController = null;
 const _modelPollTimers = new Map();
 let _depTaskPollTimer = null;
 
 function safeRevokeBlobUrl(url) {
   if (url && typeof url === 'string' && url.startsWith('blob:')) {
     try { URL.revokeObjectURL(url); } catch (_) {}
+  }
+}
+
+function stripProjectSummary(proj) {
+  if (!proj || typeof proj !== 'object') return proj;
+  const { segments, ...rest } = proj;
+  const linesCount = typeof rest.linesCount === 'number'
+    ? rest.linesCount
+    : (Array.isArray(segments) ? segments.length : 0);
+  const wordsCount = typeof rest.wordsCount === 'number'
+    ? rest.wordsCount
+    : (Array.isArray(segments) ? segments.reduce((sum, s) => sum + (s?.words?.length || 0), 0) : 0);
+  const captionSnippet = rest.captionSnippet || (Array.isArray(segments) && segments[0]?.text ? segments[0].text : '');
+  return {
+    ...rest,
+    linesCount,
+    wordsCount,
+    captionSnippet
+  };
+}
+
+export function parseEditorHashProjectId(hashStr = null) {
+  const raw = hashStr !== null
+    ? String(hashStr || '')
+    : (typeof window !== 'undefined' ? window.location.hash : '');
+  const match = raw.match(/^#editor\/(.+)$/i);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]).trim() || null;
+  } catch (_) {
+    return match[1].trim() || null;
   }
 }
 
@@ -165,6 +203,16 @@ export function extractFirstFrameFromVideo(fileOrUrl, maxWidth = 480) {
 
       let resolved = false;
       const cleanUp = () => {
+        try {
+          video.pause();
+          video.onloadeddata = null;
+          video.onseeked = null;
+          video.oncanplay = null;
+          video.onerror = null;
+          video.src = '';
+          video.removeAttribute('src');
+          video.load();
+        } catch (_) {}
         if (isFile) {
           try { URL.revokeObjectURL(url); } catch (_) {}
         }
@@ -818,8 +866,78 @@ export const useEditorStore = create((set, get) => ({
     return { success: false, families: get().fontLibrary, counts: get().fontLibraryCounts };
   },
 
+  // Single-Instance Tab Lock State
+  tabInstanceStatus: 'checking', // 'checking' | 'active' | 'locked'
+  tabLockReason: null, // 'already_open' | 'taken_over' | null
+  tabLockOwnerMeta: null,
+  setTabInstanceState: (patch) => set((state) => ({
+    tabInstanceStatus: patch?.tabInstanceStatus !== undefined ? patch.tabInstanceStatus : state.tabInstanceStatus,
+    tabLockReason: patch?.tabLockReason !== undefined ? patch.tabLockReason : state.tabLockReason,
+    tabLockOwnerMeta: patch?.tabLockOwnerMeta !== undefined ? patch.tabLockOwnerMeta : state.tabLockOwnerMeta
+  })),
+  suspendForTabLock: async ({ reason = 'taken_over', ownerMeta = null } = {}) => {
+    const state = get();
+    // Pause any active media playback immediately
+    const media = state.mediaElement;
+    if (media && typeof media.pause === 'function') {
+      try { media.pause(); } catch (_) {}
+    }
+    // Abort any in-flight waveform extraction
+    if (_waveformAbortController) {
+      _waveformAbortController.abort();
+      _waveformAbortController = null;
+    }
+    _waveformReqId++;
+    // Clear background polling intervals
+    for (const timer of _modelPollTimers.values()) {
+      clearInterval(timer);
+    }
+    _modelPollTimers.clear();
+    if (_depTaskPollTimer) {
+      clearInterval(_depTaskPollTimer);
+      _depTaskPollTimer = null;
+    }
+    // Flush pending unsaved project changes once before locking
+    if (state.activeProjectId && (_autoSaveTimer || _autoSaveDeferredWhilePlaying || state.saveStatus === 'unsaved')) {
+      try {
+        await get().saveCurrentProject({ forceFlush: true });
+      } catch (_) {}
+    }
+    if (_autoSaveTimer) {
+      clearTimeout(_autoSaveTimer);
+      _autoSaveTimer = null;
+    }
+    _autoSaveDeferredWhilePlaying = false;
+    set((prev) => ({
+      tabInstanceStatus: 'locked',
+      tabLockReason: reason,
+      tabLockOwnerMeta: ownerMeta !== null ? ownerMeta : prev.tabLockOwnerMeta,
+      isPlaying: false,
+      isExtractingAudio: false
+    }));
+  },
+  resumeFromTabLock: async ({ tookOver = false } = {}) => {
+    set({
+      tabInstanceStatus: 'active',
+      tabLockReason: null,
+      tabLockOwnerMeta: null
+    });
+    const state = get();
+    if (state.backendAvailable) {
+      get().fetchModelsStatus();
+      get().fetchCustomPresets();
+      get().fetchCleanupRules();
+    }
+    await get().fetchProjectsList();
+    // If this tab took over while an editor project was already open, refresh from disk so edits from the yielded tab are loaded
+    const current = get();
+    if (tookOver && current.activeProjectId && current.currentView === 'editor') {
+      await get().loadProject(current.activeProjectId);
+    }
+  },
+
   // Project Management & Media Linking State
-  currentView: (typeof window !== 'undefined' && window.location.hash === '#editor') ? 'editor' : 'hub', // 'hub' | 'editor'
+  currentView: (typeof window !== 'undefined' && window.location.hash.toLowerCase().startsWith('#editor')) ? 'editor' : 'hub', // 'hub' | 'editor'
   activeProjectId: null,
   activeProjectTitle: 'Untitled Project',
   saveStatus: 'saved', // 'saved' | 'saving' | 'unsaved'
@@ -833,8 +951,8 @@ export const useEditorStore = create((set, get) => ({
   setVideoSnapshotUrl: (videoSnapshotUrl) => set({ videoSnapshotUrl }),
 
   triggerAutoSave: () => {
-    const { activeProjectId, saveStatus } = get();
-    if (!activeProjectId) return;
+    const { activeProjectId, saveStatus, tabInstanceStatus } = get();
+    if (!activeProjectId || tabInstanceStatus !== 'active') return;
     if (_autoSaveTimer) {
       clearTimeout(_autoSaveTimer);
     }
@@ -843,8 +961,15 @@ export const useEditorStore = create((set, get) => ({
     }
     _autoSaveTimer = setTimeout(() => {
       _autoSaveTimer = null;
-      get().saveCurrentProject();
-    }, 1500);
+      const cur = get();
+      if (!cur.activeProjectId || cur.tabInstanceStatus !== 'active') return;
+      // Defer heavy serialization while actively playing so playback stays smooth
+      if (cur.isPlaying) {
+        _autoSaveDeferredWhilePlaying = true;
+        return;
+      }
+      cur.saveCurrentProject();
+    }, 2500);
   },
 
   // UI State
@@ -1021,9 +1146,20 @@ export const useEditorStore = create((set, get) => ({
     const activeSessionUrl = get().videoUrl;
     const newItems = [];
 
-    for (const proj of projectsToAdd) {
-      if (!proj) continue;
-      if (currentQueue.some(i => i.projectId === proj.id)) continue;
+    for (const rawProj of projectsToAdd) {
+      if (!rawProj) continue;
+      if (currentQueue.some(i => i.projectId === rawProj.id)) continue;
+
+      // Projects list stores lightweight summaries; hydrate full segments/clips from storage on demand
+      let proj = rawProj;
+      if (rawProj.id && !Array.isArray(rawProj.segments)) {
+        try {
+          const hydrated = await getProjectById(rawProj.id);
+          if (hydrated && hydrated.id) {
+            proj = { ...rawProj, ...hydrated };
+          }
+        } catch (_) {}
+      }
 
       let streamUrl = (proj.videoUrl && (!proj.videoUrl.startsWith('blob:') || proj.videoUrl === activeSessionUrl))
         ? proj.videoUrl
@@ -1133,10 +1269,93 @@ export const useEditorStore = create((set, get) => ({
     }
   },
 
+  closeProject: async ({ saveBeforeClose = true, replaceHistory = false } = {}) => {
+    // Invalidate any in-flight loadProject() so it cannot reopen the editor after closing
+    _loadProjectReqId++;
+    _loadingProjectId = null;
+
+    const state = get();
+    const media = state.mediaElement;
+    if (media && typeof media.pause === 'function') {
+      try { media.pause(); } catch (_) {}
+    }
+
+    if (saveBeforeClose && state.activeProjectId && (_autoSaveTimer || _autoSaveDeferredWhilePlaying || state.saveStatus === 'unsaved')) {
+      try {
+        await get().saveCurrentProject({ forceFlush: true });
+      } catch (_) {}
+    }
+
+    if (_autoSaveTimer) {
+      clearTimeout(_autoSaveTimer);
+      _autoSaveTimer = null;
+    }
+    _autoSaveDeferredWhilePlaying = false;
+
+    if (_waveformAbortController) {
+      _waveformAbortController.abort();
+      _waveformAbortController = null;
+    }
+    _waveformReqId++;
+    _waveformSourceKey = null;
+
+    safeRevokeBlobUrl(get().videoUrl);
+    safeRevokeBlobUrl(get().lastExportResult?.exportResultUrl);
+    videoSourceCache.clear();
+
+    set({
+      activeProjectId: null,
+      activeProjectTitle: 'Untitled Project',
+      currentView: 'hub',
+      videoFile: null,
+      videoUrl: '',
+      videoFilename: null,
+      originalFilename: null,
+      linkedSourcePath: null,
+      isMediaLinked: false,
+      mediaOffline: false,
+      videoSnapshotUrl: null,
+      duration: 0.0,
+      sourceDuration: 0.0,
+      videoClips: [],
+      selectedClipId: null,
+      currentTime: 0.0,
+      seekRequestTime: null,
+      isPlaying: false,
+      segments: [],
+      selectedSegmentId: null,
+      selectedWordId: null,
+      audioPeaks: null,
+      isExtractingAudio: false,
+      historyPast: [],
+      historyFuture: [],
+      lastExportResult: null,
+      saveStatus: 'saved',
+      lastSavedTime: null
+    });
+
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem('autocaption_last_active_project_id');
+      } catch (_) {}
+      if (replaceHistory && window.history && typeof window.history.replaceState === 'function') {
+        window.history.replaceState(null, '', '#projects');
+      } else if (window.location.hash.toLowerCase() !== '#projects') {
+        window.location.hash = 'projects';
+      }
+    }
+  },
+
   setCurrentView: (currentView) => {
+    const { activeProjectId } = get();
     set({ currentView });
     if (typeof window !== 'undefined') {
-      window.location.hash = currentView === 'hub' ? 'projects' : 'editor';
+      const targetHash = currentView === 'hub'
+        ? '#projects'
+        : (activeProjectId ? `#editor/${encodeURIComponent(activeProjectId)}` : '#editor');
+      if (window.location.hash !== targetHash) {
+        window.location.hash = targetHash.slice(1);
+      }
     }
   },
 
@@ -1166,13 +1385,32 @@ export const useEditorStore = create((set, get) => ({
         } catch (_) {}
       }
 
-      set({ projectsList: list });
-      // Only auto-restore project into editor if the user is explicitly on the #editor hash route
+      const summaries = list.map(stripProjectSummary);
+      set({ projectsList: summaries });
+
+      // Never auto-open another project from stale localStorage; only load if URL explicitly targets #editor/<id>
       if (!get().activeProjectId && typeof window !== 'undefined') {
-        const hash = window.location.hash.toLowerCase();
-        const lastId = localStorage.getItem('autocaption_last_active_project_id');
-        if (hash === '#editor' && lastId && list.some(p => p.id === lastId)) {
-          get().loadProject(lastId);
+        const rawHash = window.location.hash;
+        const hashLower = rawHash.toLowerCase();
+        const explicitProjectId = parseEditorHashProjectId(rawHash);
+        if (explicitProjectId) {
+          if (summaries.some((p) => p.id === explicitProjectId)) {
+            get().loadProject(explicitProjectId);
+          } else {
+            if (window.history && typeof window.history.replaceState === 'function') {
+              window.history.replaceState(null, '', '#projects');
+            } else {
+              window.location.hash = 'projects';
+            }
+            set({ currentView: 'hub' });
+          }
+        } else if (hashLower === '#editor') {
+          if (window.history && typeof window.history.replaceState === 'function') {
+            window.history.replaceState(null, '', '#projects');
+          } else {
+            window.location.hash = 'projects';
+          }
+          set({ currentView: 'hub' });
         }
       }
     } catch (e) {
@@ -1181,9 +1419,24 @@ export const useEditorStore = create((set, get) => ({
   },
 
   loadProject: async (projectId) => {
+    if (!projectId) return false;
+    if (_loadingProjectId === projectId) return false;
+    const reqId = ++_loadProjectReqId;
+    _loadingProjectId = projectId;
     try {
       const proj = await getProjectById(projectId);
-      if (!proj) return;
+      if (reqId !== _loadProjectReqId) return false;
+      if (!proj) {
+        if (typeof window !== 'undefined' && parseEditorHashProjectId() === projectId) {
+          if (window.history && typeof window.history.replaceState === 'function') {
+            window.history.replaceState(null, '', '#projects');
+          } else {
+            window.location.hash = 'projects';
+          }
+          set({ currentView: 'hub' });
+        }
+        return false;
+      }
       
       const preset = getPresetById(proj.activePresetId, get().customPresets);
       const projectStyle = proj.style ? sanitizeStyle(proj.style) : { ...preset.style };
@@ -1211,6 +1464,7 @@ export const useEditorStore = create((set, get) => ({
       if (proj.isMediaLinked && proj.linkedSourcePath && get().backendAvailable) {
         try {
           const statusMap = await checkMediaStatus([proj.linkedSourcePath]);
+          if (reqId !== _loadProjectReqId) return false;
           const pNorm = proj.linkedSourcePath;
           const exists = statusMap[pNorm] ?? statusMap[pNorm.replace(/\\/g, '/')] ?? statusMap[pNorm.replace(/\//g, '\\')];
           if (exists !== undefined) {
@@ -1219,17 +1473,21 @@ export const useEditorStore = create((set, get) => ({
         } catch (_) {}
       }
 
+      if (reqId !== _loadProjectReqId) return false;
+
       const origFilename = proj.originalFilename || (proj.linkedSourcePath ? proj.linkedSourcePath.split(/[/\\]/).pop() : null) || (!isTempOrGeneratedName(proj.videoFilename) ? proj.videoFilename : null) || proj.title || 'Untitled Project';
 
       if (_autoSaveTimer) {
         clearTimeout(_autoSaveTimer);
         _autoSaveTimer = null;
       }
+      _autoSaveDeferredWhilePlaying = false;
       if (_waveformAbortController) {
         _waveformAbortController.abort();
         _waveformAbortController = null;
       }
       _waveformReqId++;
+      _waveformSourceKey = null;
 
       const prevVideoUrl = get().videoUrl;
       if (prevVideoUrl && prevVideoUrl !== streamUrl) {
@@ -1308,21 +1566,34 @@ export const useEditorStore = create((set, get) => ({
       }
 
       if (typeof window !== 'undefined') {
-        localStorage.setItem('autocaption_last_active_project_id', proj.id);
-        window.location.hash = 'editor';
+        try {
+          localStorage.setItem('autocaption_last_active_project_id', proj.id);
+        } catch (_) {}
+        const targetHash = `#editor/${encodeURIComponent(proj.id)}`;
+        if (window.location.hash !== targetHash) {
+          window.location.hash = targetHash.slice(1);
+        }
       }
+      return true;
     } catch (err) {
       console.error('Failed to load project:', err);
+      return false;
+    } finally {
+      if (_loadingProjectId === projectId && reqId === _loadProjectReqId) {
+        _loadingProjectId = null;
+      }
     }
   },
 
-  saveCurrentProject: async () => {
-    const { activeProjectId, activeProjectTitle, aspectRatio, duration, sourceDuration, videoClips, linkCaptionsToVideo, segments, style, activePresetId, videoFilename, videoUrl, linkedSourcePath, isMediaLinked, customKeywordRules, mediaElement, videoSnapshotUrl, videoBrightness, videoContrast } = get();
+  saveCurrentProject: async ({ forceFlush = false } = {}) => {
+    const { tabInstanceStatus, activeProjectId, activeProjectTitle, aspectRatio, duration, sourceDuration, videoClips, linkCaptionsToVideo, segments, style, activePresetId, videoFilename, videoUrl, linkedSourcePath, isMediaLinked, customKeywordRules, mediaElement, videoSnapshotUrl, videoBrightness, videoContrast } = get();
     if (!activeProjectId) return;
+    if (!forceFlush && tabInstanceStatus !== 'active') return;
     if (_autoSaveTimer) {
       clearTimeout(_autoSaveTimer);
       _autoSaveTimer = null;
     }
+    _autoSaveDeferredWhilePlaying = false;
 
     set({ saveStatus: 'saving' });
     try {
@@ -1367,10 +1638,11 @@ export const useEditorStore = create((set, get) => ({
       const existingIdx = currentList.findIndex((p) => p.id === activeProjectId);
       let updatedList = currentList;
       if (savedRecord) {
+        const summaryRecord = stripProjectSummary(savedRecord);
         if (existingIdx >= 0) {
-          updatedList = currentList.map((p) => (p.id === activeProjectId ? { ...p, ...savedRecord } : p));
+          updatedList = currentList.map((p) => (p.id === activeProjectId ? { ...p, ...summaryRecord } : p));
         } else {
-          updatedList = [savedRecord, ...currentList];
+          updatedList = [summaryRecord, ...currentList];
         }
       }
 
@@ -1387,6 +1659,8 @@ export const useEditorStore = create((set, get) => ({
   },
 
   createNewProject: async ({ aspect = '9:16', title = '', linkedPath = null, videoFile = null, videoFilename = null, videoUrl = null, presetId = 'default' } = {}) => {
+    _loadProjectReqId++;
+    _loadingProjectId = null;
     const newId = 'proj-' + Date.now();
     const effectiveLinkedPath = linkedPath || (videoFile && videoFile.path) || null;
     let streamUrl = videoUrl || '';
@@ -1397,11 +1671,13 @@ export const useEditorStore = create((set, get) => ({
       clearTimeout(_autoSaveTimer);
       _autoSaveTimer = null;
     }
+    _autoSaveDeferredWhilePlaying = false;
     if (_waveformAbortController) {
       _waveformAbortController.abort();
       _waveformAbortController = null;
     }
     _waveformReqId++;
+    _waveformSourceKey = null;
 
     const prevVideoUrl = get().videoUrl;
     if (prevVideoUrl && prevVideoUrl !== streamUrl) {
@@ -1450,10 +1726,11 @@ export const useEditorStore = create((set, get) => ({
       isMediaLinked: isLinked,
       captionSnippet: '',
       thumbnailUrl: newThumb,
-      isActive: true
+      isActive: false
     };
 
     const savedProj = await saveProject(newProj);
+    const summaryProj = savedProj ? stripProjectSummary(savedProj) : null;
 
     set((state) => ({
       activeProjectId: newId,
@@ -1485,14 +1762,17 @@ export const useEditorStore = create((set, get) => ({
       style: defaultStyle,
       activePresetId: selectedPreset.id,
       saveStatus: 'saved',
-      projectsList: savedProj ? [savedProj, ...(state.projectsList || []).filter((p) => p.id !== newId)] : state.projectsList
+      projectsList: summaryProj ? [summaryProj, ...(state.projectsList || []).filter((p) => p.id !== newId)] : state.projectsList
     }));
 
     if (streamUrl || videoFile) {
       get().extractAudioWaveform();
     }
     if (typeof window !== 'undefined') {
-      window.location.hash = 'editor';
+      try {
+        localStorage.setItem('autocaption_last_active_project_id', newId);
+      } catch (_) {}
+      window.location.hash = `editor/${encodeURIComponent(newId)}`;
     }
   },
 
@@ -1605,19 +1885,26 @@ export const useEditorStore = create((set, get) => ({
   deleteCurrentProject: async (projectId) => {
     const idToDelete = projectId || get().activeProjectId;
     if (!idToDelete) return;
-    await dbDeleteProject(idToDelete);
-    if (get().activeProjectId === idToDelete) {
-      set({
-        activeProjectId: null,
-        activeProjectTitle: 'Untitled Project',
-        currentView: 'hub',
-        videoUrl: '',
-        videoFile: null,
-        videoFilename: null,
-        segments: []
-      });
+    const isDeletingActive = get().activeProjectId === idToDelete;
+    if (isDeletingActive) {
+      if (_autoSaveTimer) {
+        clearTimeout(_autoSaveTimer);
+        _autoSaveTimer = null;
+      }
+      _autoSaveDeferredWhilePlaying = false;
     }
-    get().fetchProjectsList();
+    await dbDeleteProject(idToDelete);
+    if (typeof window !== 'undefined') {
+      try {
+        if (localStorage.getItem('autocaption_last_active_project_id') === idToDelete) {
+          localStorage.removeItem('autocaption_last_active_project_id');
+        }
+      } catch (_) {}
+    }
+    if (isDeletingActive) {
+      await get().closeProject({ saveBeforeClose: false, replaceHistory: true });
+    }
+    await get().fetchProjectsList();
   },
 
   setCanvasLayout: (canvasLayout) => set({ canvasLayout }),
@@ -1668,11 +1955,321 @@ export const useEditorStore = create((set, get) => ({
   },
   hideStudioToast: () => set({ studioToast: null }),
 
-  // Transcription State
+  // Transcription State & Live Progress Job
   isTranscribing: false,
   transcribeProgress: '',
+  transcribeJob: null,
   setIsTranscribing: (isTranscribing, progressMsg = '') =>
     set({ isTranscribing, transcribeProgress: progressMsg }),
+  clearTranscribeJob: () => set({ transcribeJob: null }),
+
+  startTranscriptionJob: async ({
+    file = null,
+    videoFilename = null,
+    linkedPath = null,
+    modelName = null,
+    language = 'auto',
+    maxWordsPerSegment = null,
+    removePunctuation = null,
+    applyCleanupRules = null
+  } = {}) => {
+    const state = get();
+    if (state.isTranscribing) {
+      return { success: false, alreadyRunning: true };
+    }
+
+    const resolvedModel = modelName || state.selectedModel || 'base';
+    const resolvedMaxWords = maxWordsPerSegment !== null && maxWordsPerSegment !== undefined
+      ? Number(maxWordsPerSegment)
+      : (Number(state.style?.maxWordsPerSegment) || 3);
+    const resolvedRemovePunct = removePunctuation !== null && removePunctuation !== undefined
+      ? Boolean(removePunctuation)
+      : Boolean(state.removePunctuation);
+    const resolvedApplyCleanup = applyCleanupRules !== null && applyCleanupRules !== undefined
+      ? Boolean(applyCleanupRules)
+      : Boolean(state.autoApplyCleanupRules);
+
+    const effectiveLinkedPath = linkedPath !== null ? linkedPath : state.linkedSourcePath;
+    let effectiveVideoFilename = videoFilename !== null ? videoFilename : state.videoFilename;
+    let effectiveFile = file !== null ? file : state.videoFile;
+
+    // Recover File from blob: URL if needed
+    if (!effectiveFile && !effectiveLinkedPath && state.videoUrl && state.videoUrl.startsWith('blob:')) {
+      try {
+        const blobRes = await fetch(state.videoUrl);
+        if (blobRes.ok) {
+          const b = await blobRes.blob();
+          effectiveFile = new File([b], effectiveVideoFilename || 'video.mp4', { type: b.type || 'video/mp4' });
+          set({ videoFile: effectiveFile });
+        }
+      } catch (_) {}
+    }
+
+    if (!effectiveFile && !effectiveVideoFilename && !effectiveLinkedPath) {
+      throw new Error('No media file loaded. Please import a video or audio file first.');
+    }
+
+    if (!state.backendAvailable) {
+      throw new Error('Backend server is offline. Please run the local FastAPI service.');
+    }
+
+    const targetProjectId = state.activeProjectId || null;
+    const mediaName = state.originalFilename
+      || effectiveVideoFilename
+      || (effectiveFile ? effectiveFile.name : null)
+      || (effectiveLinkedPath ? effectiveLinkedPath.split(/[/\\]/).pop() : null)
+      || state.activeProjectTitle
+      || 'Loaded Media';
+
+    if (_transcribeAbortController) {
+      try { _transcribeAbortController.abort(); } catch (_) {}
+    }
+    const controller = new AbortController();
+    _transcribeAbortController = controller;
+
+    const startedAt = Date.now();
+    const baseJob = {
+      jobId: null,
+      targetProjectId,
+      mediaName,
+      modelName: resolvedModel,
+      device: null,
+      computeType: null,
+      stage: 'loading_model',
+      stageLabel: `Checking Whisper ${resolvedModel} model...`,
+      percent: 0,
+      extractPercent: 0,
+      processedSeconds: 0,
+      totalDuration: Number(state.sourceDuration || state.duration || 0),
+      elapsedSeconds: 0,
+      etaSeconds: null,
+      realtimeSpeed: null,
+      language: null,
+      languageProbability: null,
+      segmentCount: 0,
+      wordCount: 0,
+      recentLines: [],
+      error: null,
+      startedAt
+    };
+
+    set({
+      isTranscribing: true,
+      transcribeProgress: baseJob.stageLabel,
+      transcribeJob: baseJob
+    });
+
+    try {
+      // 1. Ensure model is cached locally before starting job
+      await get().ensureModelDownloaded(resolvedModel, (dlState) => {
+        if (controller.signal.aborted) return;
+        const pct = Math.max(0, Math.min(100, Number(dlState?.percent) || 0));
+        const label = `Downloading Whisper ${resolvedModel} (${pct}%${dlState?.downloaded_mb ? ` • ${dlState.downloaded_mb}` : ''})`;
+        set((prev) => ({
+          transcribeProgress: label,
+          transcribeJob: prev.transcribeJob ? {
+            ...prev.transcribeJob,
+            stage: 'downloading_model',
+            stageLabel: label,
+            percent: pct,
+            elapsedSeconds: (Date.now() - startedAt) / 1000
+          } : prev.transcribeJob
+        }));
+      });
+
+      if (controller.signal.aborted) {
+        const abortErr = new Error('Transcription cancelled');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      get().updateStyle({ maxWordsPerSegment: resolvedMaxWords });
+      get().setRemovePunctuation(resolvedRemovePunct);
+
+      // 2. Run async transcription via shared client
+      // If media is a local browser-selected File (blob: URL not yet uploaded to backend),
+      // omit videoFilename so runAsyncTranscription uploads it with live upload progress first.
+      const isLocalUnuploadedFile = Boolean(
+        effectiveFile instanceof Blob &&
+        !effectiveLinkedPath &&
+        String(state.videoUrl || '').startsWith('blob:') &&
+        (!effectiveVideoFilename || effectiveVideoFilename === effectiveFile.name)
+      );
+      const resultData = await runAsyncTranscription({
+        videoFilename: isLocalUnuploadedFile
+          ? null
+          : (effectiveVideoFilename || (effectiveLinkedPath ? effectiveLinkedPath.split(/[/\\]/).pop() : null)),
+        linkedPath: effectiveLinkedPath || null,
+        file: effectiveLinkedPath ? null : (effectiveFile || null),
+        modelName: resolvedModel,
+        language: language && language !== 'auto' ? language : null,
+        maxWordsPerSegment: resolvedMaxWords,
+        removePunctuation: resolvedRemovePunct,
+        signal: controller.signal,
+        onProgress: (snap) => {
+          if (!snap || typeof snap !== 'object') return;
+          set((prev) => {
+            const cur = prev.transcribeJob || baseJob;
+            const incomingLines = Array.isArray(snap.recentLines) ? snap.recentLines : cur.recentLines;
+            const cappedLines = incomingLines.length > 150 ? incomingLines.slice(-150) : incomingLines;
+            const nextStageLabel = snap.stageLabel || cur.stageLabel;
+            return {
+              transcribeProgress: nextStageLabel,
+              transcribeJob: {
+                ...cur,
+                ...snap,
+                targetProjectId,
+                mediaName,
+                modelName: snap.modelName || cur.modelName || resolvedModel,
+                startedAt,
+                recentLines: cappedLines
+              }
+            };
+          });
+        }
+      });
+
+      if (controller.signal.aborted) {
+        const abortErr = new Error('Transcription cancelled');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      if (resultData && Array.isArray(resultData.segments)) {
+        const latest = get();
+        const activeCleanupRules = (latest.cleanupRules || []).filter((r) => r.enabled);
+        const shouldCleanup = resolvedApplyCleanup && activeCleanupRules.length > 0;
+
+        if (shouldCleanup) {
+          set((prev) => ({
+            transcribeProgress: 'Applying transcript cleanup rules...',
+            transcribeJob: prev.transcribeJob ? {
+              ...prev.transcribeJob,
+              stage: 'applying_cleanup',
+              stageLabel: 'Applying transcript cleanup rules...',
+              percent: 99
+            } : prev.transcribeJob
+          }));
+        }
+
+        const stillOnSameProject = !targetProjectId || latest.activeProjectId === targetProjectId;
+        if (stillOnSameProject) {
+          if (resultData.video_filename && (!latest.videoFilename || isLocalUnuploadedFile)) {
+            set({ videoFilename: resultData.video_filename });
+          }
+          if (resultData.duration > 0 && !(latest.sourceDuration > 0)) {
+            latest.setSourceDuration(resultData.duration);
+          }
+          const postDurState = get();
+          let finalSegments = isTimelineEdited(postDurState.videoClips, postDurState.sourceDuration || resultData.duration)
+            ? projectSourceSegmentsToTimeline(resultData.segments, postDurState.videoClips)
+            : resultData.segments;
+          if (shouldCleanup) {
+            finalSegments = applyCleanupRulesToSegments(finalSegments, activeCleanupRules).segments;
+          }
+          get().setSegments(finalSegments);
+        } else {
+          // User switched projects or returned to Hub during background transcription:
+          // persist to the original targetProjectId without clobbering the currently open editor.
+          try {
+            const targetProj = await getProjectById(targetProjectId);
+            if (targetProj) {
+              const targetDur = Math.max(Number(targetProj.sourceDuration) || 0, Number(targetProj.duration) || 0, Number(resultData.duration) || 0);
+              let finalSegments = (Array.isArray(targetProj.videoClips) && isTimelineEdited(targetProj.videoClips, targetDur))
+                ? projectSourceSegmentsToTimeline(resultData.segments, targetProj.videoClips)
+                : resultData.segments;
+              if (shouldCleanup) {
+                finalSegments = applyCleanupRulesToSegments(finalSegments, activeCleanupRules).segments;
+              }
+              await saveProject({
+                ...targetProj,
+                duration: targetProj.duration || resultData.duration || 0,
+                sourceDuration: targetProj.sourceDuration || resultData.duration || 0,
+                segments: finalSegments,
+                linesCount: finalSegments.length,
+                wordsCount: finalSegments.reduce((sum, s) => sum + (s?.words?.length || 0), 0),
+                captionSnippet: finalSegments[0]?.text || ''
+              });
+              get().fetchProjectsList();
+              if (typeof get().showStudioToast === 'function') {
+                get().showStudioToast(`Transcription saved to "${targetProj.title || targetProjectId}"`, { type: 'success' });
+              }
+            }
+          } catch (persistErr) {
+            console.warn('Failed to persist background transcription to target project:', persistErr);
+          }
+        }
+      }
+
+      set((prev) => ({
+        isTranscribing: false,
+        transcribeProgress: '',
+        transcribeJob: prev.transcribeJob ? {
+          ...prev.transcribeJob,
+          stage: 'done',
+          stageLabel: 'Transcription complete',
+          percent: 100,
+          segmentCount: resultData?.segments?.length ?? prev.transcribeJob.segmentCount,
+          wordCount: resultData?.total_words ?? prev.transcribeJob.wordCount,
+          language: resultData?.language ?? prev.transcribeJob.language,
+          languageProbability: resultData?.language_probability ?? prev.transcribeJob.languageProbability,
+          elapsedSeconds: resultData?.elapsed_seconds ?? ((Date.now() - startedAt) / 1000),
+          etaSeconds: 0,
+          error: null
+        } : null
+      }));
+
+      return { success: true, result: resultData };
+    } catch (err) {
+      const isCancelled = err?.name === 'AbortError' || controller.signal.aborted;
+      if (isCancelled) {
+        set((prev) => ({
+          isTranscribing: false,
+          transcribeProgress: '',
+          transcribeJob: prev.transcribeJob ? {
+            ...prev.transcribeJob,
+            stage: 'cancelled',
+            stageLabel: 'Transcription cancelled',
+            etaSeconds: null,
+            error: null
+          } : null
+        }));
+        return { success: false, cancelled: true };
+      }
+      set((prev) => ({
+        isTranscribing: false,
+        transcribeProgress: '',
+        transcribeJob: prev.transcribeJob ? {
+          ...prev.transcribeJob,
+          stage: 'error',
+          stageLabel: 'Transcription failed',
+          etaSeconds: null,
+          error: err?.message || 'An error occurred during transcription.'
+        } : null
+      }));
+      throw err;
+    } finally {
+      if (_transcribeAbortController === controller) {
+        _transcribeAbortController = null;
+      }
+    }
+  },
+
+  cancelTranscriptionJob: () => {
+    set((prev) => ({
+      transcribeProgress: 'Cancelling transcription...',
+      transcribeJob: prev.transcribeJob ? {
+        ...prev.transcribeJob,
+        stage: 'cancelling',
+        stageLabel: 'Cancelling transcription...'
+      } : prev.transcribeJob
+    }));
+    if (_transcribeAbortController) {
+      try {
+        _transcribeAbortController.abort();
+      } catch (_) {}
+    }
+  },
 
   // AI Model Manager State
   selectedModel: 'base',
@@ -1698,8 +2295,9 @@ export const useEditorStore = create((set, get) => ({
       historyPast: [
         ...state.historyPast.slice(-30),
         {
-          segments: JSON.parse(JSON.stringify(state.segments || [])),
-          videoClips: JSON.parse(JSON.stringify(state.videoClips || [])),
+          // Structural sharing: all store segment/clip updates are pure/immutable, so avoid multi-MB JSON deep clones
+          segments: state.segments || [],
+          videoClips: state.videoClips || [],
           duration: state.duration,
           sourceDuration: state.sourceDuration
         }
@@ -1714,8 +2312,8 @@ export const useEditorStore = create((set, get) => ({
     const previous = historyPast[historyPast.length - 1];
     const newPast = historyPast.slice(0, -1);
     const currentSnapshot = {
-      segments: JSON.parse(JSON.stringify(segments || [])),
-      videoClips: JSON.parse(JSON.stringify(videoClips || [])),
+      segments: segments || [],
+      videoClips: videoClips || [],
       duration,
       sourceDuration
     };
@@ -1748,8 +2346,8 @@ export const useEditorStore = create((set, get) => ({
     const next = historyFuture[0];
     const newFuture = historyFuture.slice(1);
     const currentSnapshot = {
-      segments: JSON.parse(JSON.stringify(segments || [])),
-      videoClips: JSON.parse(JSON.stringify(videoClips || [])),
+      segments: segments || [],
+      videoClips: videoClips || [],
       duration,
       sourceDuration
     };
@@ -1786,11 +2384,23 @@ export const useEditorStore = create((set, get) => ({
     }
   },
   
-  extractAudioWaveform: async () => {
-    const { videoFile, videoUrl, sourceDuration, duration, segments } = get();
-    if (!videoFile && !videoUrl) return;
+  extractAudioWaveform: async ({ force = false } = {}) => {
+    const { videoFile, videoUrl, linkedSourcePath, videoFilename, backendAvailable, sourceDuration, duration, segments, isExtractingAudio, audioPeaks } = get();
+    if (!videoFile && !videoUrl && !linkedSourcePath && !videoFilename) return;
+
+    const sourceKey = videoFile
+      ? `file:${videoFile.name}:${videoFile.size}:${videoFile.lastModified}`
+      : (linkedSourcePath
+        ? `path:${linkedSourcePath}`
+        : (videoFilename ? `fn:${videoFilename}` : `url:${videoUrl}`));
+
+    // Prevent redundant abort-and-restart when onLoadedMetadata fires mid-extraction for the same source
+    if (!force && sourceKey && _waveformSourceKey === sourceKey && (isExtractingAudio || audioPeaks)) {
+      return;
+    }
 
     const reqId = ++_waveformReqId;
+    _waveformSourceKey = sourceKey;
     if (_waveformAbortController) {
       _waveformAbortController.abort();
     }
@@ -1802,6 +2412,9 @@ export const useEditorStore = create((set, get) => ({
       const res = await extractAudioPeaks({
         file: videoFile,
         url: videoUrl,
+        linkedSourcePath,
+        videoFilename,
+        backendAvailable,
         duration: sourceDuration || duration || 10,
         segments: segments || [],
         samplesPerSecond: 80,
@@ -1814,6 +2427,7 @@ export const useEditorStore = create((set, get) => ({
         return;
       }
       console.warn('Audio waveform extraction failed:', err);
+      _waveformSourceKey = null;
       set({ isExtractingAudio: false });
     }
   },
@@ -1821,6 +2435,7 @@ export const useEditorStore = create((set, get) => ({
   setVideoFps: (videoFps) => set({ videoFps: Number(videoFps) || 30 }),
 
   setVideo: (file, url, filename, duration = 0, keepCaptions = false) => {
+    _waveformSourceKey = null;
     const prevUrl = get().videoUrl;
     if (prevUrl && typeof prevUrl === 'string' && prevUrl.startsWith('blob:') && prevUrl !== url) {
       try { URL.revokeObjectURL(prevUrl); } catch (_) {}
@@ -1930,7 +2545,7 @@ export const useEditorStore = create((set, get) => ({
     } else {
       set({ duration: safe });
     }
-    if (!get().audioPeaks) {
+    if (!get().audioPeaks && !get().isExtractingAudio) {
       get().extractAudioWaveform();
     }
   },
@@ -1953,7 +2568,7 @@ export const useEditorStore = create((set, get) => ({
         videoClips: clampedClips
       });
     }
-    if (!get().audioPeaks) {
+    if (!get().audioPeaks && !get().isExtractingAudio) {
       get().extractAudioWaveform();
     }
   },
@@ -1962,12 +2577,17 @@ export const useEditorStore = create((set, get) => ({
   
   seekTo: (time) => {
     const state = get();
-    const segs = state.segments || [];
-    const maxSegEnd = segs.length > 0 ? segs.reduce((m, s) => Math.max(m, Number(s?.end) || 0), 0) : 0;
     const hasClips = Array.isArray(state.videoClips) && state.videoClips.length > 0 && (state.videoUrl || state.videoFile);
-    const maxDur = hasClips
-      ? Math.max(Number(state.duration) || 0, 0.1)
-      : Math.max(Number(state.duration) || 0, maxSegEnd, 0.1);
+    let maxDur;
+    if (hasClips) {
+      maxDur = Math.max(Number(state.duration) || 0, 0.1);
+    } else {
+      const segs = state.segments || [];
+      const maxSegEnd = segs.length > 0
+        ? Math.max(Number(segs[segs.length - 1]?.end) || 0, segs.reduce((m, s) => Math.max(m, Number(s?.end) || 0), 0))
+        : 0;
+      maxDur = Math.max(Number(state.duration) || 0, maxSegEnd, 0.1);
+    }
     const safeTime = Math.max(0, Math.min(maxDur, Number(time) || 0));
     // Update store timeline & enqueue a single coalesced seek in VideoPlayer
     set({ currentTime: safeTime, seekRequestTime: safeTime });
@@ -1997,6 +2617,10 @@ export const useEditorStore = create((set, get) => ({
       if (shouldPause) {
         media.pause();
         set({ isPlaying: false });
+        if (_autoSaveDeferredWhilePlaying) {
+          _autoSaveDeferredWhilePlaying = false;
+          get().triggerAutoSave();
+        }
       } else {
         const hasClips = Array.isArray(state.videoClips) && state.videoClips.length > 0;
         const effectiveEnd = hasClips
@@ -2073,7 +2697,13 @@ export const useEditorStore = create((set, get) => ({
     }
   },
 
-  setIsPlaying: (isPlaying) => set({ isPlaying }),
+  setIsPlaying: (isPlaying) => {
+    set({ isPlaying });
+    if (!isPlaying && _autoSaveDeferredWhilePlaying) {
+      _autoSaveDeferredWhilePlaying = false;
+      get().triggerAutoSave();
+    }
+  },
   setPlaybackRate: (rate) => set({ playbackRate: rate }),
   setVolume: (volume) => set({ volume }),
   setIsMuted: (isMuted) => set({ isMuted }),
@@ -2155,7 +2785,7 @@ export const useEditorStore = create((set, get) => ({
 
     set({ segments: finalSegments });
     get().triggerAutoSave();
-    if (!get().audioPeaks) {
+    if (!get().audioPeaks && !get().isExtractingAudio) {
       get().extractAudioWaveform();
     }
   },

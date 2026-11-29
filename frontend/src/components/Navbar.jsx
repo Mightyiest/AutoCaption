@@ -41,6 +41,17 @@ const MODEL_LABELS = {
   'large-v3': { name: 'Large v3', speed: '1x Speed', size: '~3.1 GB' }
 };
 
+function formatShortTime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
 export const Navbar = () => {
   const {
     backendAvailable,
@@ -62,21 +73,18 @@ export const Navbar = () => {
     setVocalExtractorOpen,
     loadDemoData,
     isTranscribing,
-    setIsTranscribing,
+    transcribeJob,
     videoFile,
     videoFilename,
-    setSegments,
-    style,
     selectedModel,
     setSelectedModel,
     modelsData,
     fetchModelsStatus,
-    ensureModelDownloaded,
-    removePunctuation,
     theme,
     toggleTheme,
+    tabInstanceStatus,
     // Projects & Media Linking
-    setCurrentView,
+    closeProject,
     activeProjectId,
     activeProjectTitle,
     renameCurrentProject,
@@ -106,20 +114,17 @@ export const Navbar = () => {
     setVocalExtractorOpen: s.setVocalExtractorOpen,
     loadDemoData: s.loadDemoData,
     isTranscribing: s.isTranscribing,
-    setIsTranscribing: s.setIsTranscribing,
+    transcribeJob: s.transcribeJob,
     videoFile: s.videoFile,
     videoFilename: s.videoFilename,
-    setSegments: s.setSegments,
-    style: s.style,
     selectedModel: s.selectedModel,
     setSelectedModel: s.setSelectedModel,
     modelsData: s.modelsData,
     fetchModelsStatus: s.fetchModelsStatus,
-    ensureModelDownloaded: s.ensureModelDownloaded,
-    removePunctuation: s.removePunctuation,
     theme: s.theme,
     toggleTheme: s.toggleTheme,
-    setCurrentView: s.setCurrentView,
+    tabInstanceStatus: s.tabInstanceStatus,
+    closeProject: s.closeProject,
     activeProjectId: s.activeProjectId,
     activeProjectTitle: s.activeProjectTitle,
     renameCurrentProject: s.renameCurrentProject,
@@ -135,8 +140,10 @@ export const Navbar = () => {
   const dropdownRef = useRef(null);
 
   useEffect(() => {
-    fetchModelsStatus();
-  }, []);
+    if (tabInstanceStatus === 'active') {
+      fetchModelsStatus();
+    }
+  }, [tabInstanceStatus, fetchModelsStatus]);
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -149,7 +156,10 @@ export const Navbar = () => {
   }, []);
 
   const handleQuickTranscribe = () => {
-    if (isTranscribing) return;
+    if (isTranscribing) {
+      setTranscribeModalOpen(true);
+      return;
+    }
     if (!videoFile && !videoFilename) {
       triggerVideoPicker();
       return;
@@ -208,7 +218,7 @@ export const Navbar = () => {
       {/* Left section: App Brand & Project Title */}
       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
         <button
-          onClick={() => setCurrentView('hub')}
+          onClick={() => closeProject({ saveBeforeClose: true })}
           className="btn-secondary"
           style={{
             padding: '5px 11px',
@@ -218,7 +228,7 @@ export const Navbar = () => {
             gap: '6px',
             cursor: 'pointer'
           }}
-          title="Return to Projects Hub"
+          title="Close project and return to Projects Hub"
         >
           <Folder size={13} />
           <span style={{ fontSize: '11.5px', fontWeight: 600 }}>Projects</span>
@@ -560,24 +570,30 @@ export const Navbar = () => {
           )}
         </div>
 
-        {/* Quick Auto-Caption Button */}
+        {/* Quick Auto-Caption Button / Live Transcribing Progress Pill */}
         <button
           onClick={handleQuickTranscribe}
           className="btn-secondary"
-          disabled={isTranscribing}
           style={{
             padding: '5px 10px',
             fontSize: '11px',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-primary)',
-            backgroundColor: 'var(--btn-secondary-bg)'
+            borderColor: isTranscribing ? 'rgba(56, 189, 248, 0.5)' : 'var(--border-subtle)',
+            color: isTranscribing ? 'var(--accent-bright-blue)' : 'var(--text-primary)',
+            backgroundColor: isTranscribing ? 'rgba(56, 189, 248, 0.12)' : 'var(--btn-secondary-bg)',
+            cursor: 'pointer'
           }}
-          title="Run speech-to-text with selected AI model"
+          title={isTranscribing ? 'Click to view live transcription progress' : 'Run speech-to-text with selected AI model'}
         >
           {isTranscribing ? (
             <>
               <Loader2 size={12} className="animate-spin" />
-              <span>Transcribing...</span>
+              <span style={{ fontWeight: '600', fontVariantNumeric: 'tabular-nums' }}>
+                {transcribeJob && transcribeJob.totalDuration > 0
+                  ? `${Math.round(transcribeJob.percent || 0)}% • ${formatShortTime(transcribeJob.processedSeconds)}/${formatShortTime(transcribeJob.totalDuration)}`
+                  : (transcribeJob && transcribeJob.percent > 0
+                    ? `Transcribing ${Math.round(transcribeJob.percent)}%`
+                    : 'Transcribing...')}
+              </span>
             </>
           ) : (
             <>

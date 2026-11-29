@@ -8,7 +8,7 @@ import {
   Film
 } from 'lucide-react';
 
-export const TimelineTrackHeaders = ({
+export const TimelineTrackHeaders = React.memo(({
   isMuted = false,
   segmentsCount = 0,
   clipsCount = 1,
@@ -121,4 +121,4 @@ export const TimelineTrackHeaders = ({
       </div>
     </div>
   );
-};
+});

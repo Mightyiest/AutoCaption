@@ -213,7 +213,7 @@ class VideoSourceCache {
       video.muted = true;
       video.playsInline = true;
       video.crossOrigin = 'anonymous';
-      video.preload = 'auto';
+      video.preload = 'metadata';
       await new Promise(resolve => {
         video.onloadeddata = resolve;
         video.onerror = resolve;
