@@ -79,6 +79,34 @@ BUILTIN_FONT_MAP = {
         "badge": "CLEAN",
         "desc": "High-legibility interface typography",
     },
+    "UnifrakturMaguntia": {
+        "ass_default": "UnifrakturMaguntia",
+        "files": [
+            ("400", "normal", "UnifrakturMaguntia-Regular.ttf", "UnifrakturMaguntia"),
+        ],
+        "badge": "BLACKLETTER",
+        "desc": "Expressive gothic blackletter display typography",
+    },
+    "Playfair Display": {
+        "ass_default": "Playfair Display",
+        "files": [
+            ("400", "normal", "PlayfairDisplay-Regular.ttf", "Playfair Display"),
+            ("400", "italic", "PlayfairDisplay-Italic.ttf", "Playfair Display Italic"),
+            ("700", "normal", "PlayfairDisplay-Bold.ttf", "Playfair Display Bold"),
+            ("700", "italic", "PlayfairDisplay-BoldItalic.ttf", "Playfair Display Bold Italic"),
+        ],
+        "badge": "EDITORIAL SERIF",
+        "desc": "High-contrast editorial serif with classic italic poise",
+    },
+    "JetBrains Mono": {
+        "ass_default": "JetBrains Mono",
+        "files": [
+            ("500", "normal", "JetBrainsMono-Medium.ttf", "JetBrains Mono Medium"),
+            ("700", "normal", "JetBrainsMono-Bold.ttf", "JetBrains Mono Bold"),
+        ],
+        "badge": "MONO HUD",
+        "desc": "Crisp technical monospace for indices and telemetry",
+    },
 }
 
 _EXCLUDED_SYSTEM_FAMILIES = {
@@ -416,7 +444,8 @@ def _build_catalog() -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
         weights = set()
         for weight_str, style_str, fname, ass_name in meta["files"]:
             fpath = os.path.join(FONTS_DIR, fname)
-            fid = f"builtin_{re.sub(r'[^A-Za-z0-9_-]', '_', fam_name)}_{weight_str}"
+            fid_suffix = f"{weight_str}_{style_str}" if style_str != "normal" else weight_str
+            fid = f"builtin_{re.sub(r'[^A-Za-z0-9_-]', '_', fam_name)}_{fid_suffix}"
             if os.path.isfile(fpath):
                 rec = {
                     "face_id": fid,
@@ -757,4 +786,83 @@ def get_family_base64_font_face_css(font_family: Optional[str]) -> str:
             )
         except OSError:
             continue
+    return "\n".join(rules)
+
+
+def build_font_faces_css(families: Optional[List[str]] = None) -> str:
+    """
+    Generates @font-face CSS rules with `font-display: block` pointing to
+    `/static/fonts/<filename>` for built-in studio fonts and `/api/fonts/file/<face_id>`
+    for Adobe CC / Windows PC fonts.
+    """
+    catalog = get_font_catalog(refresh=False)
+    all_families = catalog.get("families") or []
+
+    requested_map: Optional[Dict[str, str]] = None
+    if families is not None:
+        requested_map = {}
+        for item in families:
+            s = str(item or "").strip()
+            if s:
+                requested_map[s.lower()] = s
+        if not requested_map:
+            return ""
+
+    rules: List[str] = []
+    seen_face_ids = set()
+
+    with _CATALOG_LOCK:
+        face_snapshot = dict(_FACE_INDEX)
+
+    for fam_entry in all_families:
+        fam_name = str(fam_entry.get("name") or "").strip()
+        if not fam_name:
+            continue
+        fam_lower = fam_name.lower()
+        if requested_map is not None and fam_lower not in requested_map:
+            continue
+
+        # Preserve caller's exact casing if they requested this family
+        emit_family = requested_map[fam_lower] if (requested_map is not None and fam_lower in requested_map) else fam_name
+        safe_fam = emit_family.replace("'", "\\'")
+        faces = fam_entry.get("faces") or []
+        normal_faces = [f for f in faces if f.get("style", "normal") == "normal"]
+        italic_faces = [f for f in faces if f.get("style", "normal") == "italic"]
+
+        for f in faces:
+            fid = str(f.get("face_id") or "")
+            if not fid or fid in seen_face_ids:
+                continue
+            rec = face_snapshot.get(fid)
+            if not rec:
+                continue
+            seen_face_ids.add(fid)
+
+            if rec.get("source") == "builtin":
+                fname = os.path.basename(str(rec.get("path") or ""))
+                url = rec.get("url") or f"/static/fonts/{fname}"
+            else:
+                if not get_font_face_file(fid):
+                    continue
+                url = f"/api/fonts/file/{fid}"
+
+            ext = str(rec.get("ext") or os.path.splitext(str(rec.get("path") or ""))[1] or ".ttf").lower()
+            fmt = "opentype" if ext == ".otf" else "truetype"
+            style_decl = f.get("style", "normal")
+            same_style_count = len(italic_faces) if style_decl == "italic" else len(normal_faces)
+            if f.get("is_variable") or same_style_count == 1:
+                weight_decl = "100 900"
+            else:
+                weight_decl = str(f.get("weight", "400"))
+
+            rules.append(
+                f"@font-face {{\n"
+                f"  font-family: '{safe_fam}';\n"
+                f"  font-weight: {weight_decl};\n"
+                f"  font-style: {style_decl};\n"
+                f"  font-display: block;\n"
+                f"  src: url('{url}') format('{fmt}');\n"
+                f"}}"
+            )
+
     return "\n".join(rules)

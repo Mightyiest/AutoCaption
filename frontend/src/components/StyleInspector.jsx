@@ -28,13 +28,30 @@ import {
   Download,
   Upload,
   Save,
-  X
+  X,
+  LayoutGrid,
+  Shuffle,
+  Volume2,
+  VolumeX,
+  Play,
+  Code,
+  RotateCcw,
+  Settings2
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
-import { PRESETS, colorWithOpacity } from '../engine/presets';
+import {
+  PRESETS,
+  colorWithOpacity,
+  GRID_TEMPLATES,
+  GRID_CHOREOGRAPHIES,
+  GRID_EASINGS,
+  GRID_TRANSITION_STYLES,
+  GRID_FONT_PACKS
+} from '../engine/presets';
 import { getAppleEmojiUrl } from '../engine/appleEmojiHelper';
-import { BUILT_IN_FONTS, ensureFontLoaded } from '../engine/fontLoader';
+import { BUILT_IN_FONTS, FONT_PACKS, ensureFontLoaded, ensureFontPackLoaded, ensureMotionDirectionFontsLoaded } from '../engine/fontLoader';
+import { ALLOWED_BEAT_MODES, ALLOWED_SFX_CUES } from '../engine/motionDirectionSanitizer';
 
 const FONTS = [
   { 
@@ -96,11 +113,45 @@ const FONT_WEIGHTS = [
   { label: 'Black', value: '900' }
 ];
 
+const TEMPLATE_LABELS = {
+  bento_editorial: { label: 'Swiss Bento', sub: 'Frosted asymmetric cards' },
+  kinetic_collage: { label: 'Kinetic Collage', sub: 'Poster lockup & pill' },
+  brutalist_hud: { label: 'Brutalist HUD', sub: '0px wireframe + index' },
+  fullframe_takeover: { label: 'Full-Frame', sub: 'Center-stage takeover' }
+};
+
+const TRANSITION_STYLE_LABELS = {
+  luxury_editorial: 'Luxury Editorial',
+  char_slit_ae: 'Char Slit AE',
+  silk_camera: 'Silk Camera',
+  chromatic_snap: 'Chromatic Snap'
+};
+
+const EASING_LABELS = {
+  editorial: 'Editorial',
+  spring: 'Spring',
+  expo: 'Snappy Expo',
+  back: 'Elastic Back'
+};
+
+const DEMO_BLUEPRINTS = [
+  { id: 'editorial_hook', label: 'Ref 1 Editorial' },
+  { id: 'kinetic_slides', label: 'Ref 3 Kinetic Slides' },
+  { id: 'quiet_luxury_reel', label: 'Ref 2+4 Quiet Luxury' }
+];
+
 export const StyleInspector = () => {
   const [activeTab, setActiveTab] = useState('presets'); // 'presets' | 'typography' | 'colors' | 'animation' | 'ai_effects'
+  const [presetFilter, setPresetFilter] = useState('all'); // 'all' | 'classic' | 'dynamic_grid' | 'ai_director'
   const [enhancedResult, setEnhancedResult] = useState(null);
   const [fontSourceFilter, setFontSourceFilter] = useState('all'); // 'all' | 'builtin' | 'adobe_cc' | 'pc_system'
   const [fontSearchQuery, setFontSearchQuery] = useState('');
+
+  // AI Director Studio local draft state
+  const [aiPromptDraft, setAiPromptDraft] = useState('');
+  const [jsonDraft, setJsonDraft] = useState('');
+  const [jsonError, setJsonError] = useState(null);
+  const [showJsonEditor, setShowJsonEditor] = useState(false);
 
   // Custom Preset Creator / Manager UI state
   const [isCreatingPreset, setIsCreatingPreset] = useState(false);
@@ -136,7 +187,18 @@ export const StyleInspector = () => {
     deleteCustomPreset,
     importCustomPresets,
     exportCustomPresets,
-    showStudioToast
+    showStudioToast,
+    motionDirection,
+    aiSettingsSummary,
+    aiDirectorLoading,
+    aiDirectorError,
+    generateMotionDirection,
+    setMotionDirection,
+    updateBeat,
+    loadDemoMotionDirection,
+    shuffleGlobalGridSeed,
+    seekTo,
+    setSettingsModalOpen
   } = useEditorStore(useShallow((s) => ({
     style: s.style,
     activePresetId: s.activePresetId,
@@ -162,8 +224,39 @@ export const StyleInspector = () => {
     deleteCustomPreset: s.deleteCustomPreset,
     importCustomPresets: s.importCustomPresets,
     exportCustomPresets: s.exportCustomPresets,
-    showStudioToast: s.showStudioToast
+    showStudioToast: s.showStudioToast,
+    motionDirection: s.motionDirection,
+    aiSettingsSummary: s.aiSettingsSummary,
+    aiDirectorLoading: s.aiDirectorLoading,
+    aiDirectorError: s.aiDirectorError,
+    generateMotionDirection: s.generateMotionDirection,
+    setMotionDirection: s.setMotionDirection,
+    updateBeat: s.updateBeat,
+    loadDemoMotionDirection: s.loadDemoMotionDirection,
+    shuffleGlobalGridSeed: s.shuffleGlobalGridSeed,
+    seekTo: s.seekTo,
+    setSettingsModalOpen: s.setSettingsModalOpen
   })));
+
+  const activeBeatId = useEditorStore((s) => {
+    const beats = s.motionDirection?.beats;
+    if (!Array.isArray(beats) || beats.length === 0) return null;
+    const t = s.currentTime || 0;
+    const found = beats.find((b, i) => t >= b.start && (t < b.end || i === beats.length - 1));
+    return found?.id || null;
+  });
+
+  useEffect(() => {
+    if (motionDirection) {
+      if (motionDirection.prompt && !aiPromptDraft) {
+        setAiPromptDraft(motionDirection.prompt);
+      }
+      setJsonDraft(JSON.stringify(motionDirection, null, 2));
+      setJsonError(null);
+    } else {
+      setJsonDraft('');
+    }
+  }, [motionDirection]);
 
   useEffect(() => {
     if ((fontLibrary || []).length <= BUILT_IN_FONTS.length && !fontLibraryLoading) {
@@ -300,14 +393,876 @@ export const StyleInspector = () => {
     setTimeout(() => setEnhancedResult(null), 3500);
   };
 
+  const layoutMode = style?.layoutMode || 'standard';
+  const availableFontOptions = useMemo(() => {
+    const list = Array.isArray(fontLibrary) && fontLibrary.length > 0 ? fontLibrary : BUILT_IN_FONTS;
+    const seen = new Set();
+    return list.filter((f) => {
+      const name = String(f?.value || f?.name || '').trim();
+      if (!name || seen.has(name.toLowerCase())) return false;
+      seen.add(name.toLowerCase());
+      return true;
+    });
+  }, [fontLibrary]);
+
+  const filteredBuiltInPresets = useMemo(() => {
+    if (presetFilter === 'all') return PRESETS;
+    return PRESETS.filter((p) => {
+      const mode = p?.style?.layoutMode || 'standard';
+      if (presetFilter === 'classic') return mode === 'standard';
+      return mode === presetFilter;
+    });
+  }, [presetFilter]);
+
+  const handleLayoutModeSwitch = (nextMode) => {
+    updateStyle({ layoutMode: nextMode });
+    if (nextMode === 'dynamic_grid') {
+      ensureFontPackLoaded(style).catch(() => {});
+      if (activeTab === 'presets') setPresetFilter('dynamic_grid');
+    } else if (nextMode === 'ai_director') {
+      if (motionDirection) {
+        ensureMotionDirectionFontsLoaded(motionDirection).catch(() => {});
+      }
+      if (activeTab === 'presets') setPresetFilter('ai_director');
+    } else if (activeTab === 'presets' && (presetFilter === 'dynamic_grid' || presetFilter === 'ai_director')) {
+      setPresetFilter('all');
+    }
+  };
+
+  const handleFontPackChange = (packId) => {
+    const pack = FONT_PACKS[packId] || FONT_PACKS.swiss_editorial;
+    const patch = {
+      gridFontPack: pack.id,
+      gridPrimaryFont: pack.primaryFont,
+      gridHeroFont: pack.heroFont,
+      gridEditorialFont: pack.editorialFont,
+      gridMonoFont: pack.monoFont
+    };
+    updateStyle(patch);
+    ensureFontPackLoaded({ ...style, ...patch }).catch(() => {});
+  };
+
+  const handleApplyJson = () => {
+    try {
+      const parsed = JSON.parse(jsonDraft);
+      const nextMd = setMotionDirection(parsed, { strict: true, activateMode: true });
+      setJsonError(null);
+      if (typeof showStudioToast === 'function') {
+        showStudioToast(`Applied ${nextMd?.beats?.length || 0} beat(s) from JSON`, { type: 'success' });
+      }
+    } catch (err) {
+      setJsonError(err.message || 'Invalid Motion Direction JSON');
+    }
+  };
+
+  const handleResetJson = () => {
+    if (motionDirection) {
+      setJsonDraft(JSON.stringify(motionDirection, null, 2));
+    } else {
+      setJsonDraft('');
+    }
+    setJsonError(null);
+  };
+
+  const toggleBeatSfx = (beat, cue) => {
+    const existing = Array.isArray(beat.sfx) ? beat.sfx : [];
+    const next = existing.includes(cue)
+      ? existing.filter((c) => c !== cue)
+      : [...existing, cue];
+    updateBeat(beat.id, { sfx: next });
+  };
+
+  const renderDynamicGridStudio = () => (
+    <div style={{
+      padding: '10px',
+      borderRadius: 'var(--radius-md)',
+      background: 'var(--bg-surface)',
+      border: '1px solid rgba(243, 208, 107, 0.35)',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '10px'
+    }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <LayoutGrid size={13} color="#F3D06B" />
+          <span style={{ fontSize: '11px', fontWeight: '700', color: 'var(--text-primary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            Dynamic Grid Studio
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => shuffleGlobalGridSeed()}
+          className="btn-secondary"
+          style={{
+            padding: '3px 8px',
+            fontSize: '10px',
+            fontWeight: '700',
+            gap: '4px',
+            background: '#F3D06B',
+            color: '#0B0D12',
+            border: 'none'
+          }}
+          title="Shuffle layout seed deterministically"
+        >
+          <Shuffle size={10} />
+          <span>Seed #{style.gridSeed ?? 42}</span>
+        </button>
+      </div>
+
+      {/* Template Picker */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+        <span style={{ fontSize: '10px', color: 'var(--text-tertiary)', fontWeight: '600' }}>Grid Template</span>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px' }}>
+          {GRID_TEMPLATES.map((tpl) => {
+            const isSel = (style.gridTemplate || 'bento_editorial') === tpl;
+            const info = TEMPLATE_LABELS[tpl] || { label: tpl, sub: '' };
+            return (
+              <button
+                key={tpl}
+                type="button"
+                onClick={() => handleStyleChange('gridTemplate', tpl)}
+                style={{
+                  padding: '6px 7px',
+                  borderRadius: 'var(--radius-sm)',
+                  border: isSel ? '1.5px solid #F3D06B' : '1px solid var(--border-subtle)',
+                  background: isSel ? '#F3D06B' : 'var(--bg-panel)',
+                  color: isSel ? '#0B0D12' : 'var(--text-primary)',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '1px'
+                }}
+              >
+                <span style={{ fontSize: '10.5px', fontWeight: '700' }}>{info.label}</span>
+                <span style={{ fontSize: '8.5px', opacity: isSel ? 0.8 : 0.6 }}>{info.sub}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Choreography & Transition Style */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+          <span style={{ fontSize: '10px', color: 'var(--text-tertiary)', fontWeight: '600' }}>Choreography</span>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '3px' }}>
+            {GRID_CHOREOGRAPHIES.map((ch) => {
+              const isSel = (style.gridChoreography || 'progressive') === ch;
+              return (
+                <button
+                  key={ch}
+                  type="button"
+                  onClick={() => handleStyleChange('gridChoreography', ch)}
+                  style={{
+                    padding: '5px 4px',
+                    fontSize: '9.5px',
+                    fontWeight: isSel ? '700' : '500',
+                    borderRadius: '4px',
+                    border: isSel ? '1px solid #F3D06B' : '1px solid var(--border-subtle)',
+                    background: isSel ? 'rgba(243, 208, 107, 0.16)' : 'var(--bg-panel)',
+                    color: isSel ? '#F3D06B' : 'var(--text-secondary)',
+                    cursor: 'pointer',
+                    textTransform: 'capitalize'
+                  }}
+                >
+                  {ch}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+          <span style={{ fontSize: '10px', color: 'var(--text-tertiary)', fontWeight: '600' }}>Transition Style</span>
+          <select
+            value={style.gridTransitionStyle || 'luxury_editorial'}
+            onChange={(e) => handleStyleChange('gridTransitionStyle', e.target.value)}
+            style={{
+              padding: '5px 6px',
+              borderRadius: '4px',
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--bg-panel)',
+              color: 'var(--text-primary)',
+              fontSize: '10px',
+              outline: 'none'
+            }}
+          >
+            {GRID_TRANSITION_STYLES.map((ts) => (
+              <option key={ts} value={ts}>{TRANSITION_STYLE_LABELS[ts] || ts}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Motion Easing */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+        <span style={{ fontSize: '10px', color: 'var(--text-tertiary)', fontWeight: '600' }}>Motion Easing</span>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '3px' }}>
+          {GRID_EASINGS.map((ez) => {
+            const isSel = (style.gridEasing || 'spring') === ez;
+            return (
+              <button
+                key={ez}
+                type="button"
+                onClick={() => handleStyleChange('gridEasing', ez)}
+                style={{
+                  padding: '4px 3px',
+                  fontSize: '9.5px',
+                  fontWeight: isSel ? '700' : '500',
+                  borderRadius: '4px',
+                  border: isSel ? '1px solid #F3D06B' : '1px solid var(--border-subtle)',
+                  background: isSel ? 'rgba(243, 208, 107, 0.16)' : 'var(--bg-panel)',
+                  color: isSel ? '#F3D06B' : 'var(--text-secondary)',
+                  cursor: 'pointer'
+                }}
+              >
+                {EASING_LABELS[ez] || ez}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Font Pairing Pack + Custom Role Font Pickers */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', paddingTop: '4px', borderTop: '1px solid var(--border-subtle)' }}>
+        <span style={{ fontSize: '10px', color: 'var(--text-tertiary)', fontWeight: '600' }}>Font Pairing Pack</span>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+          {GRID_FONT_PACKS.map((packId) => {
+            const pack = FONT_PACKS[packId];
+            const isSel = (style.gridFontPack || 'swiss_editorial') === packId;
+            return (
+              <button
+                key={packId}
+                type="button"
+                onClick={() => handleFontPackChange(packId)}
+                style={{
+                  padding: '4px 7px',
+                  fontSize: '9.5px',
+                  fontWeight: isSel ? '700' : '500',
+                  borderRadius: 'var(--radius-pill)',
+                  border: isSel ? '1px solid #F3D06B' : '1px solid var(--border-subtle)',
+                  background: isSel ? '#F3D06B' : 'var(--bg-panel)',
+                  color: isSel ? '#0B0D12' : 'var(--text-secondary)',
+                  cursor: 'pointer'
+                }}
+              >
+                {pack?.name || packId}
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px', marginTop: '2px' }}>
+          {[
+            { key: 'gridPrimaryFont', label: 'Primary Role' },
+            { key: 'gridHeroFont', label: 'Hero Role' },
+            { key: 'gridEditorialFont', label: 'Editorial Role' },
+            { key: 'gridMonoFont', label: 'Mono Role' }
+          ].map((role) => (
+            <div key={role.key} style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+              <span style={{ fontSize: '9px', color: 'var(--text-tertiary)' }}>{role.label}</span>
+              <select
+                value={style[role.key] || ''}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  handleStyleChange(role.key, val);
+                  ensureFontLoaded(val, '700', role.key === 'gridEditorialFont' ? 'italic' : 'normal').catch(() => {});
+                }}
+                style={{
+                  padding: '4px 5px',
+                  borderRadius: '4px',
+                  border: '1px solid var(--border-subtle)',
+                  background: 'var(--bg-panel)',
+                  color: 'var(--text-primary)',
+                  fontSize: '9.5px',
+                  outline: 'none'
+                }}
+              >
+                {availableFontOptions.map((f) => {
+                  const v = f.value || f.name;
+                  return <option key={v} value={v}>{f.name}</option>;
+                })}
+              </select>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Accent / Surface / Border Colors */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '5px', paddingTop: '4px', borderTop: '1px solid var(--border-subtle)' }}>
+        {[
+          { key: 'gridAccentColor', label: 'Accent', fallback: '#E5FF00' },
+          { key: 'gridAccentTextColor', label: 'Ink', fallback: '#0A0B0F' },
+          { key: 'gridSurfaceColor', label: 'Surface', fallback: '#141720' },
+          { key: 'gridBorderColor', label: 'Border', fallback: '#FFFFFF' }
+        ].map((c) => {
+          const val = style[c.key] || c.fallback;
+          const pickerVal = /^#[0-9a-f]{6}$/i.test(val) ? val : c.fallback;
+          return (
+            <div key={c.key} style={{
+              padding: '5px',
+              borderRadius: '4px',
+              background: 'var(--bg-panel)',
+              border: '1px solid var(--border-subtle)',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: '3px'
+            }}>
+              <span style={{ fontSize: '8.5px', color: 'var(--text-tertiary)' }}>{c.label}</span>
+              <input
+                type="color"
+                value={pickerVal}
+                onChange={(e) => handleStyleChange(c.key, e.target.value)}
+                style={{ width: '24px', height: '20px', border: 'none', background: 'none', cursor: 'pointer', padding: 0 }}
+              />
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Sliders: Backdrop Dim, Surface Opacity, Tile Radius, Tile Gap */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '9.5px', color: 'var(--text-secondary)' }}>
+            <span>Backdrop Dim</span>
+            <span>{Math.round(style.gridBackdropDim ?? 0)}%</span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={90}
+            step={2}
+            value={style.gridBackdropDim ?? 0}
+            onChange={(e) => handleStyleChange('gridBackdropDim', parseInt(e.target.value, 10))}
+          />
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '9.5px', color: 'var(--text-secondary)' }}>
+            <span>Card Opacity</span>
+            <span>{Math.round(style.gridSurfaceOpacity ?? 82)}%</span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={2}
+            value={style.gridSurfaceOpacity ?? 82}
+            onChange={(e) => handleStyleChange('gridSurfaceOpacity', parseInt(e.target.value, 10))}
+          />
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '9.5px', color: 'var(--text-secondary)' }}>
+            <span>Tile Radius</span>
+            <span>{Math.round(style.gridTileRadius ?? 32)}px</span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={48}
+            step={2}
+            value={style.gridTileRadius ?? 32}
+            onChange={(e) => handleStyleChange('gridTileRadius', parseInt(e.target.value, 10))}
+          />
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '9.5px', color: 'var(--text-secondary)' }}>
+            <span>Tile Gap</span>
+            <span>{Math.round(style.gridTileGap ?? 24)}px</span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={48}
+            step={2}
+            value={style.gridTileGap ?? 24}
+            onChange={(e) => handleStyleChange('gridTileGap', parseInt(e.target.value, 10))}
+          />
+        </div>
+      </div>
+
+      {/* Motion Blur, Camera Drift, Index Badges, Hollow Outline Toggles */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px' }}>
+        {[
+          { key: 'gridMotionBlurEnabled', label: 'Motion Blur' },
+          { key: 'gridCameraDrift', label: 'Camera Z-Drift' },
+          { key: 'gridShowIndices', label: 'Index Badges' },
+          { key: 'gridHollowOutline', label: 'Hollow Outline' }
+        ].map((tog) => {
+          const active = Boolean(style[tog.key]);
+          return (
+            <label
+              key={tog.key}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '5px 7px',
+                borderRadius: '4px',
+                background: 'var(--bg-panel)',
+                border: active ? '1px solid rgba(243, 208, 107, 0.4)' : '1px solid var(--border-subtle)',
+                fontSize: '9.5px',
+                color: active ? '#F3D06B' : 'var(--text-secondary)',
+                cursor: 'pointer'
+              }}
+            >
+              <span>{tog.label}</span>
+              <input
+                type="checkbox"
+                checked={active}
+                onChange={(e) => handleStyleChange(tog.key, e.target.checked)}
+                style={{ accentColor: '#F3D06B' }}
+              />
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  const renderAiDirectorStudio = () => {
+    const beats = Array.isArray(motionDirection?.beats) ? motionDirection.beats : [];
+    const cutSfxEnabled = Boolean(motionDirection?.audio?.cutSfxEnabled);
+    const masterGain = Number(motionDirection?.audio?.masterGain ?? 0.42);
+    const tier2Enabled = Boolean(motionDirection?.tier2Enabled);
+    const providerLabel = (aiSettingsSummary?.provider || 'mcp').toUpperCase();
+
+    return (
+      <div style={{
+        padding: '10px',
+        borderRadius: 'var(--radius-md)',
+        background: 'linear-gradient(180deg, rgba(243, 208, 107, 0.08) 0%, var(--bg-surface) 100%)',
+        border: '1px solid rgba(243, 208, 107, 0.38)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px'
+      }}>
+        {/* Header */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <Wand2 size={13} color="#F3D06B" />
+            <span style={{ fontSize: '11px', fontWeight: '700', color: '#F3D06B', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              AI Director Studio
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSettingsModalOpen(true)}
+            className="btn-ghost"
+            style={{
+              padding: '2px 6px',
+              fontSize: '9px',
+              fontWeight: '700',
+              color: '#F3D06B',
+              border: '1px solid rgba(243, 208, 107, 0.3)',
+              borderRadius: 'var(--radius-pill)',
+              gap: '4px'
+            }}
+            title="Configure AI Motion Director Provider"
+          >
+            <Settings2 size={9} />
+            <span>{providerLabel}</span>
+          </button>
+        </div>
+
+        {/* 3-row Wrapping AI Prompt Textarea */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <textarea
+            rows={3}
+            value={aiPromptDraft}
+            onChange={(e) => setAiPromptDraft(e.target.value)}
+            placeholder="Describe human-craft editorial clusters, kinetic slides, quiet luxury beats, or custom scenes..."
+            style={{
+              width: '100%',
+              padding: '7px 9px',
+              borderRadius: 'var(--radius-sm)',
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--bg-panel)',
+              color: 'var(--text-primary)',
+              fontSize: '11px',
+              lineHeight: '1.45',
+              resize: 'vertical',
+              whiteSpace: 'pre-wrap',
+              overflowWrap: 'anywhere',
+              outline: 'none'
+            }}
+          />
+
+          <button
+            type="button"
+            disabled={aiDirectorLoading}
+            onClick={() => generateMotionDirection(aiPromptDraft)}
+            className="btn-primary"
+            style={{
+              width: '100%',
+              justifyContent: 'center',
+              padding: '7px 12px',
+              fontSize: '11px',
+              fontWeight: '700',
+              gap: '6px',
+              background: '#F3D06B',
+              color: '#0B0D12',
+              border: 'none',
+              opacity: aiDirectorLoading ? 0.7 : 1
+            }}
+          >
+            <Wand2 size={12} />
+            <span>{aiDirectorLoading ? 'Directing Scene...' : 'Direct Scene with AI'}</span>
+          </button>
+
+          {aiDirectorError && (
+            <div style={{
+              padding: '6px 8px',
+              borderRadius: '4px',
+              background: 'rgba(255, 69, 58, 0.12)',
+              border: '1px solid rgba(255, 69, 58, 0.3)',
+              color: 'var(--system-error)',
+              fontSize: '10px',
+              lineHeight: '1.35'
+            }}>
+              {aiDirectorError}
+            </div>
+          )}
+        </div>
+
+        {/* Quick-Load Demo Blueprints */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+          <span style={{ fontSize: '9.5px', fontWeight: '600', color: 'var(--text-tertiary)', textTransform: 'uppercase' }}>
+            Quick-Load Demo Blueprints
+          </span>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '4px' }}>
+            {DEMO_BLUEPRINTS.map((bp) => {
+              const isActive = motionDirection?.id === bp.id;
+              return (
+                <button
+                  key={bp.id}
+                  type="button"
+                  onClick={() => {
+                    const loaded = loadDemoMotionDirection(bp.id);
+                    if (loaded?.prompt) setAiPromptDraft(loaded.prompt);
+                  }}
+                  style={{
+                    padding: '5px 4px',
+                    fontSize: '9.5px',
+                    fontWeight: isActive ? '700' : '600',
+                    borderRadius: '4px',
+                    border: isActive ? '1px solid #F3D06B' : '1px solid var(--border-subtle)',
+                    background: isActive ? '#F3D06B' : 'var(--bg-panel)',
+                    color: isActive ? '#0B0D12' : 'var(--text-secondary)',
+                    cursor: 'pointer',
+                    textAlign: 'center'
+                  }}
+                >
+                  {bp.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Cut SFX + Master Volume + Tier-2 Toggle */}
+        {motionDirection && (
+          <div style={{
+            padding: '8px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--bg-panel)',
+            border: '1px solid var(--border-subtle)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '7px'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '10.5px', fontWeight: '600', color: 'var(--text-primary)', cursor: 'pointer' }}>
+                {cutSfxEnabled ? <Volume2 size={12} color="#F3D06B" /> : <VolumeX size={12} color="var(--text-tertiary)" />}
+                <span>Cut SFX Audio</span>
+              </label>
+              <input
+                type="checkbox"
+                checked={cutSfxEnabled}
+                onChange={(e) => {
+                  setMotionDirection({
+                    ...motionDirection,
+                    audio: { ...(motionDirection.audio || {}), cutSfxEnabled: e.target.checked }
+                  }, { activateMode: false });
+                }}
+                style={{ accentColor: '#F3D06B' }}
+              />
+            </div>
+
+            {cutSfxEnabled && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ fontSize: '9.5px', color: 'var(--text-tertiary)', minWidth: '46px' }}>SFX Gain</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={masterGain}
+                  onChange={(e) => {
+                    setMotionDirection({
+                      ...motionDirection,
+                      audio: { ...(motionDirection.audio || {}), masterGain: parseFloat(e.target.value) }
+                    }, { skipHistory: true, activateMode: false });
+                  }}
+                  style={{ flex: 1 }}
+                />
+                <span style={{ fontSize: '9.5px', fontFamily: 'SF Mono, monospace', color: 'var(--text-secondary)', minWidth: '30px', textAlign: 'right' }}>
+                  {Math.round(masterGain * 100)}%
+                </span>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', paddingTop: '4px', borderTop: '1px solid var(--border-subtle)' }}>
+              <span style={{ fontSize: '10.5px', fontWeight: '600', color: 'var(--text-primary)' }}>
+                Tier-2 Custom Scene Layers
+              </span>
+              <input
+                type="checkbox"
+                checked={tier2Enabled}
+                onChange={(e) => {
+                  setMotionDirection({
+                    ...motionDirection,
+                    tier2Enabled: e.target.checked
+                  }, { activateMode: false });
+                }}
+                style={{ accentColor: '#F3D06B' }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Clickable Beat Cards */}
+        {beats.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+            <span style={{ fontSize: '9.5px', fontWeight: '600', color: 'var(--text-tertiary)', textTransform: 'uppercase' }}>
+              Motion Beats ({beats.length})
+            </span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', maxHeight: '220px', overflowY: 'auto', paddingRight: '2px' }}>
+              {beats.map((beat, idx) => {
+                const isActive = activeBeatId === beat.id;
+                const sfxList = Array.isArray(beat.sfx) ? beat.sfx : [];
+                return (
+                  <div
+                    key={beat.id || idx}
+                    onClick={() => seekTo((Number(beat.start) || 0) + 0.04)}
+                    style={{
+                      padding: '7px 8px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: isActive ? '1.5px solid #F3D06B' : '1px solid var(--border-subtle)',
+                      background: isActive ? 'rgba(243, 208, 107, 0.12)' : 'var(--bg-panel)',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '5px'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '5px', minWidth: 0 }}>
+                        <span style={{
+                          fontSize: '9px',
+                          fontWeight: '700',
+                          padding: '1px 5px',
+                          borderRadius: '3px',
+                          background: isActive ? '#F3D06B' : 'var(--bg-surface)',
+                          color: isActive ? '#0B0D12' : 'var(--text-secondary)'
+                        }}>
+                          B{idx + 1}
+                        </span>
+                        <span style={{ fontSize: '10.5px', fontWeight: '600', color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {beat.label || beat.id}
+                        </span>
+                      </div>
+                      <span style={{ fontSize: '9px', fontFamily: 'SF Mono, monospace', color: 'var(--text-tertiary)', display: 'flex', alignItems: 'center', gap: '3px', flexShrink: 0 }}>
+                        <Play size={8} />
+                        {Number(beat.start).toFixed(1)}s–{Number(beat.end).toFixed(1)}s
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '5px' }} onClick={(e) => e.stopPropagation()}>
+                      <select
+                        value={beat.mode || 'editorial_cluster'}
+                        onChange={(e) => updateBeat(beat.id, { mode: e.target.value })}
+                        style={{
+                          flex: 1,
+                          padding: '3px 5px',
+                          borderRadius: '4px',
+                          border: '1px solid var(--border-subtle)',
+                          background: 'var(--bg-surface)',
+                          color: 'var(--text-primary)',
+                          fontSize: '9.5px',
+                          outline: 'none'
+                        }}
+                      >
+                        {ALLOWED_BEAT_MODES.map((m) => (
+                          <option key={m} value={m}>{m}</option>
+                        ))}
+                      </select>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
+                        {ALLOWED_SFX_CUES.map((cue) => {
+                          const hasCue = sfxList.includes(cue);
+                          return (
+                            <button
+                              key={cue}
+                              type="button"
+                              onClick={() => toggleBeatSfx(beat, cue)}
+                              style={{
+                                padding: '2px 5px',
+                                fontSize: '8.5px',
+                                fontWeight: hasCue ? '700' : '500',
+                                borderRadius: '3px',
+                                border: hasCue ? '1px solid #F3D06B' : '1px solid var(--border-subtle)',
+                                background: hasCue ? '#F3D06B' : 'var(--bg-surface)',
+                                color: hasCue ? '#0B0D12' : 'var(--text-tertiary)',
+                                cursor: 'pointer'
+                              }}
+                              title={`Toggle ${cue} SFX on beat entry`}
+                            >
+                              {cue}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Live Editable MOTION_DIRECTION_JSON Inspector */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', borderTop: '1px solid var(--border-subtle)', paddingTop: '6px' }}>
+          <button
+            type="button"
+            onClick={() => setShowJsonEditor((v) => !v)}
+            className="btn-ghost"
+            style={{ justifyContent: 'space-between', padding: '4px 6px', fontSize: '10px', fontWeight: '700', color: 'var(--text-secondary)' }}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+              <Code size={11} color="#F3D06B" />
+              <span>MOTION_DIRECTION_JSON</span>
+            </span>
+            <span>{showJsonEditor ? 'Hide' : 'Inspect / Edit'}</span>
+          </button>
+
+          {showJsonEditor && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+              <textarea
+                rows={7}
+                value={jsonDraft}
+                onChange={(e) => setJsonDraft(e.target.value)}
+                spellCheck={false}
+                placeholder='{ "schemaVersion": "autocaption.motion_director.v4", "beats": [...] }'
+                style={{
+                  width: '100%',
+                  padding: '7px 8px',
+                  borderRadius: 'var(--radius-sm)',
+                  border: jsonError ? '1px solid var(--system-error)' : '1px solid var(--border-subtle)',
+                  background: '#090B10',
+                  color: '#E5E7EB',
+                  fontSize: '10px',
+                  fontFamily: 'SF Mono, Consolas, monospace',
+                  lineHeight: '1.4',
+                  resize: 'vertical',
+                  outline: 'none'
+                }}
+              />
+              {jsonError && (
+                <div style={{ fontSize: '9.5px', color: 'var(--system-error)' }}>
+                  {jsonError}
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  onClick={handleResetJson}
+                  className="btn-secondary"
+                  style={{ padding: '4px 8px', fontSize: '10px', gap: '4px' }}
+                >
+                  <RotateCcw size={10} />
+                  <span>Reset</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApplyJson}
+                  className="btn-primary"
+                  style={{
+                    padding: '4px 10px',
+                    fontSize: '10px',
+                    fontWeight: '700',
+                    gap: '4px',
+                    background: '#F3D06B',
+                    color: '#0B0D12',
+                    border: 'none'
+                  }}
+                >
+                  <Check size={10} />
+                  <span>Apply JSON</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <aside className="studio-panel" style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden' }}>
-      {/* Top Segmented Tab Switcher */}
+      {/* Top 3-Way Layout Mode Segmented Switch */}
       <div style={{
-        padding: '6px 8px',
+        padding: '7px 8px 5px 8px',
         borderBottom: '1px solid var(--border-subtle)',
-        flexShrink: 0
+        flexShrink: 0,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '5px'
       }}>
+        <div style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(3, 1fr)',
+          gap: '3px',
+          padding: '2px',
+          borderRadius: 'var(--radius-md)',
+          background: 'var(--bg-surface)',
+          border: '1px solid var(--border-subtle)'
+        }}>
+          {[
+            { id: 'standard', label: 'Standard' },
+            { id: 'dynamic_grid', label: 'Dynamic Grid' },
+            { id: 'ai_director', label: 'AI Director' }
+          ].map((m) => {
+            const isSel = layoutMode === m.id;
+            const isGold = isSel && m.id !== 'standard';
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => handleLayoutModeSwitch(m.id)}
+                style={{
+                  padding: '5px 4px',
+                  fontSize: '10px',
+                  fontWeight: isSel ? '700' : '600',
+                  borderRadius: 'calc(var(--radius-md) - 2px)',
+                  border: 'none',
+                  cursor: 'pointer',
+                  background: isGold ? '#F3D06B' : isSel ? 'var(--accent-primary)' : 'transparent',
+                  color: isGold ? '#0B0D12' : isSel ? '#FFFFFF' : 'var(--text-secondary)',
+                  whiteSpace: 'nowrap'
+                }}
+              >
+                {m.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* 5-Tab Sub-Navigator */}
         <div className="segmented-control" style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '2px' }}>
           <button
             onClick={() => setActiveTab('presets')}
@@ -368,6 +1323,55 @@ export const StyleInspector = () => {
            ========================================================================= */}
         {activeTab === 'presets' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            {layoutMode === 'ai_director' && renderAiDirectorStudio()}
+
+            {layoutMode === 'dynamic_grid' && (
+              <div style={{
+                padding: '8px 10px',
+                borderRadius: 'var(--radius-md)',
+                border: '1px solid rgba(243, 208, 107, 0.35)',
+                background: 'rgba(243, 208, 107, 0.08)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '6px'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <LayoutGrid size={12} color="#F3D06B" />
+                  <span style={{ fontSize: '10.5px', fontWeight: '700', color: '#F3D06B' }}>
+                    {TEMPLATE_LABELS[style.gridTemplate]?.label || 'Dynamic Grid'} · Seed #{style.gridSeed ?? 42}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', gap: '4px' }}>
+                  <button
+                    type="button"
+                    onClick={() => shuffleGlobalGridSeed()}
+                    className="btn-ghost"
+                    style={{ padding: '3px 6px', fontSize: '9.5px', color: '#F3D06B' }}
+                    title="Shuffle grid seed"
+                  >
+                    <Shuffle size={10} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('animation')}
+                    style={{
+                      padding: '3px 8px',
+                      fontSize: '9.5px',
+                      fontWeight: '700',
+                      borderRadius: '4px',
+                      border: 'none',
+                      background: '#F3D06B',
+                      color: '#0B0D12',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Grid Controls
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Custom Preset Creator & Actions Bar */}
             <div style={{
               padding: '9px 10px',
@@ -717,12 +1721,50 @@ export const StyleInspector = () => {
               </div>
             )}
 
-            <span style={{ fontSize: '10px', fontWeight: '600', color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.04em', marginTop: '2px' }}>
-              Built-in Styles
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', marginTop: '2px' }}>
+              <span style={{ fontSize: '10px', fontWeight: '600', color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                Built-in Styles ({filteredBuiltInPresets.length})
+              </span>
+            </div>
 
-            {PRESETS.map((preset) => {
+            {/* Preset Category Filter Pills */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '3px' }}>
+              {[
+                { id: 'all', label: 'All' },
+                { id: 'classic', label: 'Classic' },
+                { id: 'dynamic_grid', label: 'Motion Grid' },
+                { id: 'ai_director', label: 'AI Director' }
+              ].map((pf) => {
+                const isSel = presetFilter === pf.id;
+                const isGold = isSel && (pf.id === 'dynamic_grid' || pf.id === 'ai_director');
+                return (
+                  <button
+                    key={pf.id}
+                    type="button"
+                    onClick={() => setPresetFilter(pf.id)}
+                    style={{
+                      padding: '4px 3px',
+                      fontSize: '9.5px',
+                      fontWeight: isSel ? '700' : '500',
+                      borderRadius: '4px',
+                      border: isSel ? (isGold ? '1px solid #F3D06B' : '1px solid var(--accent-primary)') : '1px solid var(--border-subtle)',
+                      background: isGold ? '#F3D06B' : isSel ? 'var(--accent-primary)' : 'var(--bg-surface)',
+                      color: isGold ? '#0B0D12' : isSel ? '#FFFFFF' : 'var(--text-secondary)',
+                      cursor: 'pointer',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis'
+                    }}
+                  >
+                    {pf.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {filteredBuiltInPresets.map((preset) => {
               const isSelected = activePresetId === preset.id;
+              const isDirectorPreset = preset?.style?.layoutMode === 'ai_director' || preset?.style?.layoutMode === 'dynamic_grid';
 
               return (
                 <div
@@ -760,12 +1802,12 @@ export const StyleInspector = () => {
                       </button>
                       <span style={{
                         fontSize: '8px',
-                        fontWeight: '600',
+                        fontWeight: '700',
                         padding: '1px 5px',
                         borderRadius: '3px',
-                        background: isSelected ? 'var(--accent-primary)' : 'var(--bg-surface)',
-                        color: isSelected ? '#FFFFFF' : 'var(--text-secondary)',
-                        border: isSelected ? 'none' : '1px solid var(--border-subtle)'
+                        background: isSelected ? (isDirectorPreset ? '#F3D06B' : 'var(--accent-primary)') : 'var(--bg-surface)',
+                        color: isSelected ? (isDirectorPreset ? '#0B0D12' : '#FFFFFF') : (isDirectorPreset ? '#F3D06B' : 'var(--text-secondary)'),
+                        border: isSelected ? 'none' : (isDirectorPreset ? '1px solid rgba(243, 208, 107, 0.35)' : '1px solid var(--border-subtle)')
                       }}>
                         {preset.badge}
                       </span>
@@ -1541,6 +2583,9 @@ export const StyleInspector = () => {
            ========================================================================= */}
         {activeTab === 'animation' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+            {layoutMode === 'ai_director' && renderAiDirectorStudio()}
+            {layoutMode === 'dynamic_grid' && renderDynamicGridStudio()}
+
             {/* Word Animation Mode */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
               <span style={{ fontSize: '10px', fontWeight: '600', color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>

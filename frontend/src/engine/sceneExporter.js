@@ -24,7 +24,8 @@ import { createCaptionScene } from './captionScene';
 import { renderCompositeFrame } from './captionCanvasRenderer';
 import { videoSourceCache } from './videoSourceCache';
 import { preloadSceneEmojis } from './appleEmojiHelper';
-import { ensureFontLoaded } from './fontLoader';
+import { ensureFontLoaded, ensureFontPackLoaded, ensureMotionDirectionFontsLoaded } from './fontLoader';
+import { renderSfxTrackOffline, mixAudioBuffers } from './sfxSynthesizer';
 import {
   AUDIO_SEAM_FADE_SEC,
   isTimelineEdited,
@@ -88,6 +89,21 @@ function sliceAndStitchAudioBuffer(audioBuffer, videoClips) {
 function toEvenDimension(val, fallback) {
   const n = Math.max(2, Math.round(Number(val) || fallback));
   return n % 2 === 0 ? n : n - 1;
+}
+
+async function preloadSceneAssets({ style, segments, motionDirection, scene }) {
+  const jobs = [
+    ensureFontLoaded(style?.fontFamily, style?.fontWeight, style?.fontStyle).catch(() => {}),
+    preloadSceneEmojis(scene).catch(() => {})
+  ];
+  const hasGridSeg = Array.isArray(segments) && segments.some((s) => s?.gridMode === 'grid' || s?.gridMode === 'custom');
+  if (style?.layoutMode === 'dynamic_grid' || style?.layoutMode === 'ai_director' || hasGridSeg) {
+    jobs.push(ensureFontPackLoaded(style).catch(() => {}));
+  }
+  if (style?.layoutMode === 'ai_director' || motionDirection) {
+    jobs.push(ensureMotionDirectionFontsLoaded(motionDirection).catch(() => {}));
+  }
+  await Promise.all(jobs);
 }
 
 const QUALITY_MAP = {
@@ -187,6 +203,7 @@ export class ClientSceneExporter {
     videoClips = null,
     segments = [],
     style = {},
+    motionDirection = null,
     brightness = 100,
     contrast = 100,
     customDictionary = null,
@@ -290,27 +307,45 @@ export class ClientSceneExporter {
 
       const supportedCodecs = outputFormat.getSupportedAudioCodecs();
 
-      // When trimmed/cut clips are active, decode & stitch sample-accurate AudioBuffer with 8ms seam fades
-      if (hasClipEdits) {
+      // Render offline procedural Cut SFX track if enabled in AI Motion Director
+      let sfxBuffer = null;
+      if (motionDirection?.audio?.cutSfxEnabled && Array.isArray(motionDirection.beats) && motionDirection.beats.length > 0) {
+        sfxBuffer = await renderSfxTrackOffline(
+          motionDirection.beats,
+          exportDuration,
+          motionDirection.audio,
+          48000
+        ).catch(() => null);
+      }
+
+      const setupBufferAudioSource = async (buf) => {
+        let audioCodec = this.format === 'webm' ? 'opus' : 'aac';
+        if (audioCodec === 'aac' && typeof AudioEncoder !== 'undefined') {
+          const { supported } = await AudioEncoder.isConfigSupported({
+            codec: 'mp4a.40.2',
+            sampleRate: buf.sampleRate,
+            numberOfChannels: buf.numberOfChannels,
+            bitrate: 192000
+          }).catch(() => ({ supported: false }));
+          if (!supported) audioCodec = 'opus';
+        }
+        audioSource = new AudioBufferSource({
+          codec: audioCodec,
+          bitrate: QUALITY_HIGH
+        });
+        output.addAudioTrack(audioSource);
+        audioMode = 'buffer';
+      };
+
+      // When trimmed/cut clips or procedural Cut SFX are active, decode/stitch and mix AudioBuffer
+      if (hasClipEdits || sfxBuffer) {
         const decodedAudio = await this.extractAudioBuffer(videoFile || videoUrl);
-        if (decodedAudio) {
-          audioBuffer = sliceAndStitchAudioBuffer(decodedAudio, activeClips);
-          let audioCodec = this.format === 'webm' ? 'opus' : 'aac';
-          if (audioCodec === 'aac' && typeof AudioEncoder !== 'undefined') {
-            const { supported } = await AudioEncoder.isConfigSupported({
-              codec: 'mp4a.40.2',
-              sampleRate: audioBuffer.sampleRate,
-              numberOfChannels: audioBuffer.numberOfChannels,
-              bitrate: 192000
-            }).catch(() => ({ supported: false }));
-            if (!supported) audioCodec = 'opus';
-          }
-          audioSource = new AudioBufferSource({
-            codec: audioCodec,
-            bitrate: QUALITY_HIGH
-          });
-          output.addAudioTrack(audioSource);
-          audioMode = 'buffer';
+        const stitchedBase = decodedAudio
+          ? (hasClipEdits ? sliceAndStitchAudioBuffer(decodedAudio, activeClips) : decodedAudio)
+          : null;
+        audioBuffer = sfxBuffer ? mixAudioBuffers(stitchedBase, sfxBuffer) : stitchedBase;
+        if (audioBuffer) {
+          await setupBufferAudioSource(audioBuffer);
         }
       }
       // Tier 1: Fast Direct Packet Transmuxing (Lossless, Instant)
@@ -338,26 +373,10 @@ export class ClientSceneExporter {
       }
 
       // Tier 3: Web Audio Buffer Fallback
-      if (!audioMode && !hasClipEdits) {
+      if (!audioMode && !hasClipEdits && !sfxBuffer) {
         audioBuffer = await this.extractAudioBuffer(videoFile || videoUrl);
         if (audioBuffer) {
-          let audioCodec = this.format === 'webm' ? 'opus' : 'aac';
-          if (audioCodec === 'aac' && typeof AudioEncoder !== 'undefined') {
-            const { supported } = await AudioEncoder.isConfigSupported({
-              codec: 'mp4a.40.2',
-              sampleRate: audioBuffer.sampleRate,
-              numberOfChannels: audioBuffer.numberOfChannels,
-              bitrate: 192000
-            }).catch(() => ({ supported: false }));
-            if (!supported) audioCodec = 'opus';
-          }
-
-          audioSource = new AudioBufferSource({
-            codec: audioCodec,
-            bitrate: QUALITY_HIGH
-          });
-          output.addAudioTrack(audioSource);
-          audioMode = 'buffer';
+          await setupBufferAudioSource(audioBuffer);
         }
       }
     } catch (audioSetupErr) {
@@ -419,6 +438,7 @@ export class ClientSceneExporter {
     const scene = createCaptionScene({
       style,
       segments,
+      motionDirection,
       canvasSize: { width: this.width, height: this.height, fps: this.fps },
       currentTime: 0,
       customDictionary,
@@ -435,10 +455,7 @@ export class ClientSceneExporter {
     });
 
     // Preload font & Apple PNG emoji assets before rendering frame 0
-    await Promise.all([
-      ensureFontLoaded(style?.fontFamily, style?.fontWeight, style?.fontStyle).catch(() => {}),
-      preloadSceneEmojis(scene).catch(() => {})
-    ]);
+    await preloadSceneAssets({ style, segments, motionDirection, scene });
 
     // Initialize Monotonic Timestamp-Synchronized Video Frame Iterator (mapped through videoClips)
     let frameIterator = null;
@@ -587,6 +604,7 @@ export async function exportTransparentCaptionTrack({
   duration = 10,
   segments = [],
   style = {},
+  motionDirection = null,
   customDictionary = null,
   customEmphasisKeywords = null,
   isAudioOnly = false,
@@ -622,6 +640,7 @@ export async function exportTransparentCaptionTrack({
   const scene = createCaptionScene({
     style,
     segments,
+    motionDirection,
     canvasSize: { width: evenW, height: evenH, fps },
     currentTime: 0,
     customDictionary,
@@ -631,10 +650,7 @@ export async function exportTransparentCaptionTrack({
   });
 
   // Preload font & emoji PNGs before encoding frame 0
-  await Promise.all([
-    ensureFontLoaded(style?.fontFamily, style?.fontWeight, style?.fontStyle).catch(() => {}),
-    preloadSceneEmojis(scene).catch(() => {})
-  ]);
+  await preloadSceneAssets({ style, segments, motionDirection, scene });
 
   const startTime = performance.now();
   let isFinalized = false;

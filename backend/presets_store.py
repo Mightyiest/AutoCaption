@@ -23,6 +23,13 @@ os.makedirs(STORAGE_DIR, exist_ok=True)
 
 _LOCK = threading.RLock()
 
+LAYOUT_MODES = ("standard", "dynamic_grid", "ai_director")
+GRID_TEMPLATES = ("bento_editorial", "kinetic_collage", "brutalist_hud", "fullframe_takeover")
+GRID_CHOREOGRAPHIES = ("progressive", "spotlight")
+GRID_EASINGS = ("editorial", "spring", "expo", "back")
+GRID_TRANSITION_STYLES = ("luxury_editorial", "char_slit_ae", "silk_camera", "chromatic_snap")
+GRID_FONT_PACKS = ("swiss_editorial", "viral_bold", "tech_brutalist", "luxury_serif", "human_craft")
+
 _FALLBACK_DEFAULT_STYLE: Dict[str, Any] = {
     "fontFamily": "Montserrat",
     "fontSize": 34,
@@ -74,6 +81,29 @@ _FALLBACK_DEFAULT_STYLE: Dict[str, Any] = {
     "emphasisScale": 1.15,
     "emphasisGlowEnabled": True,
     "emphasisMode": "active_only",
+    "layoutMode": "standard",
+    "gridTemplate": "bento_editorial",
+    "gridChoreography": "progressive",
+    "gridEasing": "editorial",
+    "gridTransitionStyle": "luxury_editorial",
+    "gridMotionBlurEnabled": True,
+    "gridCameraDrift": True,
+    "gridFontPack": "swiss_editorial",
+    "gridPrimaryFont": "Outfit",
+    "gridHeroFont": "Bebas Neue",
+    "gridEditorialFont": "Playfair Display",
+    "gridMonoFont": "JetBrains Mono",
+    "gridAccentColor": "#E5FF00",
+    "gridAccentTextColor": "#0A0B0E",
+    "gridSurfaceColor": "#141824",
+    "gridSurfaceOpacity": 82,
+    "gridBorderColor": "rgba(255, 255, 255, 0.26)",
+    "gridTileRadius": 32,
+    "gridTileGap": 24,
+    "gridBackdropDim": 0,
+    "gridSeed": 42,
+    "gridShowIndices": True,
+    "gridHollowOutline": False,
 }
 
 
@@ -181,6 +211,17 @@ def sanitize_style(style: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if emphasis_mode not in ("active_only", "always"):
         emphasis_mode = default_style["emphasisMode"]
 
+    def _pick_enum(key: str, allowed: tuple) -> str:
+        val = str(s.get(key) or "").strip().lower()
+        return val if val in allowed else default_style[key]
+
+    def _clean_str(key: str) -> str:
+        raw_val = s.get(key)
+        if raw_val is None:
+            return str(default_style[key])
+        txt = str(raw_val).strip()
+        return txt if txt else str(default_style[key])
+
     primary_color = s.get("primaryColor") or default_style["primaryColor"]
     active_color = s.get("activeColor") or s.get("primaryColor") or default_style["activeColor"]
 
@@ -225,7 +266,7 @@ def sanitize_style(style: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         "positionX": _clamp(_to_float(s.get("positionX"), default_style["positionX"]), 5, 95),
         "positionY": _clamp(_to_float(s.get("positionY"), default_style["positionY"]), 5, 95),
         "animationType": str(s.get("animationType") or default_style["animationType"]),
-        "maxWordsPerSegment": int(_clamp(round(_to_float(s.get("maxWordsPerSegment"), default_style["maxWordsPerSegment"])), 1, 6)),
+        "maxWordsPerSegment": int(_clamp(round(_to_float(s.get("maxWordsPerSegment"), default_style["maxWordsPerSegment"])), 1, 8)),
         "autoEmojiEnabled": bool(s["autoEmojiEnabled"]) if s.get("autoEmojiEnabled") is not None else default_style["autoEmojiEnabled"],
         "emojiStyle": emoji_style,
         "emojiAnimation": emoji_anim,
@@ -236,6 +277,29 @@ def sanitize_style(style: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         "emphasisScale": _clamp(_to_float(s.get("emphasisScale"), default_style["emphasisScale"]), 1.0, 1.4),
         "emphasisGlowEnabled": bool(s["emphasisGlowEnabled"]) if s.get("emphasisGlowEnabled") is not None else default_style["emphasisGlowEnabled"],
         "emphasisMode": emphasis_mode,
+        "layoutMode": _pick_enum("layoutMode", LAYOUT_MODES),
+        "gridTemplate": _pick_enum("gridTemplate", GRID_TEMPLATES),
+        "gridChoreography": _pick_enum("gridChoreography", GRID_CHOREOGRAPHIES),
+        "gridEasing": _pick_enum("gridEasing", GRID_EASINGS),
+        "gridTransitionStyle": _pick_enum("gridTransitionStyle", GRID_TRANSITION_STYLES),
+        "gridMotionBlurEnabled": bool(s["gridMotionBlurEnabled"]) if s.get("gridMotionBlurEnabled") is not None else default_style["gridMotionBlurEnabled"],
+        "gridCameraDrift": bool(s["gridCameraDrift"]) if s.get("gridCameraDrift") is not None else default_style["gridCameraDrift"],
+        "gridFontPack": _pick_enum("gridFontPack", GRID_FONT_PACKS),
+        "gridPrimaryFont": _clean_str("gridPrimaryFont"),
+        "gridHeroFont": _clean_str("gridHeroFont"),
+        "gridEditorialFont": _clean_str("gridEditorialFont"),
+        "gridMonoFont": _clean_str("gridMonoFont"),
+        "gridAccentColor": _clean_str("gridAccentColor"),
+        "gridAccentTextColor": _clean_str("gridAccentTextColor"),
+        "gridSurfaceColor": _clean_str("gridSurfaceColor"),
+        "gridSurfaceOpacity": _clamp(_to_float(s.get("gridSurfaceOpacity"), default_style["gridSurfaceOpacity"]), 0, 100),
+        "gridBorderColor": _clean_str("gridBorderColor"),
+        "gridTileRadius": _clamp(_to_float(s.get("gridTileRadius"), default_style["gridTileRadius"]), 0, 48),
+        "gridTileGap": _clamp(_to_float(s.get("gridTileGap"), default_style["gridTileGap"]), 0, 48),
+        "gridBackdropDim": _clamp(_to_float(s.get("gridBackdropDim"), default_style["gridBackdropDim"]), 0, 90),
+        "gridSeed": int(_clamp(round(_to_float(s.get("gridSeed"), default_style["gridSeed"])), 1, 99999)),
+        "gridShowIndices": bool(s["gridShowIndices"]) if s.get("gridShowIndices") is not None else default_style["gridShowIndices"],
+        "gridHollowOutline": bool(s["gridHollowOutline"]) if s.get("gridHollowOutline") is not None else default_style["gridHollowOutline"],
     })
 
     # Normalize integer-like numeric values cleanly where appropriate
@@ -244,7 +308,8 @@ def sanitize_style(style: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         "strokeWidth", "shadowBlur", "glowBlur", "backgroundOpacity",
         "backgroundPadding", "backgroundPaddingX", "backgroundPaddingY",
         "borderRadius", "backgroundBorderWidth", "backgroundBlur",
-        "positionX", "positionY", "emojiSize",
+        "positionX", "positionY", "emojiSize", "maxWordsPerSegment",
+        "gridSurfaceOpacity", "gridTileRadius", "gridTileGap", "gridBackdropDim", "gridSeed",
     ):
         v = out.get(int_key)
         if isinstance(v, float) and v.is_integer():

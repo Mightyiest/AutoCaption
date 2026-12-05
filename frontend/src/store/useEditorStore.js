@@ -2,13 +2,14 @@ import { create } from 'zustand';
 import { PRESETS, sanitizeStyle, getPresetById, registerCustomPresets, normalizeCustomPreset } from '../engine/presets';
 import { applyCleanupRulesToSegments, normalizeCleanupRule } from '../engine/cleanupRules';
 import { extractAudioPeaks } from '../engine/audioWaveformExtractor';
-import { extractAllWords, chunkWordsIntoSegments, stripPunctuationFromSegments } from '../engine/wordChunker';
+import { extractAllWords, chunkWordsIntoSegments, stripPunctuationFromSegments, preserveSegmentOverrides } from '../engine/wordChunker';
 import { autoAssignEmojis, detectEmojiForWord } from '../engine/emojiEngine';
 import { autoApplyEmphasis, isPowerKeyword } from '../engine/emphasisEngine';
 import { detectNativeVideoFps, videoSourceCache } from '../engine/videoSourceCache';
 import { browseLocalFile, linkLocalPath, getStreamUrl, checkMediaStatus, isTempOrGeneratedName, isUuid } from '../engine/mediaLinker';
 import { getAllProjects, getProjectById, saveProject, deleteProject as dbDeleteProject, INITIAL_SHOWCASE_PROJECTS } from '../engine/projectStorage';
-import { BUILT_IN_FONTS, ensureFontLoaded, registerSystemFontLibrary } from '../engine/fontLoader';
+import { BUILT_IN_FONTS, ensureFontLoaded, ensureFontPackLoaded, ensureMotionDirectionFontsLoaded, registerSystemFontLibrary } from '../engine/fontLoader';
+import { sanitizeMotionDirection, createDemoMotionDirection } from '../engine/motionDirectionSanitizer';
 import { runAsyncTranscription } from '../engine/transcribeClient';
 import {
   createDefaultVideoClips,
@@ -43,7 +44,7 @@ function safeRevokeBlobUrl(url) {
 
 function stripProjectSummary(proj) {
   if (!proj || typeof proj !== 'object') return proj;
-  const { segments, ...rest } = proj;
+  const { segments, motionDirection, ...rest } = proj;
   const linesCount = typeof rest.linesCount === 'number'
     ? rest.linesCount
     : (Array.isArray(segments) ? segments.length : 0);
@@ -51,11 +52,16 @@ function stripProjectSummary(proj) {
     ? rest.wordsCount
     : (Array.isArray(segments) ? segments.reduce((sum, s) => sum + (s?.words?.length || 0), 0) : 0);
   const captionSnippet = rest.captionSnippet || (Array.isArray(segments) && segments[0]?.text ? segments[0].text : '');
+  const hasMotionDirection = Boolean(
+    rest.hasMotionDirection ||
+    (motionDirection && Array.isArray(motionDirection.beats) && motionDirection.beats.length > 0)
+  );
   return {
     ...rest,
     linesCount,
     wordsCount,
-    captionSnippet
+    captionSnippet,
+    hasMotionDirection
   };
 }
 
@@ -491,6 +497,270 @@ export const useEditorStore = create((set, get) => ({
   // Caption Styling
   style: { ...DEFAULT_PRESET.style },
   activePresetId: DEFAULT_PRESET.id,
+
+  // AI Motion Director & Dynamic Grid (v4)
+  motionDirection: null,
+  aiSettingsSummary: {
+    provider: 'mcp',
+    model: 'autocaption-mcp',
+    baseUrl: '',
+    apiKey: '',
+    hasApiKey: false,
+    temperature: 0.4,
+    defaults: null
+  },
+  aiDirectorLoading: false,
+  aiDirectorError: null,
+  fetchAiSettings: async () => {
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/ai/settings');
+      if (res.ok) {
+        const data = await res.json();
+        set({ aiSettingsSummary: data });
+        return { success: true, settings: data };
+      }
+      const errData = await res.json().catch(() => ({}));
+      return { success: false, error: errData.detail || `HTTP ${res.status}` };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  },
+  saveAiSettings: async (payload = {}) => {
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/ai/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {})
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        set({ aiSettingsSummary: data });
+        if (typeof get().showStudioToast === 'function') {
+          get().showStudioToast(`AI Motion Director settings saved (${data.provider || 'mcp'})`, { type: 'success' });
+        }
+        return { success: true, settings: data };
+      }
+      const errMsg = data.detail || `Failed to save AI settings (HTTP ${res.status})`;
+      if (typeof get().showStudioToast === 'function') {
+        get().showStudioToast(errMsg, { type: 'error' });
+      }
+      return { success: false, error: errMsg };
+    } catch (err) {
+      if (typeof get().showStudioToast === 'function') {
+        get().showStudioToast(`Failed to save AI settings: ${err.message}`, { type: 'error' });
+      }
+      return { success: false, error: err.message };
+    }
+  },
+  testAiConnection: async (payload = null) => {
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/ai/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {})
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        return {
+          ok: Boolean(data.ok),
+          provider: data.provider,
+          model: data.model,
+          message: data.message || (data.ok ? 'Connected' : 'Connection failed'),
+          latencyMs: data.latencyMs ?? null
+        };
+      }
+      return {
+        ok: false,
+        provider: payload?.provider || get().aiSettingsSummary?.provider || 'mcp',
+        model: payload?.model || get().aiSettingsSummary?.model || '',
+        message: data.detail || `Connection test failed (HTTP ${res.status})`
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        provider: payload?.provider || get().aiSettingsSummary?.provider || 'mcp',
+        model: payload?.model || get().aiSettingsSummary?.model || '',
+        message: err.message || 'Backend unreachable'
+      };
+    }
+  },
+  setMotionDirection: (rawDirection, options = {}) => {
+    const { skipHistory = false, strict = false, activateMode = true, preserveDuration = false } = options || {};
+    const curDur = get().duration;
+    if (rawDirection === null) {
+      if (!skipHistory) get().pushHistoryState();
+      set({ motionDirection: null, aiDirectorError: null });
+      get().triggerAutoSave();
+      return null;
+    }
+    const sanitized = sanitizeMotionDirection(rawDirection, {
+      duration: (!preserveDuration && curDur > 0) ? curDur : null,
+      strict
+    });
+    if (!skipHistory) get().pushHistoryState();
+    const nextStyle = activateMode
+      ? sanitizeStyle({ ...get().style, layoutMode: 'ai_director' })
+      : get().style;
+    set({
+      motionDirection: sanitized,
+      style: nextStyle,
+      aiDirectorError: null
+    });
+    ensureMotionDirectionFontsLoaded(sanitized).catch(() => {});
+    ensureFontPackLoaded(nextStyle).catch(() => {});
+    get().triggerAutoSave();
+    return sanitized;
+  },
+  generateMotionDirection: async (prompt, options = {}) => {
+    const cleanPrompt = String(prompt || '').trim();
+    if (!cleanPrompt) {
+      const errMsg = 'Enter a creative direction prompt first.';
+      set({ aiDirectorError: errMsg });
+      return { success: false, error: errMsg };
+    }
+    set({ aiDirectorLoading: true, aiDirectorError: null });
+    try {
+      const st = get();
+      const body = {
+        project_id: st.activeProjectId || null,
+        prompt: cleanPrompt,
+        segments: st.segments || [],
+        style: st.style,
+        video_info: {
+          width: st.videoWidth || 1080,
+          height: st.videoHeight || 1920,
+          fps: st.videoFps || 30,
+          duration: st.duration || 0,
+          aspectRatio: st.aspectRatio || '9:16'
+        },
+        ...(options || {})
+      };
+      const res = await fetch('http://127.0.0.1:8000/api/ai/direct', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const errMsg = data.detail || `AI Director failed (HTTP ${res.status})`;
+        set({ aiDirectorLoading: false, aiDirectorError: errMsg });
+        if (typeof st.showStudioToast === 'function') {
+          st.showStudioToast(errMsg, { type: 'error' });
+        }
+        return { success: false, error: errMsg };
+      }
+      const nextMd = sanitizeMotionDirection(data.motionDirection, {
+        duration: st.duration > 0 ? st.duration : null
+      });
+      get().pushHistoryState();
+      const nextStyle = sanitizeStyle({ ...st.style, layoutMode: 'ai_director' });
+      set({
+        motionDirection: nextMd,
+        style: nextStyle,
+        aiDirectorLoading: false,
+        aiDirectorError: null
+      });
+      ensureMotionDirectionFontsLoaded(nextMd).catch(() => {});
+      ensureFontPackLoaded(nextStyle).catch(() => {});
+      get().triggerAutoSave();
+      if (typeof st.showStudioToast === 'function') {
+        st.showStudioToast(`Directed ${nextMd.beats?.length || 0} motion beats`, { type: 'success' });
+      }
+      return { success: true, motionDirection: nextMd };
+    } catch (err) {
+      const errMsg = err.message || 'Failed to contact AI Motion Director';
+      set({ aiDirectorLoading: false, aiDirectorError: errMsg });
+      return { success: false, error: errMsg };
+    }
+  },
+  updateBeat: (beatId, patch, options = {}) => {
+    const md = get().motionDirection;
+    if (!md || !Array.isArray(md.beats)) return null;
+    const idx = md.beats.findIndex((b) => b.id === beatId);
+    if (idx === -1) return null;
+    if (!options?.skipHistory) {
+      get().pushHistoryState();
+    }
+    const nextBeats = md.beats.map((b) => {
+      if (b.id !== beatId) return b;
+      const updated = typeof patch === 'function' ? patch(b) : { ...b, ...(patch || {}) };
+      return updated;
+    });
+    const curDur = get().duration;
+    const sanitized = sanitizeMotionDirection(
+      { ...md, beats: nextBeats },
+      { duration: curDur > 0 ? curDur : (md.duration > 0 ? md.duration : null) }
+    );
+    set({ motionDirection: sanitized });
+    ensureMotionDirectionFontsLoaded(sanitized).catch(() => {});
+    if (!options?.skipAutoSave) {
+      get().triggerAutoSave();
+    }
+    return sanitized;
+  },
+  loadDemoMotionDirection: (reelId = 'editorial_hook') => {
+    const st = get();
+    get().pushHistoryState();
+    const demo = createDemoMotionDirection(reelId, st.segments, st.duration > 0 ? st.duration : null);
+    const nextStyle = sanitizeStyle({ ...st.style, layoutMode: 'ai_director' });
+    set({
+      motionDirection: demo,
+      activePresetId: 'ai_motion_director',
+      style: nextStyle,
+      aiDirectorError: null
+    });
+    ensureMotionDirectionFontsLoaded(demo).catch(() => {});
+    ensureFontPackLoaded(nextStyle).catch(() => {});
+    get().triggerAutoSave();
+    return demo;
+  },
+  setSegmentGridOverride: (segId, patch = {}) => {
+    if (!segId) return;
+    get().pushHistoryState();
+    set((state) => {
+      const updated = (state.segments || []).map((seg) => {
+        if (seg.id !== segId) return seg;
+        const nextSeg = { ...seg, ...(patch || {}) };
+        if (nextSeg.gridMode === 'auto' || nextSeg.gridMode === null) {
+          delete nextSeg.gridMode;
+        }
+        if (nextSeg.gridTemplate === '' || nextSeg.gridTemplate === null) {
+          delete nextSeg.gridTemplate;
+        }
+        if (nextSeg.gridSeed === '' || nextSeg.gridSeed === null) {
+          delete nextSeg.gridSeed;
+        } else if (nextSeg.gridSeed !== undefined) {
+          const n = Number(nextSeg.gridSeed);
+          nextSeg.gridSeed = Number.isFinite(n) ? Math.max(1, Math.min(99999, Math.round(n))) : 42;
+        }
+        if (nextSeg.gridHeroWordIndex === '' || nextSeg.gridHeroWordIndex === null) {
+          delete nextSeg.gridHeroWordIndex;
+        } else if (nextSeg.gridHeroWordIndex !== undefined) {
+          const idx = Math.trunc(Number(nextSeg.gridHeroWordIndex));
+          nextSeg.gridHeroWordIndex = Number.isFinite(idx) && idx >= 0 ? idx : 0;
+        }
+        return nextSeg;
+      });
+      return { segments: updated };
+    });
+    get().triggerAutoSave();
+  },
+  shuffleGlobalGridSeed: () => {
+    const curSeed = Number(get().style?.gridSeed) || 42;
+    let nextSeed = Math.floor(1 + Math.random() * 99999);
+    if (nextSeed === curSeed) nextSeed = ((curSeed + 137) % 99999) + 1;
+    get().pushHistoryState();
+    get().updateStyle({ gridSeed: nextSeed });
+    return nextSeed;
+  },
+  shuffleSegmentGridSeed: (segId) => {
+    const seg = (get().segments || []).find((s) => s.id === segId);
+    const curSeed = Number(seg?.gridSeed ?? get().style?.gridSeed) || 42;
+    let nextSeed = Math.floor(1 + Math.random() * 99999);
+    if (nextSeed === curSeed) nextSeed = ((curSeed + 251) % 99999) + 1;
+    get().setSegmentGridOverride(segId, { gridSeed: nextSeed });
+    return nextSeed;
+  },
 
   // Custom Presets (Disk-backed via /api/presets)
   customPresets: loadCachedCustomPresets(),
@@ -999,6 +1269,11 @@ export const useEditorStore = create((set, get) => ({
     videoQuality: 'crf18',
     targetFps: 'source',
     filenamePattern: '{name}_captioned',
+    outputDir: (() => {
+      try { return localStorage.getItem('autocaption_batch_output_dir') || ''; } catch (_) { return ''; }
+    })(),
+    autoCleanupBackendExports: true,
+    autoDownloadOnComplete: false,
     fontSizeMultiplier: 1.0,
     positionY: null,
     preserveProjectStyles: true,
@@ -1013,9 +1288,15 @@ export const useEditorStore = create((set, get) => ({
     backgroundColor: null,
     animationType: null
   },
-  setBatchGlobalSettings: (patch) => set((prev) => ({
-    batchGlobalSettings: typeof patch === 'function' ? patch(prev.batchGlobalSettings) : { ...prev.batchGlobalSettings, ...patch }
-  })),
+  setBatchGlobalSettings: (patch) => set((prev) => {
+    const nextSettings = typeof patch === 'function' ? patch(prev.batchGlobalSettings) : { ...prev.batchGlobalSettings, ...patch };
+    if (nextSettings.outputDir !== prev.batchGlobalSettings.outputDir) {
+      try {
+        localStorage.setItem('autocaption_batch_output_dir', nextSettings.outputDir || '');
+      } catch (_) {}
+    }
+    return { batchGlobalSettings: nextSettings };
+  }),
 
   autoCreateProjectForBatchItem: async ({ file, linkedPath, filename, videoFilename, duration, width, height, fps, presetId, thumbnail }) => {
     try {
@@ -1083,7 +1364,7 @@ export const useEditorStore = create((set, get) => ({
     }
   },
 
-  syncBatchItemToProject: async (projectId, { segments, style, activePresetId, videoFilename, width, height, fps, duration, thumbnailUrl, captionSnippet }) => {
+  syncBatchItemToProject: async (projectId, { segments, style, activePresetId, motionDirection, videoFilename, width, height, fps, duration, thumbnailUrl, captionSnippet }) => {
     if (!projectId) return;
     try {
       const proj = await getProjectById(projectId);
@@ -1102,6 +1383,9 @@ export const useEditorStore = create((set, get) => ({
       }
       if (activePresetId) {
         proj.activePresetId = activePresetId;
+      }
+      if (motionDirection !== undefined) {
+        proj.motionDirection = motionDirection ? sanitizeMotionDirection(motionDirection, { allowNull: true }) : null;
       }
       if (videoFilename) {
         proj.videoFilename = videoFilename;
@@ -1212,6 +1496,7 @@ export const useEditorStore = create((set, get) => ({
         segments: hasCaptions ? proj.segments : null,
         style: resolvedStyle,
         presetId: projPresetId,
+        motionDirection: proj.motionDirection ? sanitizeMotionDirection(proj.motionDirection, { allowNull: true }) : null,
         hasCustomStyle: hasCustomStyle,
         isFromExistingProject: true
       });
@@ -1325,6 +1610,8 @@ export const useEditorStore = create((set, get) => ({
       segments: [],
       selectedSegmentId: null,
       selectedWordId: null,
+      motionDirection: null,
+      aiDirectorError: null,
       audioPeaks: null,
       isExtractingAudio: false,
       historyPast: [],
@@ -1514,6 +1801,10 @@ export const useEditorStore = create((set, get) => ({
         ? getEditedDuration(restoredClips, restoredSourceDuration)
         : Math.max(Number(proj.duration) || 0, rawSegMax);
 
+      const restoredMotionDirection = proj.motionDirection
+        ? sanitizeMotionDirection(proj.motionDirection, { allowNull: true })
+        : null;
+
       set({
         activeProjectId: proj.id,
         activeProjectTitle: proj.title || 'Untitled Project',
@@ -1545,6 +1836,8 @@ export const useEditorStore = create((set, get) => ({
         segments: proj.segments || [],
         style: projectStyle,
         activePresetId: proj.activePresetId || preset.id,
+        motionDirection: restoredMotionDirection,
+        aiDirectorError: null,
         customKeywordRules: loadedRules,
         videoBrightness: typeof proj.videoBrightness === 'number'
           ? (proj.videoBrightness > 0 && proj.videoBrightness <= 3 ? Math.round(proj.videoBrightness * 100) : proj.videoBrightness)
@@ -1560,6 +1853,10 @@ export const useEditorStore = create((set, get) => ({
       });
 
       ensureFontLoaded(projectStyle.fontFamily, projectStyle.fontWeight || '900', projectStyle.fontStyle || 'normal').catch(() => {});
+      ensureFontPackLoaded(projectStyle).catch(() => {});
+      if (restoredMotionDirection) {
+        ensureMotionDirectionFontsLoaded(restoredMotionDirection).catch(() => {});
+      }
 
       if (streamUrl) {
         get().extractAudioWaveform();
@@ -1586,7 +1883,7 @@ export const useEditorStore = create((set, get) => ({
   },
 
   saveCurrentProject: async ({ forceFlush = false } = {}) => {
-    const { tabInstanceStatus, activeProjectId, activeProjectTitle, aspectRatio, duration, sourceDuration, videoClips, linkCaptionsToVideo, segments, style, activePresetId, videoFilename, videoUrl, linkedSourcePath, isMediaLinked, customKeywordRules, mediaElement, videoSnapshotUrl, videoBrightness, videoContrast } = get();
+    const { tabInstanceStatus, activeProjectId, activeProjectTitle, aspectRatio, duration, sourceDuration, videoClips, linkCaptionsToVideo, segments, style, activePresetId, motionDirection, videoFilename, videoUrl, linkedSourcePath, isMediaLinked, customKeywordRules, mediaElement, videoSnapshotUrl, videoBrightness, videoContrast } = get();
     if (!activeProjectId) return;
     if (!forceFlush && tabInstanceStatus !== 'active') return;
     if (_autoSaveTimer) {
@@ -1621,6 +1918,7 @@ export const useEditorStore = create((set, get) => ({
         segments,
         style,
         activePresetId,
+        motionDirection: motionDirection || null,
         customKeywordRules: customKeywordRules || [],
         videoFilename,
         originalFilename: origToSave,
@@ -1719,6 +2017,7 @@ export const useEditorStore = create((set, get) => ({
       segments: [],
       style: defaultStyle,
       activePresetId: selectedPreset.id,
+      motionDirection: null,
       videoFilename: filename,
       originalFilename: originalName,
       videoUrl: streamUrl,
@@ -1761,6 +2060,8 @@ export const useEditorStore = create((set, get) => ({
       segments: [],
       style: defaultStyle,
       activePresetId: selectedPreset.id,
+      motionDirection: null,
+      aiDirectorError: null,
       saveStatus: 'saved',
       projectsList: summaryProj ? [summaryProj, ...(state.projectsList || []).filter((p) => p.id !== newId)] : state.projectsList
     }));
@@ -2299,7 +2600,10 @@ export const useEditorStore = create((set, get) => ({
           segments: state.segments || [],
           videoClips: state.videoClips || [],
           duration: state.duration,
-          sourceDuration: state.sourceDuration
+          sourceDuration: state.sourceDuration,
+          style: state.style,
+          activePresetId: state.activePresetId,
+          motionDirection: state.motionDirection
         }
       ],
       historyFuture: []
@@ -2307,7 +2611,7 @@ export const useEditorStore = create((set, get) => ({
   },
 
   undo: () => {
-    const { historyPast, historyFuture, segments, videoClips, duration, sourceDuration, currentTime } = get();
+    const { historyPast, historyFuture, segments, videoClips, duration, sourceDuration, currentTime, style, activePresetId, motionDirection } = get();
     if (historyPast.length === 0) return;
     const previous = historyPast[historyPast.length - 1];
     const newPast = historyPast.slice(0, -1);
@@ -2315,7 +2619,10 @@ export const useEditorStore = create((set, get) => ({
       segments: segments || [],
       videoClips: videoClips || [],
       duration,
-      sourceDuration
+      sourceDuration,
+      style,
+      activePresetId,
+      motionDirection
     };
     if (Array.isArray(previous)) {
       set({
@@ -2327,21 +2634,32 @@ export const useEditorStore = create((set, get) => ({
       const restoredDur = previous.duration ?? duration;
       const nextClips = Array.isArray(previous.videoClips) ? previous.videoClips : videoClips;
       const nextSrcDur = previous.sourceDuration ?? sourceDuration;
+      const nextStyle = previous.style ? sanitizeStyle(previous.style) : style;
+      const nextPresetId = previous.activePresetId !== undefined ? previous.activePresetId : activePresetId;
+      const nextMotionDirection = previous.motionDirection !== undefined ? previous.motionDirection : motionDirection;
       set({
         segments: Array.isArray(previous.segments) ? previous.segments : segments,
         videoClips: nextClips,
         duration: restoredDur,
         sourceDuration: nextSrcDur,
+        style: nextStyle,
+        activePresetId: nextPresetId,
+        motionDirection: nextMotionDirection,
         currentTime: Math.max(0, Math.min(restoredDur > 0 ? restoredDur : Infinity, currentTime || 0)),
         historyPast: newPast,
         historyFuture: [currentSnapshot, ...historyFuture]
       });
+      ensureFontLoaded(nextStyle.fontFamily, nextStyle.fontWeight || '900', nextStyle.fontStyle || 'normal').catch(() => {});
+      ensureFontPackLoaded(nextStyle).catch(() => {});
+      if (nextMotionDirection) {
+        ensureMotionDirectionFontsLoaded(nextMotionDirection).catch(() => {});
+      }
     }
     get().triggerAutoSave();
   },
 
   redo: () => {
-    const { historyPast, historyFuture, segments, videoClips, duration, sourceDuration, currentTime } = get();
+    const { historyPast, historyFuture, segments, videoClips, duration, sourceDuration, currentTime, style, activePresetId, motionDirection } = get();
     if (historyFuture.length === 0) return;
     const next = historyFuture[0];
     const newFuture = historyFuture.slice(1);
@@ -2349,7 +2667,10 @@ export const useEditorStore = create((set, get) => ({
       segments: segments || [],
       videoClips: videoClips || [],
       duration,
-      sourceDuration
+      sourceDuration,
+      style,
+      activePresetId,
+      motionDirection
     };
     if (Array.isArray(next)) {
       set({
@@ -2361,15 +2682,26 @@ export const useEditorStore = create((set, get) => ({
       const restoredDur = next.duration ?? duration;
       const nextClips = Array.isArray(next.videoClips) ? next.videoClips : videoClips;
       const nextSrcDur = next.sourceDuration ?? sourceDuration;
+      const nextStyle = next.style ? sanitizeStyle(next.style) : style;
+      const nextPresetId = next.activePresetId !== undefined ? next.activePresetId : activePresetId;
+      const nextMotionDirection = next.motionDirection !== undefined ? next.motionDirection : motionDirection;
       set({
         segments: Array.isArray(next.segments) ? next.segments : segments,
         videoClips: nextClips,
         duration: restoredDur,
         sourceDuration: nextSrcDur,
+        style: nextStyle,
+        activePresetId: nextPresetId,
+        motionDirection: nextMotionDirection,
         currentTime: Math.max(0, Math.min(restoredDur > 0 ? restoredDur : Infinity, currentTime || 0)),
         historyPast: [...historyPast, currentSnapshot],
         historyFuture: newFuture
       });
+      ensureFontLoaded(nextStyle.fontFamily, nextStyle.fontWeight || '900', nextStyle.fontStyle || 'normal').catch(() => {});
+      ensureFontPackLoaded(nextStyle).catch(() => {});
+      if (nextMotionDirection) {
+        ensureMotionDirectionFontsLoaded(nextMotionDirection).catch(() => {});
+      }
     }
     get().triggerAutoSave();
   },
@@ -2381,6 +2713,7 @@ export const useEditorStore = create((set, get) => ({
       get().fetchModelsStatus();
       get().fetchDependenciesStatus();
       get().fetchVocalModelsStatus();
+      get().fetchAiSettings();
     }
   },
   
@@ -3625,13 +3958,24 @@ export const useEditorStore = create((set, get) => ({
       customList.find((p) => p.id === presetId || p.id.toLowerCase() === targetId) ||
       PRESETS.find((p) => p.id === presetId || p.id.toLowerCase() === targetId);
     if (found) {
+      get().pushHistoryState();
       const newStyle = sanitizeStyle(found.style);
       const prevMax = get().style.maxWordsPerSegment || 3;
+      let nextMotionDirection = get().motionDirection;
+      if (newStyle.layoutMode === 'ai_director' && (!nextMotionDirection || !Array.isArray(nextMotionDirection.beats) || nextMotionDirection.beats.length === 0)) {
+        const curDur = get().duration;
+        nextMotionDirection = createDemoMotionDirection('editorial_hook', get().segments, curDur > 0 ? curDur : null);
+      }
       set({
         activePresetId: found.id,
-        style: newStyle
+        style: newStyle,
+        ...(nextMotionDirection !== get().motionDirection ? { motionDirection: nextMotionDirection } : {})
       });
       ensureFontLoaded(newStyle.fontFamily, newStyle.fontWeight || '900', newStyle.fontStyle || 'normal').catch(() => {});
+      ensureFontPackLoaded(newStyle).catch(() => {});
+      if (nextMotionDirection) {
+        ensureMotionDirectionFontsLoaded(nextMotionDirection).catch(() => {});
+      }
       get().triggerAutoSave();
       if (newStyle.maxWordsPerSegment && newStyle.maxWordsPerSegment !== prevMax) {
         get().rechunkSegments(newStyle.maxWordsPerSegment);
@@ -3642,8 +3986,17 @@ export const useEditorStore = create((set, get) => ({
   updateStyle: (partialStyle) => {
     const prevMax = get().style.maxWordsPerSegment || 3;
     const nextStyle = sanitizeStyle({ ...get().style, ...partialStyle });
+    let nextMotionDirection = get().motionDirection;
+    if (
+      partialStyle.layoutMode === 'ai_director' &&
+      (!nextMotionDirection || !Array.isArray(nextMotionDirection.beats) || nextMotionDirection.beats.length === 0)
+    ) {
+      const curDur = get().duration;
+      nextMotionDirection = createDemoMotionDirection('editorial_hook', get().segments, curDur > 0 ? curDur : null);
+    }
     set({
-      style: nextStyle
+      style: nextStyle,
+      ...(nextMotionDirection !== get().motionDirection ? { motionDirection: nextMotionDirection } : {})
     });
     if (
       partialStyle.fontFamily !== undefined ||
@@ -3651,6 +4004,19 @@ export const useEditorStore = create((set, get) => ({
       partialStyle.fontStyle !== undefined
     ) {
       ensureFontLoaded(nextStyle.fontFamily, nextStyle.fontWeight || '900', nextStyle.fontStyle || 'normal').catch(() => {});
+    }
+    if (
+      partialStyle.layoutMode !== undefined ||
+      partialStyle.gridFontPack !== undefined ||
+      partialStyle.gridPrimaryFont !== undefined ||
+      partialStyle.gridHeroFont !== undefined ||
+      partialStyle.gridEditorialFont !== undefined ||
+      partialStyle.gridMonoFont !== undefined
+    ) {
+      ensureFontPackLoaded(nextStyle).catch(() => {});
+    }
+    if (nextMotionDirection && partialStyle.layoutMode === 'ai_director') {
+      ensureMotionDirectionFontsLoaded(nextMotionDirection).catch(() => {});
     }
     get().triggerAutoSave();
 
@@ -3660,19 +4026,41 @@ export const useEditorStore = create((set, get) => ({
   },
 
   rechunkSegments: (maxWords = 3) => {
-    const { segments, removePunctuation } = get();
+    const { segments, removePunctuation, motionDirection } = get();
     if (!segments || segments.length === 0) return;
 
     get().pushHistoryState();
     const allWords = extractAllWords(segments, removePunctuation);
     if (allWords.length === 0) return;
 
-    const newSegments = chunkWordsIntoSegments(allWords, maxWords, 1.0, removePunctuation);
+    const rawNewSegments = chunkWordsIntoSegments(allWords, maxWords, 1.0, removePunctuation);
+    const newSegments = preserveSegmentOverrides(rawNewSegments, segments);
+
+    let nextMotionDirection = motionDirection;
+    if (motionDirection && Array.isArray(motionDirection.beats) && motionDirection.beats.length > 0 && newSegments.length > 0) {
+      const remappedBeats = motionDirection.beats.map((b) => {
+        if (!b?.segmentId) return b;
+        let bestSeg = null;
+        let bestOverlap = 0;
+        for (const ns of newSegments) {
+          const ov = Math.max(0, Math.min(b.end, ns.end) - Math.max(b.start, ns.start));
+          if (ov > bestOverlap) {
+            bestOverlap = ov;
+            bestSeg = ns;
+          }
+        }
+        return bestSeg ? { ...b, segmentId: bestSeg.id } : b;
+      });
+      nextMotionDirection = { ...motionDirection, beats: remappedBeats };
+    }
+
     set({
       segments: newSegments,
       selectedSegmentId: newSegments.length > 0 ? newSegments[0].id : null,
-      selectedWordId: null
+      selectedWordId: null,
+      ...(nextMotionDirection !== motionDirection ? { motionDirection: nextMotionDirection } : {})
     });
+    get().triggerAutoSave();
   },
 
   stripAllPunctuation: () => {
@@ -4086,6 +4474,8 @@ export const useEditorStore = create((set, get) => ({
       segments: DEMO_SEGMENTS,
       activePresetId: 'default',
       style: sanitizeStyle(PRESETS[0].style),
+      motionDirection: null,
+      aiDirectorError: null,
       lastExportResult: null,
       audioPeaks: null,
       selectedSegmentId: null,

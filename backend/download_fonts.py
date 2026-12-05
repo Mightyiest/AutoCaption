@@ -25,6 +25,13 @@ FONT_QUERIES = {
     "RussoOne-Regular.ttf": "https://fonts.googleapis.com/css2?family=Russo+One",
     "BebasNeue-Regular.ttf": "https://fonts.googleapis.com/css2?family=Bebas+Neue",
     "Bangers-Regular.ttf": "https://fonts.googleapis.com/css2?family=Bangers",
+    "UnifrakturMaguntia-Regular.ttf": "https://fonts.googleapis.com/css2?family=UnifrakturMaguntia",
+    "PlayfairDisplay-Regular.ttf": "https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400",
+    "PlayfairDisplay-Italic.ttf": "https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@1,400",
+    "PlayfairDisplay-Bold.ttf": "https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700",
+    "PlayfairDisplay-BoldItalic.ttf": "https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@1,700",
+    "JetBrainsMono-Medium.ttf": "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500",
+    "JetBrainsMono-Bold.ttf": "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@700",
 }
 
 def get_ttf_names(path):

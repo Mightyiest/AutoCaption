@@ -1,6 +1,13 @@
 import { exportTransparentCaptionTrack } from './engine/sceneExporter';
 import { sanitizeStyle } from './engine/presets';
-import { ensureFontLoaded, registerSystemFontLibrary, setFontBackendUrl } from './engine/fontLoader';
+import {
+  ensureFontLoaded,
+  ensureFontPackLoaded,
+  ensureMotionDirectionFontsLoaded,
+  registerSystemFontLibrary,
+  setFontBackendUrl
+} from './engine/fontLoader';
+import { sanitizeMotionDirection } from './engine/motionDirectionSanitizer';
 
 async function postError(message, stack = '') {
   try {
@@ -47,12 +54,27 @@ async function runHeadlessHybridRender() {
     }
 
     const sanitizedStyle = sanitizeStyle(job.style || {});
+    const segments = Array.isArray(job.segments) ? job.segments : [];
+    const motionDirection = job.motionDirection
+      ? sanitizeMotionDirection(job.motionDirection, { duration: Number(job.duration) || 10 })
+      : null;
+
     setStatus(`loading font ${sanitizedStyle.fontFamily}`);
-    await ensureFontLoaded(
-      sanitizedStyle.fontFamily,
-      sanitizedStyle.fontWeight || '900',
-      sanitizedStyle.fontStyle || 'normal'
-    );
+    const fontLoadTasks = [
+      ensureFontLoaded(
+        sanitizedStyle.fontFamily,
+        sanitizedStyle.fontWeight || '900',
+        sanitizedStyle.fontStyle || 'normal'
+      )
+    ];
+    const hasGridSegments = segments.some((s) => s?.gridMode === 'grid' || s?.gridMode === 'custom');
+    if (sanitizedStyle.layoutMode === 'dynamic_grid' || sanitizedStyle.layoutMode === 'ai_director' || hasGridSegments) {
+      fontLoadTasks.push(ensureFontPackLoaded(sanitizedStyle));
+    }
+    if (sanitizedStyle.layoutMode === 'ai_director' || motionDirection) {
+      fontLoadTasks.push(ensureMotionDirectionFontsLoaded(motionDirection));
+    }
+    await Promise.all(fontLoadTasks);
     if (document.fonts && document.fonts.ready) {
       await document.fonts.ready;
     }
@@ -64,8 +86,9 @@ async function runHeadlessHybridRender() {
       height: Number(job.height) || 1920,
       fps: Number(job.fps) || 30,
       duration: Number(job.duration) || 10,
-      segments: Array.isArray(job.segments) ? job.segments : [],
+      segments,
       style: sanitizedStyle,
+      motionDirection,
       customDictionary: job.customDictionary || {},
       customEmphasisKeywords: Array.isArray(job.customEmphasisKeywords) ? job.customEmphasisKeywords : [],
       isAudioOnly: Boolean(job.isAudioOnly),

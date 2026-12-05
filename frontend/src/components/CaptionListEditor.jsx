@@ -18,10 +18,13 @@ import {
   Zap,
   Smile,
   Filter,
-  Download
+  Download,
+  LayoutGrid,
+  Shuffle
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
+import { GRID_TEMPLATES } from '../engine/presets';
 import { formatTimecode, findActiveSegmentId, findActiveWordId } from '../engine/animator';
 import { isPowerKeyword } from '../engine/emphasisEngine';
 import { FullEmojiPicker } from './FullEmojiPicker';
@@ -212,8 +215,19 @@ const CaptionCard = React.memo(({
   onDelete,
   onToggleWordsExpanded,
   onOpenEmojiPicker,
-  onToggleWordEmphasis
+  onToggleWordEmphasis,
+  isGridPopoverOpen,
+  onToggleGridPopover,
+  onSetSegmentGridOverride,
+  onShuffleSegmentGridSeed
 }) => {
+  const hasGridOverride = Boolean(
+    (seg.gridMode && seg.gridMode !== 'auto') ||
+    seg.gridTemplate ||
+    seg.gridSeed !== undefined
+  );
+  const segGridMode = seg.gridMode || 'auto';
+
   return (
     <div
       onClick={() => onSelect(seg.id)}
@@ -299,6 +313,31 @@ const CaptionCard = React.memo(({
 
         {/* Actions Row */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
+          {/* Per-Segment Grid Override Popover Button */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleGridPopover(seg.id);
+            }}
+            className="btn-ghost"
+            style={{
+              padding: '2px 5px',
+              height: '18px',
+              borderRadius: '4px',
+              background: isGridPopoverOpen ? '#F3D06B' : hasGridOverride ? 'rgba(243, 208, 107, 0.16)' : 'transparent',
+              color: isGridPopoverOpen ? '#0B0D12' : hasGridOverride ? '#F3D06B' : 'var(--text-tertiary)',
+              border: hasGridOverride && !isGridPopoverOpen ? '1px solid rgba(243, 208, 107, 0.35)' : '1px solid transparent',
+              fontSize: '9px',
+              fontWeight: '700',
+              gap: '3px'
+            }}
+            title="Per-segment Dynamic Grid override, template & seed"
+          >
+            <LayoutGrid size={10} />
+            {hasGridOverride && <span>{segGridMode === 'standard' || segGridMode === 'off' ? 'STD' : 'GRID'}</span>}
+          </button>
+
           {/* Merge with Next */}
           {!isLastSegment && (
             <button
@@ -354,6 +393,108 @@ const CaptionCard = React.memo(({
           </button>
         </div>
       </div>
+
+      {/* Compact Per-Segment Grid Override Popover */}
+      {isGridPopoverOpen && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            padding: '7px 8px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--bg-canvas)',
+            border: '1px solid rgba(243, 208, 107, 0.4)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '6px'
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px' }}>
+            <span style={{ fontSize: '9px', fontWeight: '700', color: '#F3D06B', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              Segment Grid Override
+            </span>
+            {hasGridOverride && (
+              <button
+                type="button"
+                onClick={() => onSetSegmentGridOverride(seg.id, { gridMode: null, gridTemplate: null, gridSeed: null, gridHeroWordIndex: null })}
+                className="btn-ghost"
+                style={{ padding: '1px 5px', fontSize: '8.5px', color: 'var(--text-tertiary)' }}
+              >
+                Reset
+              </button>
+            )}
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '3px' }}>
+            {[
+              { id: 'auto', label: 'Auto' },
+              { id: 'grid', label: 'Grid' },
+              { id: 'standard', label: 'Standard' }
+            ].map((m) => {
+              const active = segGridMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onSetSegmentGridOverride(seg.id, { gridMode: m.id })}
+                  style={{
+                    padding: '3px 4px',
+                    fontSize: '9px',
+                    fontWeight: active ? '700' : '500',
+                    borderRadius: '4px',
+                    border: active ? '1px solid #F3D06B' : '1px solid var(--border-subtle)',
+                    background: active ? '#F3D06B' : 'var(--bg-surface)',
+                    color: active ? '#0B0D12' : 'var(--text-secondary)',
+                    cursor: 'pointer'
+                  }}
+                >
+                  {m.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+            <select
+              value={seg.gridTemplate || ''}
+              onChange={(e) => onSetSegmentGridOverride(seg.id, { gridTemplate: e.target.value || null })}
+              style={{
+                flex: 1,
+                padding: '3px 5px',
+                borderRadius: '4px',
+                border: '1px solid var(--border-subtle)',
+                background: 'var(--bg-surface)',
+                color: 'var(--text-primary)',
+                fontSize: '9.5px',
+                outline: 'none'
+              }}
+            >
+              <option value="">Template: Global ({style?.gridTemplate || 'bento_editorial'})</option>
+              {GRID_TEMPLATES.map((tpl) => (
+                <option key={tpl} value={tpl}>{tpl}</option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => onShuffleSegmentGridSeed(seg.id)}
+              className="btn-secondary"
+              style={{
+                padding: '3px 7px',
+                fontSize: '9px',
+                fontWeight: '700',
+                gap: '3px',
+                background: 'rgba(243, 208, 107, 0.14)',
+                borderColor: 'rgba(243, 208, 107, 0.35)',
+                color: '#F3D06B'
+              }}
+              title="Shuffle layout seed for this segment"
+            >
+              <Shuffle size={9} />
+              <span>#{seg.gridSeed ?? style?.gridSeed ?? 42}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Line Text */}
       {isEditing ? (
@@ -573,7 +714,9 @@ export const CaptionListEditor = () => {
     activeProjectTitle,
     cleanupRules,
     setKeywordLibraryInitialTab,
-    setKeywordLibraryModalOpen
+    setKeywordLibraryModalOpen,
+    setSegmentGridOverride,
+    shuffleSegmentGridSeed
   } = useEditorStore(useShallow((s) => ({
     segments: s.segments,
     seekTo: s.seekTo,
@@ -602,7 +745,9 @@ export const CaptionListEditor = () => {
     activeProjectTitle: s.activeProjectTitle,
     cleanupRules: s.cleanupRules,
     setKeywordLibraryInitialTab: s.setKeywordLibraryInitialTab,
-    setKeywordLibraryModalOpen: s.setKeywordLibraryModalOpen
+    setKeywordLibraryModalOpen: s.setKeywordLibraryModalOpen,
+    setSegmentGridOverride: s.setSegmentGridOverride,
+    shuffleSegmentGridSeed: s.shuffleSegmentGridSeed
   })));
   const activeSegmentId = useEditorStore((s) => findActiveSegmentId(s.segments, s.currentTime));
 
@@ -612,6 +757,11 @@ export const CaptionListEditor = () => {
   const [searchFilter, setSearchFilter] = useState('');
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [activeEmojiPicker, setActiveEmojiPicker] = useState(null); // { segId, wordId, currentEmoji }
+  const [openGridPopoverSegId, setOpenGridPopoverSegId] = useState(null);
+
+  const handleToggleGridPopover = useCallback((segId) => {
+    setOpenGridPopoverSegId((prev) => (prev === segId ? null : segId));
+  }, []);
 
   // Virtualized scroll container state
   const scrollContainerRef = useRef(null);
@@ -1192,6 +1342,10 @@ export const CaptionListEditor = () => {
                     onToggleWordsExpanded={toggleWordsExpanded}
                     onOpenEmojiPicker={setActiveEmojiPicker}
                     onToggleWordEmphasis={toggleWordEmphasis}
+                    isGridPopoverOpen={openGridPopoverSegId === seg.id}
+                    onToggleGridPopover={handleToggleGridPopover}
+                    onSetSegmentGridOverride={setSegmentGridOverride}
+                    onShuffleSegmentGridSeed={shuffleSegmentGridSeed}
                   />
                 </VirtualCaptionRow>
               );

@@ -1,3 +1,5 @@
+import { sanitizeMotionDirection } from './motionDirectionSanitizer';
+
 /**
  * AutoCaption Project Storage Engine
  * Dual-layer offline-first persistence using IndexedDB with localStorage fallback and FastAPI backend sync.
@@ -58,7 +60,12 @@ export async function getAllProjects() {
               for (const p of backendProjects) {
                 const prev = existingMap.get(p.id);
                 const merged = (!Array.isArray(p.segments) && Array.isArray(prev?.segments))
-                  ? { ...prev, ...p, segments: prev.segments }
+                  ? {
+                      ...prev,
+                      ...p,
+                      segments: prev.segments,
+                      motionDirection: p.motionDirection !== undefined ? p.motionDirection : (prev?.motionDirection ?? null)
+                    }
                   : p;
                 store.put(merged);
               }
@@ -173,8 +180,12 @@ export async function getProjectById(id) {
 export async function saveProject(project) {
   if (!project || !project.id) return;
   const now = new Date().toISOString();
+  const normalizedMotionDirection = project.motionDirection
+    ? sanitizeMotionDirection(project.motionDirection, { allowNull: true })
+    : null;
   const fullProj = {
     ...project,
+    motionDirection: normalizedMotionDirection,
     updatedAt: now,
     createdAt: project.createdAt || now
   };
@@ -200,7 +211,8 @@ export async function saveProject(project) {
       const saved = localStorage.getItem(STORAGE_KEY_LOCAL);
       const existing = saved ? JSON.parse(saved) : [];
       const all = Array.isArray(existing) ? existing : [];
-      const { segments: _omitSegments, ...summaryProj } = fullProj;
+      const { segments: _omitSegments, motionDirection: _omitMotionDirection, ...summaryProj } = fullProj;
+      summaryProj.hasMotionDirection = Boolean(_omitMotionDirection);
       const idx = all.findIndex(p => p.id === fullProj.id);
       if (idx >= 0) {
         all[idx] = summaryProj;

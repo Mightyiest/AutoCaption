@@ -26,7 +26,8 @@ export function createCaptionScene({
   currentTime = 0,
   videoInfo = {},
   customDictionary = {},
-  customEmphasisKeywords = []
+  customEmphasisKeywords = [],
+  motionDirection = null
 }) {
   const sanitized = sanitizeStyle(style);
   const width = Math.max(1, Number(canvasSize.width || 1080));
@@ -52,6 +53,8 @@ export function createCaptionScene({
     scaledBorderRadius: (sanitized.borderRadius || 0) * scaleFactor,
     scaledBackgroundBorderWidth: (sanitized.backgroundBorderWidth || 0) * scaleFactor,
     scaledEmojiSize: (sanitized.emojiSize || 42) * scaleFactor,
+    scaledGridTileGap: (sanitized.gridTileGap ?? 24) * scaleFactor,
+    scaledGridTileRadius: (sanitized.gridTileRadius ?? 32) * scaleFactor,
     scaleFactor
   };
 
@@ -73,6 +76,7 @@ export function createCaptionScene({
     style: scaledStyle,
     rawStyle: sanitized,
     segments: Array.isArray(segments) ? segments : [],
+    motionDirection: motionDirection || null,
     customDictionary: customDictionary || {},
     customEmphasisKeywords: customEmphasisKeywords || [],
     video: {

@@ -16,6 +16,47 @@ from transcriber import chunk_word_tokens, strip_punctuation_token
 
 MIN_CLIP_DURATION = 0.2
 
+_VALID_GRID_MODES = {"auto", "grid", "standard", "custom", "off"}
+_VALID_GRID_TEMPLATES = {"bento_editorial", "kinetic_collage", "brutalist_hud", "fullframe_takeover"}
+
+
+def _sanitize_segment_grid_fields(seg: Dict[str, Any], word_count: int) -> None:
+    """Validates and clamps optional per-segment Dynamic Grid override fields in place."""
+    if "gridMode" in seg:
+        gm = str(seg.get("gridMode") or "").strip().lower()
+        if gm in _VALID_GRID_MODES:
+            seg["gridMode"] = gm
+        else:
+            seg.pop("gridMode", None)
+
+    if "gridTemplate" in seg:
+        gt = str(seg.get("gridTemplate") or "").strip().lower()
+        if gt in _VALID_GRID_TEMPLATES:
+            seg["gridTemplate"] = gt
+        else:
+            seg.pop("gridTemplate", None)
+
+    if "gridSeed" in seg:
+        raw_seed = seg.get("gridSeed")
+        if raw_seed is None or raw_seed == "":
+            seg.pop("gridSeed", None)
+        else:
+            try:
+                seg["gridSeed"] = max(1, min(99999, int(round(float(raw_seed)))))
+            except (TypeError, ValueError):
+                seg.pop("gridSeed", None)
+
+    if "gridHeroWordIndex" in seg:
+        raw_idx = seg.get("gridHeroWordIndex")
+        if raw_idx is None or raw_idx == "" or word_count <= 0:
+            seg.pop("gridHeroWordIndex", None)
+        else:
+            try:
+                idx = int(float(raw_idx))
+                seg["gridHeroWordIndex"] = max(0, min(word_count - 1, idx))
+            except (TypeError, ValueError):
+                seg.pop("gridHeroWordIndex", None)
+
 # ---------------------------------------------------------------------------
 # Emoji & Emphasis Dictionaries (1:1 mirror of emojiEngine.js / emphasisEngine.js)
 # ---------------------------------------------------------------------------
@@ -179,6 +220,7 @@ def normalize_segments(segments: Optional[List[Dict[str, Any]]]) -> List[Dict[st
             first_emoji = next((w.get("emoji") for w in norm_words if w.get("emoji")), None)
             if first_emoji:
                 seg_copy["emoji"] = first_emoji
+        _sanitize_segment_grid_fields(seg_copy, len(norm_words))
         out.append(seg_copy)
     return out
 
@@ -216,6 +258,26 @@ def _rebuild_segment_from_words(seg: Dict[str, Any], words: List[Dict[str, Any]]
         updated["emoji"] = seg.get("emoji")
     for stale_key in ("measured_lines", "measured_line_offsets", "measured_word_boxes"):
         updated.pop(stale_key, None)
+    if "gridHeroWordIndex" in updated:
+        old_words = seg.get("words") or []
+        raw_idx = updated.get("gridHeroWordIndex")
+        remapped = None
+        try:
+            old_idx = int(float(raw_idx))
+            if 0 <= old_idx < len(old_words):
+                old_hero = old_words[old_idx]
+                hero_id = old_hero.get("id") if isinstance(old_hero, dict) else None
+                if hero_id:
+                    remapped = next((i for i, w in enumerate(clean) if w.get("id") == hero_id), None)
+        except (TypeError, ValueError):
+            remapped = None
+        if remapped is not None:
+            updated["gridHeroWordIndex"] = remapped
+        elif isinstance(raw_idx, (int, float)):
+            updated["gridHeroWordIndex"] = max(0, min(len(clean) - 1, int(raw_idx)))
+        else:
+            updated.pop("gridHeroWordIndex", None)
+    _sanitize_segment_grid_fields(updated, len(clean))
     return updated
 
 
@@ -518,6 +580,7 @@ def edit_segment_text(
         seg["text"] = " ".join(tokens)
         seg["start"] = round_ms(new_words[0]["start"])
         seg["end"] = round_ms(new_words[-1]["end"])
+        _sanitize_segment_grid_fields(seg, len(new_words))
     else:
         # Only shift/rescale timestamps if start/end changed
         old_start = float(seg["start"])
@@ -575,23 +638,122 @@ def strip_punctuation_from_segments(segments: List[Dict[str, Any]]) -> List[Dict
     return out
 
 
+def _has_grid_overrides(seg: Dict[str, Any]) -> bool:
+    return any(
+        seg.get(k) is not None
+        for k in ("gridMode", "gridTemplate", "gridSeed", "gridHeroWordIndex")
+    )
+
+
+def preserve_segment_overrides(
+    new_segments: List[Dict[str, Any]],
+    old_segments: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Preserves gridMode, gridTemplate, gridSeed, and remapped gridHeroWordIndex across rechunking."""
+    if not isinstance(new_segments, list):
+        return []
+    if not isinstance(old_segments, list) or not old_segments:
+        return new_segments
+
+    preserved: List[Dict[str, Any]] = []
+    for new_seg in new_segments:
+        if not isinstance(new_seg, dict):
+            preserved.append(new_seg)
+            continue
+        new_words = new_seg.get("words") if isinstance(new_seg.get("words"), list) else []
+        new_ids = {w.get("id") for w in new_words if isinstance(w, dict) and w.get("id")}
+        new_start = float(new_seg.get("start") or 0.0)
+        new_end = max(new_start, float(new_seg.get("end") or new_start))
+
+        best_old: Optional[Dict[str, Any]] = None
+        best_id_overlap = 0
+        best_time_overlap = 0.0
+
+        for old_seg in old_segments:
+            if not isinstance(old_seg, dict):
+                continue
+            old_words = old_seg.get("words") if isinstance(old_seg.get("words"), list) else []
+            id_overlap = sum(
+                1 for ow in old_words if isinstance(ow, dict) and ow.get("id") and ow.get("id") in new_ids
+            ) if new_ids else 0
+            old_start = float(old_seg.get("start") or 0.0)
+            old_end = max(old_start, float(old_seg.get("end") or old_start))
+            time_overlap = max(0.0, min(new_end, old_end) - max(new_start, old_start))
+
+            if id_overlap > 0:
+                if id_overlap > best_id_overlap or (
+                    id_overlap == best_id_overlap and time_overlap > best_time_overlap
+                ):
+                    best_old = old_seg
+                    best_id_overlap = id_overlap
+                    best_time_overlap = time_overlap
+            elif best_id_overlap == 0 and time_overlap > max(0.01, best_time_overlap):
+                best_old = old_seg
+                best_time_overlap = time_overlap
+
+        next_seg = dict(new_seg)
+        if best_old and _has_grid_overrides(best_old):
+            for key in ("gridMode", "gridTemplate", "gridSeed"):
+                if best_old.get(key) is not None:
+                    next_seg[key] = best_old[key]
+
+            raw_hero = best_old.get("gridHeroWordIndex")
+            old_words = best_old.get("words") if isinstance(best_old.get("words"), list) else []
+            if raw_hero is not None and old_words and new_words:
+                try:
+                    old_idx = int(float(raw_hero))
+                except (TypeError, ValueError):
+                    old_idx = -1
+                if 0 <= old_idx < len(old_words):
+                    old_hero = old_words[old_idx]
+                    remapped_idx = -1
+                    hero_id = old_hero.get("id") if isinstance(old_hero, dict) else None
+                    if hero_id:
+                        remapped_idx = next(
+                            (i for i, w in enumerate(new_words) if isinstance(w, dict) and w.get("id") == hero_id),
+                            -1,
+                        )
+                    if remapped_idx == -1 and isinstance(old_hero, dict):
+                        hero_txt = str(old_hero.get("word") or "").strip().lower()
+                        hero_start = float(old_hero.get("start") or 0.0)
+                        remapped_idx = next(
+                            (
+                                i
+                                for i, w in enumerate(new_words)
+                                if isinstance(w, dict)
+                                and str(w.get("word") or "").strip().lower() == hero_txt
+                                and abs(float(w.get("start") or 0.0) - hero_start) <= 0.05
+                            ),
+                            -1,
+                        )
+                    if 0 <= remapped_idx < len(new_words):
+                        next_seg["gridHeroWordIndex"] = remapped_idx
+
+        _sanitize_segment_grid_fields(next_seg, len(new_words))
+        preserved.append(next_seg)
+    return preserved
+
+
 def rechunk_segments(
     segments: List[Dict[str, Any]],
     max_words: int = 3,
     max_gap: float = 0.35,
     remove_punctuation: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Re-groups all existing words into fresh segments with `max_words` words per caption line."""
-    words = flatten_words(segments)
+    """Re-groups all existing words into fresh segments with `max_words` (1..8) while preserving grid overrides."""
+    orig_norm = normalize_segments(segments)
+    words = flatten_words(orig_norm)
     if not words:
         return []
+    safe_max = max(1, min(8, int(max_words or 3)))
     rechunked = chunk_word_tokens(
         words,
-        max_words=max(1, int(max_words or 3)),
+        max_words=safe_max,
         max_gap=float(max_gap if max_gap is not None else 0.35),
         remove_punctuation=bool(remove_punctuation),
     )
-    return normalize_segments(rechunked)
+    preserved = preserve_segment_overrides(rechunked, orig_norm)
+    return normalize_segments(preserved)
 
 
 # ---------------------------------------------------------------------------

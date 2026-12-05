@@ -15,7 +15,7 @@ echo ===================================================
 echo     AutoCaption Studio - Setup ^& Requirements
 echo ===================================================
 echo.
-echo [1/5] Checking System Prerequisites...
+echo [1/6] Checking System Prerequisites...
 
 
 :: 1. Check Python
@@ -55,7 +55,7 @@ if not exist "%~dp0backend\storage\debug" mkdir "%~dp0backend\storage\debug"
 
 :: 3. Install Python Dependencies
 echo ===================================================
-echo [2/5] Installing Python Dependencies (Backend)...
+echo [2/6] Installing Python Dependencies (Backend)...
 echo ===================================================
 if not exist "%~dp0backend\venv\Scripts\python.exe" (
     echo Creating Python virtual environment at backend\venv...
@@ -80,7 +80,7 @@ echo.
 
 :: 4. Install Node / NPM Dependencies
 echo ===================================================
-echo [3/5] Installing NPM Dependencies (Frontend)...
+echo [3/6] Installing NPM Dependencies (Frontend)...
 echo ===================================================
 cd /d "%~dp0frontend"
 call npm install
@@ -97,9 +97,24 @@ echo.
 echo [OK] Frontend packages installed successfully!
 echo.
 
-:: 5. Download Custom Fonts for Subtitles & UI
+:: 5. Install Backend Node / HyperFrames v6 Dependencies
 echo ===================================================
-echo [4/5] Downloading Fonts for Video Subtitle Burn-in...
+echo [4/6] Installing HyperFrames Motion Engine (Backend)...
+echo ===================================================
+cd /d "%~dp0backend"
+call npm install
+if %ERRORLEVEL% NEQ 0 (
+    echo.
+    echo [WARNING] Backend HyperFrames npm install failed. Check Node.js 20+ and retry.
+) else (
+    echo [OK] HyperFrames engine packages installed successfully!
+)
+cd /d "%~dp0"
+echo.
+
+:: 6. Download Custom Fonts for Subtitles & UI
+echo ===================================================
+echo [5/6] Downloading Fonts for Video Subtitle Burn-in...
 echo ===================================================
 python "%~dp0backend\download_fonts.py"
 if %ERRORLEVEL% NEQ 0 (
@@ -111,7 +126,7 @@ echo.
 
 :: 6. Pre-cache Whisper AI Models
 echo ===================================================
-echo [5/5] Pre-downloading Whisper AI Models...
+echo [6/6] Pre-downloading Whisper AI Models...
 echo ===================================================
 python "%~dp0backend\download_models.py"
 if %ERRORLEVEL% NEQ 0 (
@@ -127,5 +142,8 @@ echo ===================================================
 echo.
 echo You can now launch AutoCaption Studio anytime by running:
 echo   run_dev.bat
+echo.
+echo Optional: Install AutoCaption + HyperFrames AI Agent Skills globally:
+echo   install_skills.bat
 echo.
 pause

@@ -6,8 +6,8 @@ inside a headless Chromium (`chrome.exe` / `msedge.exe` `--headless=new`) pointe
 HTTP server serving `frontend/dist/headless-render.html`, built-in fonts, and Adobe CC / Windows PC fonts,
 then composites the resulting VP9+Alpha WebM over the source video via FFmpeg (`render_hybrid_overlay_video`).
 
-Also provides a unified `render_video_headless()` entry supporting `hybrid` (default), `ass`, and `dom`
-engines plus optional Real-ESRGAN AI Super-Resolution.
+Also provides a unified `render_video_headless()` entry supporting `auto`, `hyperframes`, `generative`,
+`hybrid` (default), `ass`, and `dom` engines plus optional Real-ESRGAN AI Super-Resolution.
 """
 
 from __future__ import annotations
@@ -28,6 +28,9 @@ from typing import Any, Callable, Dict, List, Optional
 
 from dom_renderer import _kill_proc_tree, get_browser_executable, render_captioned_video_dom
 from font_library import get_font_catalog, get_font_face_file, resolve_and_stage_font_for_render
+from generative_renderer import render_generative_video
+from hyperframes_renderer import render_hyperframes_video
+from motion_director_store import sanitize_motion_direction
 from presets_store import sanitize_style
 from project_store import probe_media_full
 from renderer import (
@@ -37,6 +40,7 @@ from renderer import (
     render_hybrid_overlay_video,
     render_trimmed_clean_video,
 )
+from sfx_synthesizer import generate_sfx_wav
 from transcriber import log_msg
 from upscaler import is_upscaler_installed, upscale_video
 
@@ -353,6 +357,7 @@ def generate_transparent_caption_webm_headless(
     auto_build_dist: bool = True,
     timeout_seconds: Optional[float] = None,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    motion_direction: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Runs AutoCaption's exact browser Canvas 2D + Mediabunny VP9-alpha caption renderer
@@ -366,6 +371,12 @@ def generate_transparent_caption_webm_headless(
     safe_fps = max(1.0, float(fps or 30.0))
     safe_dur = max(0.1, float(duration or 1.0))
 
+    clean_motion = (
+        sanitize_motion_direction(motion_direction, {"duration": safe_dur})
+        if isinstance(motion_direction, dict)
+        else None
+    )
+
     job_payload = {
         "width": even_w,
         "height": even_h,
@@ -373,6 +384,7 @@ def generate_transparent_caption_webm_headless(
         "duration": safe_dur,
         "segments": segments or [],
         "style": sanitize_style(style or {}),
+        "motionDirection": clean_motion,
         "customDictionary": custom_dictionary or {},
         "customEmphasisKeywords": custom_emphasis_keywords or [],
         "isAudioOnly": bool(is_audio_only),
@@ -516,18 +528,47 @@ def render_video_headless(
     upscale_scale: int = 2,
     upscale_model: str = "realesr-animevideov3",
     auto_build_dist: bool = True,
+    motion_direction: Optional[Dict[str, Any]] = None,
+    generative_scene: Optional[Dict[str, Any]] = None,
+    hyperframes_scene: Optional[Dict[str, Any]] = None,
+    project_id: Optional[str] = None,
+    draft: bool = False,
+    output_format: str = "mp4",
 ) -> Dict[str, Any]:
     """
     Unified headless render entry point for AutoCaption MCP & batch automation.
     Supports:
+      - `engine="auto"`: routes to `"hyperframes"` when `hyperframes_scene.enabled` is true,
+        else `"generative"` when `generative_scene.enabled` is true, else `"hybrid"`
+        (automatically falls back cleanly on error)
+      - `engine="hyperframes"`: v6 HyperFrames CLI composition renderer (`hyperframes/index.html`)
+      - `engine="generative"`: v5 CDP Chromium PNG-pipe generative scene renderer
       - `engine="hybrid"` (default): 100% browser preview parity (Canvas 2D VP9 alpha + FFmpeg NVENC/x264)
       - `engine="ass"`: fast draft libass burn-in (with headless pill fallback & custom font staging)
       - `engine="dom"`: Chromium PNG frame-capture DOM burn-in
     """
     t0 = time.time()
-    norm_engine = str(engine or "hybrid").strip().lower()
-    if norm_engine not in ("hybrid", "ass", "dom"):
-        raise ValueError(f"Unsupported render engine '{engine}'. Choose from: 'hybrid', 'ass', 'dom'.")
+    requested_engine = str(engine or "hybrid").strip().lower()
+    if requested_engine not in ("auto", "hyperframes", "generative", "hybrid", "ass", "dom"):
+        raise ValueError(
+            f"Unsupported render engine '{engine}'. "
+            "Choose from: 'auto', 'hyperframes', 'generative', 'hybrid', 'ass', 'dom'."
+        )
+
+    hf_enabled = bool(isinstance(hyperframes_scene, dict) and hyperframes_scene.get("enabled"))
+    gs_enabled = bool(isinstance(generative_scene, dict) and generative_scene.get("enabled"))
+    if requested_engine == "auto":
+        if hf_enabled and project_id:
+            norm_engine = "hyperframes"
+        elif gs_enabled and project_id:
+            norm_engine = "generative"
+        else:
+            norm_engine = "hybrid"
+    else:
+        norm_engine = requested_engine
+
+    if norm_engine in ("hyperframes", "generative") and not project_id:
+        raise ValueError(f"`project_id` is required when `engine='{norm_engine}'`.")
 
     info = probe_media_full(source_video_path)
     probed_dur = float(info["duration"] or 0.0)
@@ -541,6 +582,23 @@ def render_video_headless(
 
     effective_fps = float(target_fps) if (target_fps and float(target_fps) > 0) else float(info["fps"] or 30.0)
     sanitized = sanitize_style(style or {})
+    layout_mode = str(sanitized.get("layoutMode") or (style or {}).get("layoutMode") or "standard").strip().lower()
+    has_grid_seg = any(
+        isinstance(s, dict) and str(s.get("gridMode") or "").strip().lower() in ("grid", "custom")
+        for s in (segments or [])
+    )
+    if norm_engine in ("ass", "dom") and (layout_mode in ("dynamic_grid", "ai_director") or has_grid_seg):
+        log_msg(
+            "HYBRID-HEADLESS",
+            f"Auto-coercing engine '{norm_engine}' -> 'hybrid' because layoutMode='{layout_mode}' requires Canvas 2D rendering.",
+        )
+        norm_engine = "hybrid"
+
+    clean_motion = (
+        sanitize_motion_direction(motion_direction, {"duration": effective_dur})
+        if isinstance(motion_direction, dict)
+        else None
+    )
 
     # Normalize Web UI percentage brightness/contrast (e.g. 100 -> 1.0) defensively
     def _norm_mult(val: Any) -> float:
@@ -617,6 +675,70 @@ def render_video_headless(
             upscaled_used = True
 
         overlay_stats: Optional[Dict[str, Any]] = None
+        sfx_wav_path: Optional[str] = None
+        fallback_from: Optional[str] = None
+        fallback_error: Optional[str] = None
+        hf_result: Optional[Dict[str, Any]] = None
+        gen_result: Optional[Dict[str, Any]] = None
+
+        if norm_engine == "hyperframes":
+            try:
+                hf_result = render_hyperframes_video(
+                    source_video_path=active_source,
+                    output_video_path=output_video_path,
+                    project_id=project_id,
+                    video_width=out_w,
+                    video_height=out_h,
+                    target_fps=target_fps,
+                    draft=bool(draft),
+                    output_format=str(output_format or "mp4").strip().lower(),
+                    hyperframes_scene=hyperframes_scene,
+                )
+            except Exception as hf_exc:
+                if requested_engine != "auto":
+                    raise
+                log_msg("WARN", f"HyperFrames render failed under engine='auto'; falling back: {hf_exc}")
+                fallback_from = "hyperframes"
+                fallback_error = str(hf_exc)
+                norm_engine = "generative" if gs_enabled else "hybrid"
+                if os.path.exists(output_video_path):
+                    try:
+                        os.remove(output_video_path)
+                    except OSError:
+                        pass
+
+        if norm_engine == "generative":
+            try:
+                gen_result = render_generative_video(
+                    source_video_path=active_source,
+                    output_video_path=output_video_path,
+                    project_id=project_id,
+                    video_width=out_w,
+                    video_height=out_h,
+                    target_fps=target_fps,
+                    encoder_mode=encoder_mode,
+                    video_quality=video_quality,
+                    brightness=eff_brightness,
+                    contrast=eff_contrast,
+                    video_clips=active_clips,
+                    generative_scene=generative_scene,
+                    draft=bool(draft),
+                )
+            except Exception as gen_exc:
+                if requested_engine != "auto":
+                    raise
+                log_msg("WARN", f"Generative render failed under engine='auto'; falling back to hybrid: {gen_exc}")
+                if not fallback_from:
+                    fallback_from = "generative"
+                    fallback_error = str(gen_exc)
+                else:
+                    fallback_error = f"{fallback_error}; generative fallback failed: {gen_exc}"
+                norm_engine = "hybrid"
+                if os.path.exists(output_video_path):
+                    try:
+                        os.remove(output_video_path)
+                    except OSError:
+                        pass
 
         if norm_engine == "hybrid":
             overlay_webm = os.path.join(temp_work_dir, f"overlay_{uuid.uuid4().hex[:8]}.webm")
@@ -632,7 +754,12 @@ def render_video_headless(
                 custom_emphasis_keywords=custom_emph,
                 is_audio_only=bool(info["is_audio_only"]),
                 auto_build_dist=auto_build_dist,
+                motion_direction=clean_motion,
             )
+            if clean_motion and (clean_motion.get("audio") or {}).get("cutSfxEnabled"):
+                sfx_candidate = os.path.join(temp_work_dir, f"director_sfx_{uuid.uuid4().hex[:8]}.wav")
+                sfx_wav_path = generate_sfx_wav(clean_motion, effective_dur, sfx_candidate)
+
             render_hybrid_overlay_video(
                 source_video_path=active_source,
                 overlay_webm_path=overlay_webm,
@@ -646,6 +773,7 @@ def render_video_headless(
                 contrast=eff_contrast,
                 target_fps=target_fps,
                 video_clips=active_clips,
+                sfx_wav_path=sfx_wav_path,
             )
         elif norm_engine == "ass":
             try:
@@ -671,7 +799,7 @@ def render_video_headless(
                 video_quality=video_quality,
                 video_clips=active_clips,
             )
-        else:  # dom
+        elif norm_engine == "dom":
             render_captioned_video_dom(
                 source_video_path=active_source,
                 output_video_path=output_video_path,
@@ -690,9 +818,17 @@ def render_video_headless(
 
         out_info = probe_media_full(output_video_path)
         elapsed_total = round(time.time() - t0, 2)
-        return {
+        engine_result = hf_result or gen_result
+        actual_output_format = (
+            str((hf_result or {}).get("output_format") or output_format or "mp4").strip().lower()
+            if norm_engine == "hyperframes"
+            else "mp4"
+        )
+        result_payload: Dict[str, Any] = {
             "status": "completed",
             "engine": norm_engine,
+            "draft": bool(draft),
+            "output_format": actual_output_format,
             "output_path": os.path.abspath(output_video_path),
             "width": out_info["width"],
             "height": out_info["height"],
@@ -700,10 +836,19 @@ def render_video_headless(
             "duration": out_info["duration"],
             "file_size_bytes": out_info["file_size_bytes"],
             "has_audio": out_info["has_audio"],
+            "sfx_applied": bool(engine_result.get("sfx_applied")) if isinstance(engine_result, dict) else bool(sfx_wav_path),
             "ai_upscale_applied": upscaled_used,
             "elapsed_seconds": elapsed_total,
             **({"overlay": overlay_stats} if overlay_stats else {}),
         }
+        if isinstance(hf_result, dict):
+            for k in ("quality", "workers", "hyperframes_version", "workspace_dir", "composition_id"):
+                if k in hf_result:
+                    result_payload[k] = hf_result[k]
+        if fallback_from:
+            result_payload["fallback_from"] = fallback_from
+            result_payload["fallback_error"] = fallback_error
+        return result_payload
     finally:
         try:
             shutil.rmtree(temp_work_dir, ignore_errors=True)

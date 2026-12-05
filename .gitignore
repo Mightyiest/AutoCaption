@@ -62,7 +62,10 @@ opencut_autocaption_ai_and_effects_report.md
 .agent/
 .gemini/
 
-# User Projects & External Binaries
+# User Projects, Local Secrets & External Binaries
+data/
+backend/node_modules/
+backend/storage/ai_settings.json
 backend/storage/projects/*
 !backend/storage/projects/.gitkeep
 backend/storage/vocals/*
@@ -72,3 +75,5 @@ backend/storage/cleanup_rules.json
 backend/storage/fonts/staged_cc_*
 backend/storage/fonts/staged_pc_*
 backend/tools/
+frontier_models_comparison.html
+skills/**/__pycache__/

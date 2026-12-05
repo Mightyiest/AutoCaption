@@ -1,9 +1,32 @@
-import { buildCanvasFontString, ensureFontLoaded, isFontFamilyReady } from './fontLoader';
+import {
+  buildCanvasFontString,
+  ensureFontLoaded,
+  ensureFontPackLoaded,
+  ensureMotionDirectionFontsLoaded,
+  isFontFamilyReady
+} from './fontLoader';
 import { createCaptionScene } from './captionScene';
 import { detectEmojiForWord } from './emojiEngine';
 import { isPowerKeyword } from './emphasisEngine';
 import { loadAppleEmojiImage } from './appleEmojiHelper';
 import { isSortedSegments } from './animator';
+import { drawDynamicGridFrame } from './dynamicGridRenderer';
+import { drawAiDirectorFrame } from './aiDirectorRenderer';
+
+export function shouldUseDynamicGrid(style, segment) {
+  const segMode = String(segment?.gridMode || 'auto').toLowerCase();
+  if (segMode === 'off' || segMode === 'standard') return false;
+  if (segMode === 'grid' || segMode === 'custom') return true;
+  return style?.layoutMode === 'dynamic_grid';
+}
+
+function hasActiveDirectorBeats(scene) {
+  return (
+    scene?.style?.layoutMode === 'ai_director' &&
+    Array.isArray(scene?.motionDirection?.beats) &&
+    scene.motionDirection.beats.length > 0
+  );
+}
 
 // Memoized per-segment layout cache keyed by style/canvas dimensions
 const layoutCache = new WeakMap();
@@ -503,6 +526,16 @@ function resolveWordAnimation({
  * @param {number} params.currentTime - Playback timestamp
  */
 export function drawCaptionFrame({ ctx, scene, layout, currentTime, isPlaying = false }) {
+  if (hasActiveDirectorBeats(scene)) {
+    drawAiDirectorFrame({ ctx, scene, segment: layout?.segment || null, currentTime });
+    return;
+  }
+
+  if (layout?.segment && shouldUseDynamicGrid(scene?.style, layout.segment)) {
+    drawDynamicGridFrame({ ctx, scene, segment: layout.segment, currentTime });
+    return;
+  }
+
   if (!layout || !layout.lines || layout.lines.length === 0) return;
 
   const style = scene.style;
@@ -861,9 +894,25 @@ export function renderPreviewOverlay({ canvas, scene, currentTime, isPlaying = f
     ensureFontLoaded(scene.style.fontFamily, scene.style.fontWeight, scene.style.fontStyle).catch(() => {});
   }
 
-  // Find active segment
+  // Find active segment (optional for ai_director standalone beats)
   const activeSegment = findActiveSegment(scene.segments, currentTime);
+
+  if (hasActiveDirectorBeats(scene)) {
+    ensureMotionDirectionFontsLoaded(scene.motionDirection).catch(() => {});
+    if (scene.motionDirection.beats.some((b) => b?.mode === 'dynamic_grid')) {
+      ensureFontPackLoaded(scene.style).catch(() => {});
+    }
+    drawAiDirectorFrame({ ctx, scene, segment: activeSegment, currentTime });
+    return;
+  }
+
   if (!activeSegment) return;
+
+  if (shouldUseDynamicGrid(scene.style, activeSegment)) {
+    ensureFontPackLoaded(scene.style).catch(() => {});
+    drawDynamicGridFrame({ ctx, scene, segment: activeSegment, currentTime });
+    return;
+  }
 
   // Measure and draw
   const layout = measureCaptionLayout({ scene, segment: activeSegment, ctx });
@@ -940,11 +989,22 @@ export async function renderCompositeFrame({ canvas, videoFrame, scene, currentT
 
   // 2. Draw styled caption overlay
   const activeSegment = findActiveSegment(scene.segments, currentTime);
-  if (activeSegment) {
-    await ensureFontLoaded(scene.style.fontFamily, scene.style.fontWeight, scene.style.fontStyle);
-    const layout = measureCaptionLayout({ scene, segment: activeSegment, ctx });
-    if (layout) {
-      drawCaptionFrame({ ctx, scene, layout, currentTime, isPlaying: true });
+  if (hasActiveDirectorBeats(scene)) {
+    await ensureMotionDirectionFontsLoaded(scene.motionDirection).catch(() => {});
+    if (scene.motionDirection.beats.some((b) => b?.mode === 'dynamic_grid')) {
+      await ensureFontPackLoaded(scene.style).catch(() => {});
+    }
+    drawAiDirectorFrame({ ctx, scene, segment: activeSegment, currentTime });
+  } else if (activeSegment) {
+    if (shouldUseDynamicGrid(scene.style, activeSegment)) {
+      await ensureFontPackLoaded(scene.style).catch(() => {});
+      drawDynamicGridFrame({ ctx, scene, segment: activeSegment, currentTime });
+    } else {
+      await ensureFontLoaded(scene.style.fontFamily, scene.style.fontWeight, scene.style.fontStyle);
+      const layout = measureCaptionLayout({ scene, segment: activeSegment, ctx });
+      if (layout) {
+        drawCaptionFrame({ ctx, scene, layout, currentTime, isPlaying: true });
+      }
     }
   }
 }

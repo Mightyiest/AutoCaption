@@ -46,6 +46,7 @@ export const ExportModal = () => {
     videoClips,
     segments,
     style,
+    motionDirection,
     backendAvailable,
     aspectRatio,
     linkedSourcePath,
@@ -76,6 +77,7 @@ export const ExportModal = () => {
     videoClips: state.videoClips,
     segments: state.segments,
     style: state.style,
+    motionDirection: state.motionDirection,
     backendAvailable: state.backendAvailable,
     aspectRatio: state.aspectRatio,
     linkedSourcePath: state.linkedSourcePath,
@@ -185,6 +187,11 @@ export const ExportModal = () => {
   const [quality, setQuality] = useState('high'); // 'high' | 'very_high' | 'medium'
   const [targetFps, setTargetFps] = useState('source'); // 'source' | '30' | '60'
   const [encoderMode] = useState('gpu_nvenc'); // 'gpu_nvenc' | 'cpu'
+  const requiresCanvasEngine = Boolean(
+    style?.layoutMode === 'dynamic_grid' ||
+    style?.layoutMode === 'ai_director' ||
+    (segments || []).some((seg) => seg?.gridMode === 'grid' || seg?.gridMode === 'custom')
+  );
   const [renderEngine, setRenderEngine] = useState('hybrid'); // 'hybrid' (100% Colors & Fluidity + 100% Preview Text) | 'backend' | 'client_canvas'
 
   const [isExporting, setIsExporting] = useState(false);
@@ -294,6 +301,12 @@ export const ExportModal = () => {
       setResolution(originalTier ? originalTier.id : `${nativeW}x${nativeH}`);
     }
   }, [isExportModalOpen, activeProjectId, activeProjectTitle, videoFilename, isAlreadyUpscaled, nativeW, nativeH, aspectRatio]);
+
+  useEffect(() => {
+    if (isExportModalOpen && requiresCanvasEngine && renderEngine === 'backend') {
+      setRenderEngine(backendAvailable ? 'hybrid' : 'client_canvas');
+    }
+  }, [isExportModalOpen, requiresCanvasEngine, renderEngine, backendAvailable]);
 
   const handleCancelExport = async () => {
     overlayCancelledRef.current = true;
@@ -582,8 +595,11 @@ export const ExportModal = () => {
 
       const targetDuration = (upscaledData && upscaledData.duration) ? upscaledData.duration : (duration || 10);
       const phase2Clips = (aiUpscale && upscaledData) ? null : serializedClips;
+      const effectiveRenderEngine = (requiresCanvasEngine && renderEngine === 'backend')
+        ? (backendAvailable ? 'hybrid' : 'client_canvas')
+        : renderEngine;
 
-      if (renderEngine === 'hybrid' && backendAvailable && effectiveFilename) {
+      if (effectiveRenderEngine === 'hybrid' && backendAvailable && effectiveFilename) {
         // Hybrid Studio Overlay Pipeline (100% Original Video Color + 100% Previewer Caption Animation & Emojis)
         overlayCancelledRef.current = false;
         setExportStats({
@@ -604,6 +620,7 @@ export const ExportModal = () => {
           duration: targetDuration,
           segments,
           style: sanitizeStyle(style),
+          motionDirection,
           customDictionary: resolvedCustomDict,
           customEmphasisKeywords: resolvedCustomKeywords,
           isAudioOnly,
@@ -651,6 +668,9 @@ export const ExportModal = () => {
         formData.append('brightness', String((videoBrightness || 100) / 100));
         formData.append('contrast', String((videoContrast || 100) / 100));
         formData.append('video_duration', String(targetDuration));
+        if (motionDirection) {
+          formData.append('motion_direction', JSON.stringify(motionDirection));
+        }
         if (phase2Clips) {
           formData.append('video_clips', JSON.stringify(phase2Clips));
         }
@@ -748,7 +768,7 @@ export const ExportModal = () => {
             timestamp: Date.now()
           });
         }
-      } else if (renderEngine === 'backend' && backendAvailable && effectiveFilename) {
+      } else if (effectiveRenderEngine === 'backend' && !requiresCanvasEngine && backendAvailable && effectiveFilename) {
         // High-Fidelity Backend FFmpeg / ASS Rendering (Server Hardware NVENC)
         const measured = await measureAllSegmentsLayout(segments, sanitizeStyle(style), w, h);
         const renderPayload = {
@@ -885,6 +905,7 @@ export const ExportModal = () => {
           videoClips: phase2Clips ? videoClips : null,
           segments,
           style: sanitizeStyle(style),
+          motionDirection,
           brightness: videoBrightness || 100,
           contrast: videoContrast || 100,
           customDictionary: resolvedCustomDict,
@@ -1370,11 +1391,13 @@ export const ExportModal = () => {
 
               <button
                 type="button"
-                onClick={() => !isExporting && setRenderEngine('backend')}
+                disabled={isExporting || requiresCanvasEngine}
+                onClick={() => !isExporting && !requiresCanvasEngine && setRenderEngine('backend')}
                 style={{
                   padding: '10px 10px',
                   borderRadius: 'var(--radius-md)',
-                  cursor: isExporting ? 'not-allowed' : 'pointer',
+                  cursor: (isExporting || requiresCanvasEngine) ? 'not-allowed' : 'pointer',
+                  opacity: requiresCanvasEngine ? 0.42 : 1,
                   border: renderEngine === 'backend' ? '1.5px solid var(--accent-primary)' : '1px solid var(--border-subtle)',
                   background: renderEngine === 'backend' ? 'var(--accent-blue-subtle)' : 'var(--bg-surface)',
                   display: 'flex',
@@ -1383,6 +1406,7 @@ export const ExportModal = () => {
                   textAlign: 'left',
                   transition: 'all 0.15s ease'
                 }}
+                title={requiresCanvasEngine ? 'ASS cannot render Dynamic Grid, AI Director, or per-segment grid overrides' : 'Direct FFmpeg ASS subtitle burn-in'}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
@@ -1399,11 +1423,11 @@ export const ExportModal = () => {
                     padding: '1px 5px',
                     borderRadius: '4px'
                   }}>
-                    FFmpeg Native
+                    {requiresCanvasEngine ? 'Disabled' : 'FFmpeg Native'}
                   </span>
                 </div>
                 <span style={{ fontSize: '9px', color: renderEngine === 'backend' ? 'var(--text-secondary)' : 'var(--text-tertiary)', lineHeight: '1.3' }}>
-                  Direct ASS subtitle burn-in script.
+                  {requiresCanvasEngine ? 'Unavailable for Dynamic Grid / AI Director.' : 'Direct ASS subtitle burn-in script.'}
                 </span>
               </button>
 
@@ -1446,6 +1470,19 @@ export const ExportModal = () => {
                 </span>
               </button>
             </div>
+            {requiresCanvasEngine && (
+              <div style={{
+                padding: '7px 10px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'rgba(243, 208, 107, 0.1)',
+                border: '1px solid rgba(243, 208, 107, 0.35)',
+                fontSize: '10px',
+                color: '#F3D06B',
+                lineHeight: '1.35'
+              }}>
+                Dynamic Grid / AI Motion Director / per-segment grid overrides active — ASS subtitle burn-in is disabled and automatically routed to <strong>Hybrid Studio</strong> (with Cut SFX mix) or <strong>Canvas DOM</strong>.
+              </div>
+            )}
           </div>
 
           {/* Quality & Native Framerate Display */}

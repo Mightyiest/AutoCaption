@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+import argparse
 import tempfile
 import subprocess
 import ctypes
@@ -192,8 +193,105 @@ def pick_file() -> dict:
 
     return {"cancelled": True}
 
+
+def pick_folder_tkinter(initial_dir: str = "") -> tuple:
+    """Native folder picker via Tkinter askdirectory."""
+    import tkinter as tk
+    from tkinter import filedialog
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.attributes('-topmost', True)
+    except Exception:
+        pass
+    root.update()
+    init_arg = initial_dir if initial_dir and os.path.isdir(initial_dir) else None
+    folder_path = filedialog.askdirectory(
+        parent=root,
+        title="Select Batch Export Output Folder",
+        initialdir=init_arg,
+        mustexist=False,
+    )
+    try:
+        root.destroy()
+    except Exception:
+        pass
+    if not folder_path:
+        return (True, "")
+    return (False, os.path.normpath(folder_path))
+
+
+def pick_folder_powershell(initial_dir: str = "") -> tuple:
+    """Fallback folder picker via PowerShell FolderBrowserDialog."""
+    safe_init = initial_dir.replace("'", "''") if initial_dir and os.path.isdir(initial_dir) else ""
+    init_line = f"$d.SelectedPath = '{safe_init}'" if safe_init else ""
+    ps_code = f"""
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.FolderBrowserDialog
+$d.Description = "Select Batch Export Output Folder"
+$d.ShowNewFolderButton = $true
+{init_line}
+$res = $d.ShowDialog()
+if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) {{
+    [Console]::WriteLine($d.SelectedPath)
+}} else {{
+    [Console]::WriteLine("__CANCELLED__")
+}}
+"""
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8") as tmp:
+            tmp.write(ps_code)
+            tmp_path = tmp.name
+
+        run_res = subprocess.run(
+            ["powershell", "-STA", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", tmp_path],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        selected = run_res.stdout.strip()
+        if not selected or selected == "__CANCELLED__":
+            return (True, "")
+        return (False, os.path.normpath(selected))
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def pick_folder(initial_dir: str = "") -> dict:
+    """Pick a local folder via Tkinter, falling back to PowerShell."""
+    try:
+        cancelled, path = pick_folder_tkinter(initial_dir)
+        if cancelled:
+            return {"cancelled": True}
+        if path:
+            return {"cancelled": False, "folder_path": path}
+    except Exception as e:
+        sys.stderr.write(f"Tkinter folder picker error: {e}\n")
+
+    try:
+        cancelled, path = pick_folder_powershell(initial_dir)
+        if cancelled:
+            return {"cancelled": True}
+        if path:
+            return {"cancelled": False, "folder_path": path}
+    except Exception as e:
+        sys.stderr.write(f"PowerShell folder picker error: {e}\n")
+
+    return {"cancelled": True}
+
+
 if __name__ == "__main__":
-    result = pick_file()
+    parser = argparse.ArgumentParser(description="AutoCaption Native File/Folder Picker")
+    parser.add_argument("--mode", choices=["file", "folder"], default="file")
+    parser.add_argument("--initial-dir", default="")
+    args = parser.parse_args()
+
+    result = pick_folder(args.initial_dir) if args.mode == "folder" else pick_file()
     sys.stdout.write(json.dumps(result))
     sys.stdout.flush()
 

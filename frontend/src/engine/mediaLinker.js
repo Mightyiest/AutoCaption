@@ -54,6 +54,66 @@ export async function browseLocalFile(signal = null) {
 }
 
 /**
+ * Trigger native Windows Folder Picker dialog via backend.
+ */
+export async function browseLocalFolder(initialDir = '', signal = null) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 120000);
+
+  if (signal) {
+    signal.addEventListener('abort', () => controller.abort());
+  }
+
+  try {
+    const res = await fetch(`${BACKEND_URL}/api/media/browse-folder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ initial_dir: initialDir || null }),
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+
+    if (!res.ok) {
+      throw new Error(`Folder browse failed with status ${res.status}`);
+    }
+    const data = await res.json();
+    if (data.cancelled || !data.folder_path) {
+      return { cancelled: true, folderPath: '' };
+    }
+    return {
+      cancelled: false,
+      folderPath: data.folder_path
+    };
+  } catch (err) {
+    clearTimeout(timeoutId);
+    if (err.name === 'AbortError') {
+      return { cancelled: true, folderPath: '' };
+    }
+    console.error('Failed to open native folder browser:', err);
+    throw err;
+  }
+}
+
+/**
+ * Open a local folder or highlight an exported file in Windows Explorer.
+ */
+export async function openLocalFolder(folderPath, filePath = null) {
+  const res = await fetch(`${BACKEND_URL}/api/media/open-folder`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      folder_path: folderPath || null,
+      file_path: filePath || null
+    })
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Could not open folder' }));
+    throw new Error(err.detail || 'Could not open folder');
+  }
+  return await res.json();
+}
+
+/**
  * Link an existing known file path on disk.
  */
 export async function linkLocalPath(filePath) {

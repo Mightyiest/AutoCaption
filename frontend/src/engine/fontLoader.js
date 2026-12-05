@@ -83,9 +83,158 @@ export const BUILT_IN_FONTS = [
     badge: 'CLEAN',
     sampleText: 'NEUTRAL VOICE',
     desc: 'High-legibility interface typography',
-    weights: ['400', '600', '700', '800']
+    weights: ['400', '500', '600', '700', '800']
+  },
+  {
+    name: 'UnifrakturMaguntia',
+    value: 'UnifrakturMaguntia',
+    source: 'builtin',
+    badge: 'BLACKLETTER',
+    sampleText: 'Angels',
+    desc: 'Expressive gothic blackletter display typography',
+    weights: ['400']
+  },
+  {
+    name: 'Playfair Display',
+    value: 'Playfair Display',
+    source: 'builtin',
+    badge: 'EDITORIAL SERIF',
+    sampleText: 'Possibility',
+    desc: 'High-contrast editorial serif with classic italic poise',
+    weights: ['400', '700'],
+    styles: ['normal', 'italic']
+  },
+  {
+    name: 'JetBrains Mono',
+    value: 'JetBrains Mono',
+    source: 'builtin',
+    badge: 'MONO HUD',
+    sampleText: 'BAR 2/8',
+    desc: 'Crisp technical monospace for indices and telemetry',
+    weights: ['500', '700']
   }
 ];
+
+export const FONT_PACKS = {
+  swiss_editorial: {
+    id: 'swiss_editorial',
+    name: 'Swiss Editorial',
+    primaryFont: 'Outfit',
+    heroFont: 'Bebas Neue',
+    editorialFont: 'Playfair Display',
+    monoFont: 'JetBrains Mono',
+    condensedUpper: true
+  },
+  viral_bold: {
+    id: 'viral_bold',
+    name: 'Viral Bold',
+    primaryFont: 'Montserrat',
+    heroFont: 'Outfit',
+    editorialFont: 'Montserrat',
+    monoFont: 'JetBrains Mono',
+    condensedUpper: true
+  },
+  tech_brutalist: {
+    id: 'tech_brutalist',
+    name: 'Tech Brutalist',
+    primaryFont: 'JetBrains Mono',
+    heroFont: 'Bebas Neue',
+    editorialFont: 'Playfair Display',
+    monoFont: 'JetBrains Mono',
+    condensedUpper: true
+  },
+  luxury_serif: {
+    id: 'luxury_serif',
+    name: 'Luxury Serif',
+    primaryFont: 'Bebas Neue',
+    heroFont: 'Playfair Display',
+    editorialFont: 'Playfair Display',
+    monoFont: 'JetBrains Mono',
+    condensedUpper: false
+  },
+  human_craft: {
+    id: 'human_craft',
+    name: 'Human Craft',
+    primaryFont: 'Inter',
+    heroFont: 'UnifrakturMaguntia',
+    editorialFont: 'Playfair Display',
+    monoFont: 'JetBrains Mono',
+    condensedUpper: false
+  }
+};
+
+const BUILTIN_FONT_FILES = {
+  montserrat: [
+    { weight: '600', style: 'normal', file: 'Montserrat-SemiBold.ttf' },
+    { weight: '700', style: 'normal', file: 'Montserrat-Bold.ttf' },
+    { weight: '800', style: 'normal', file: 'Montserrat-ExtraBold.ttf' },
+    { weight: '900', style: 'normal', file: 'Montserrat-Black.ttf' }
+  ],
+  inter: [
+    { weight: '400', style: 'normal', file: 'Inter-Regular.ttf' },
+    { weight: '500', style: 'normal', file: 'Inter-Medium.ttf' },
+    { weight: '600', style: 'normal', file: 'Inter-SemiBold.ttf' },
+    { weight: '700', style: 'normal', file: 'Inter-Bold.ttf' },
+    { weight: '800', style: 'normal', file: 'Inter-ExtraBold.ttf' }
+  ],
+  'plus jakarta sans': [
+    { weight: '600', style: 'normal', file: 'PlusJakartaSans-SemiBold.ttf' },
+    { weight: '700', style: 'normal', file: 'PlusJakartaSans-Bold.ttf' },
+    { weight: '800', style: 'normal', file: 'PlusJakartaSans-ExtraBold.ttf' }
+  ],
+  outfit: [
+    { weight: '600', style: 'normal', file: 'Outfit-SemiBold.ttf' },
+    { weight: '700', style: 'normal', file: 'Outfit-Bold.ttf' },
+    { weight: '800', style: 'normal', file: 'Outfit-ExtraBold.ttf' }
+  ],
+  'russo one': [{ weight: '400 900', style: 'normal', file: 'RussoOne-Regular.ttf' }],
+  'bebas neue': [{ weight: '400 900', style: 'normal', file: 'BebasNeue-Regular.ttf' }],
+  bangers: [{ weight: '400 900', style: 'normal', file: 'Bangers-Regular.ttf' }],
+  unifrakturmaguntia: [{ weight: '400 900', style: 'normal', file: 'UnifrakturMaguntia-Regular.ttf' }],
+  'playfair display': [
+    { weight: '400 600', style: 'normal', file: 'PlayfairDisplay-Regular.ttf' },
+    { weight: '400 600', style: 'italic', file: 'PlayfairDisplay-Italic.ttf' },
+    { weight: '700 900', style: 'normal', file: 'PlayfairDisplay-Bold.ttf' },
+    { weight: '700 900', style: 'italic', file: 'PlayfairDisplay-BoldItalic.ttf' }
+  ],
+  'jetbrains mono': [
+    { weight: '400 500', style: 'normal', file: 'JetBrainsMono-Medium.ttf' },
+    { weight: '600 900', style: 'normal', file: 'JetBrainsMono-Bold.ttf' }
+  ]
+};
+
+const EMBED_FONT_ALIASES = {
+  unifrakturmaguntiaembed: 'UnifrakturMaguntia',
+  playfairregularembed: 'Playfair Display',
+  playfairitalicembed: 'Playfair Display',
+  playfairboldembed: 'Playfair Display',
+  playfairbolditalicembed: 'Playfair Display',
+  montserratblackembed: 'Montserrat',
+  intersemiembed: 'Inter',
+  bebasneueembed: 'Bebas Neue',
+  outfitextraboldembed: 'Outfit'
+};
+
+export function normalizeDirectorFontFamily(name = '') {
+  const clean = String(name || '').replace(/["']/g, '').trim();
+  if (!clean) return 'Montserrat';
+  const mapped = EMBED_FONT_ALIASES[clean.toLowerCase()];
+  return mapped || clean;
+}
+
+export function resolveFontPack(style = {}) {
+  const s = style || {};
+  const packId = FONT_PACKS[s.gridFontPack] ? s.gridFontPack : 'swiss_editorial';
+  const pack = FONT_PACKS[packId];
+  return {
+    id: packId,
+    primaryFont: String(s.gridPrimaryFont || pack.primaryFont || 'Outfit').trim() || pack.primaryFont,
+    heroFont: String(s.gridHeroFont || pack.heroFont || 'Bebas Neue').trim() || pack.heroFont,
+    editorialFont: String(s.gridEditorialFont || pack.editorialFont || 'Playfair Display').trim() || pack.editorialFont,
+    monoFont: String(s.gridMonoFont || pack.monoFont || 'JetBrains Mono').trim() || pack.monoFont,
+    condensedUpper: pack.condensedUpper !== false
+  };
+}
 
 const BUILT_IN_NAMES = new Set(BUILT_IN_FONTS.map((f) => f.name.toLowerCase()));
 
@@ -266,6 +415,39 @@ function triggerBackendFontStage(fontFamily, fontWeight, fontStyle) {
   });
 }
 
+async function registerBuiltinFacesFromBackend(fontFamily) {
+  if (typeof window === 'undefined' || typeof FontFace === 'undefined' || !document.fonts) return;
+  const famLower = String(fontFamily || '').trim().toLowerCase();
+  const faceDefs = BUILTIN_FONT_FILES[famLower];
+  if (!faceDefs || faceDefs.length === 0) return;
+
+  const base = getFontBackendUrl();
+  const toLoad = [];
+  for (const def of faceDefs) {
+    const regKey = `builtin|${famLower}|${def.weight}|${def.style}`;
+    if (registeredFacesCache.has(regKey)) continue;
+    registeredFacesCache.add(regKey);
+    const url = `${base}/static/fonts/${def.file}`;
+    toLoad.push((async () => {
+      try {
+        const ff = new FontFace(fontFamily, `url("${url}")`, {
+          weight: def.weight,
+          style: def.style
+        });
+        const loaded = await ff.load();
+        document.fonts.add(loaded);
+        return true;
+      } catch (_) {
+        registeredFacesCache.delete(regKey);
+        return false;
+      }
+    })());
+  }
+  if (toLoad.length > 0) {
+    await Promise.all(toLoad);
+  }
+}
+
 /**
  * Ensures the target font family is fully loaded and ready in document.fonts.
  */
@@ -274,7 +456,7 @@ export async function ensureFontLoaded(fontFamily = 'Montserrat', fontWeight = '
     return true;
   }
 
-  const fam = String(fontFamily || 'Montserrat').trim();
+  const fam = normalizeDirectorFontFamily(fontFamily || 'Montserrat');
   const wt = String(fontWeight || '900');
   const st = fontStyle === 'italic' ? 'italic' : 'normal';
   const cacheKey = `${fam.toLowerCase()}-${wt}-${st}`;
@@ -303,7 +485,11 @@ export async function ensureFontLoaded(fontFamily = 'Montserrat', fontWeight = '
 
       const fontSpec = `${st === 'italic' ? 'italic ' : ''}${wt} 32px "${fam}"`;
       if (!document.fonts.check(fontSpec)) {
-        await document.fonts.load(fontSpec);
+        await document.fonts.load(fontSpec).catch(() => {});
+      }
+      if (!document.fonts.check(fontSpec) && BUILT_IN_NAMES.has(fam.toLowerCase())) {
+        await registerBuiltinFacesFromBackend(fam);
+        await document.fonts.load(fontSpec).catch(() => {});
       }
       await document.fonts.ready;
 
@@ -324,8 +510,116 @@ export async function ensureFontLoaded(fontFamily = 'Montserrat', fontWeight = '
 }
 
 /**
+ * Ensures every font role required by Dynamic Grid / Font Pack style settings is loaded.
+ */
+export async function ensureFontPackLoaded(style = {}) {
+  if (typeof document === 'undefined' || !document.fonts) {
+    return true;
+  }
+  const s = style || {};
+  const pack = resolveFontPack(s);
+  const requests = new Map();
+  const addReq = (family, weight = '700', fontStyle = 'normal') => {
+    const fam = normalizeDirectorFontFamily(family);
+    if (!fam) return;
+    requests.set(`${fam.toLowerCase()}|${weight}|${fontStyle}`, [fam, weight, fontStyle]);
+  };
+
+  addReq(s.fontFamily || 'Montserrat', s.fontWeight || '800', s.fontStyle || 'normal');
+  addReq(pack.primaryFont, '700', 'normal');
+  addReq(pack.primaryFont, '800', 'normal');
+  addReq(pack.heroFont, '400', 'normal');
+  addReq(pack.heroFont, '800', 'normal');
+  addReq(pack.editorialFont, '400', 'normal');
+  addReq(pack.editorialFont, '400', 'italic');
+  addReq(pack.editorialFont, '700', 'normal');
+  addReq(pack.editorialFont, '700', 'italic');
+  addReq(pack.monoFont, '500', 'normal');
+  addReq(pack.monoFont, '700', 'normal');
+
+  await Promise.all(Array.from(requests.values()).map(([f, w, st]) => ensureFontLoaded(f, w, st)));
+  return true;
+}
+
+/**
+ * Ensures all Human-Craft AI Motion Director fonts + custom beat fonts are loaded.
+ */
+export async function ensureMotionDirectionFontsLoaded(motionDirection = null) {
+  if (typeof document === 'undefined' || !document.fonts) {
+    return true;
+  }
+  const requests = new Map();
+  const addReq = (family, weight = '700', fontStyle = 'normal') => {
+    const fam = normalizeDirectorFontFamily(family);
+    if (!fam) return;
+    requests.set(`${fam.toLowerCase()}|${weight}|${fontStyle}`, [fam, weight, fontStyle]);
+  };
+
+  // Core Round-3 human-craft & slide deck font stack
+  addReq('UnifrakturMaguntia', '400', 'normal');
+  addReq('Playfair Display', '400', 'normal');
+  addReq('Playfair Display', '400', 'italic');
+  addReq('Playfair Display', '700', 'normal');
+  addReq('Playfair Display', '700', 'italic');
+  addReq('Inter', '600', 'normal');
+  addReq('Inter', '700', 'normal');
+  addReq('Montserrat', '900', 'normal');
+  addReq('JetBrains Mono', '500', 'normal');
+  addReq('JetBrains Mono', '700', 'normal');
+  addReq('Bebas Neue', '400', 'normal');
+  addReq('Outfit', '800', 'normal');
+
+  const collectFromBeats = (beats) => {
+    if (!Array.isArray(beats)) return;
+    for (const beat of beats) {
+      if (!beat || typeof beat !== 'object') continue;
+      if (beat.fontFamily) addReq(beat.fontFamily, beat.fontWeight || '700', beat.fontStyle || 'normal');
+      if (beat.tier2?.params?.fontFamily) addReq(beat.tier2.params.fontFamily, '700', 'normal');
+      if (Array.isArray(beat.lines)) {
+        for (const ln of beat.lines) {
+          if (!ln || typeof ln !== 'object') continue;
+          if (ln.font) {
+            const w = String(ln.font).includes('Bold') ? '700' : String(ln.font).includes('Semi') ? '600' : '400';
+            addReq(ln.font, w, ln.italic ? 'italic' : 'normal');
+          }
+          if (Array.isArray(ln.inline)) {
+            for (const seg of ln.inline) {
+              if (seg?.font) {
+                const w = String(seg.font).includes('Bold') ? '700' : String(seg.font).includes('Semi') ? '600' : '400';
+                addReq(seg.font, w, seg.italic ? 'italic' : 'normal');
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+
+  if (motionDirection && typeof motionDirection === 'object') {
+    collectFromBeats(motionDirection.beats);
+    if (motionDirection.reels && typeof motionDirection.reels === 'object') {
+      for (const r of Object.values(motionDirection.reels)) {
+        if (r && typeof r === 'object') collectFromBeats(r.beats);
+      }
+    }
+  }
+
+  await Promise.all(Array.from(requests.values()).map(([f, w, st]) => ensureFontLoaded(f, w, st)));
+  return true;
+}
+
+/**
  * Preloads all common preset fonts in parallel for instant switches.
  */
 export async function preloadPresetFonts() {
-  await Promise.all(BUILT_IN_FONTS.map((f) => ensureFontLoaded(f.name, '900', 'normal')));
+  const jobs = [];
+  for (const f of BUILT_IN_FONTS) {
+    const wt = f.weights?.includes('900') ? '900' : (f.weights?.[f.weights.length - 1] || '400');
+    jobs.push(ensureFontLoaded(f.name, wt, 'normal'));
+    if (f.styles?.includes('italic')) {
+      jobs.push(ensureFontLoaded(f.name, '400', 'italic'));
+      jobs.push(ensureFontLoaded(f.name, '700', 'italic'));
+    }
+  }
+  await Promise.all(jobs);
 }

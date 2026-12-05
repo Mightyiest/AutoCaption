@@ -22,7 +22,11 @@ import {
   ShieldCheck,
   StopCircle,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  Wand2,
+  Eye,
+  EyeOff,
+  Key
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
@@ -54,7 +58,12 @@ export const SettingsModal = () => {
     cancelDependencyTask,
     fetchVocalModelsStatus,
     downloadVocalModel,
-    deleteVocalModel
+    deleteVocalModel,
+    // AI Motion Director
+    aiSettingsSummary,
+    fetchAiSettings,
+    saveAiSettings,
+    testAiConnection
   } = useEditorStore(useShallow((s) => ({
     isSettingsModalOpen: s.isSettingsModalOpen,
     setSettingsModalOpen: s.setSettingsModalOpen,
@@ -80,11 +89,15 @@ export const SettingsModal = () => {
     cancelDependencyTask: s.cancelDependencyTask,
     fetchVocalModelsStatus: s.fetchVocalModelsStatus,
     downloadVocalModel: s.downloadVocalModel,
-    deleteVocalModel: s.deleteVocalModel
+    deleteVocalModel: s.deleteVocalModel,
+    aiSettingsSummary: s.aiSettingsSummary,
+    fetchAiSettings: s.fetchAiSettings,
+    saveAiSettings: s.saveAiSettings,
+    testAiConnection: s.testAiConnection
   })));
 
   const [copied, setCopied] = useState(false);
-  const [activeTab, setActiveTab] = useState('dependencies'); // 'dependencies' | 'whisper' | 'vocal' | 'hardware'
+  const [activeTab, setActiveTab] = useState('dependencies'); // 'dependencies' | 'whisper' | 'vocal' | 'hardware' | 'ai_director'
   const [systemStats, setSystemStats] = useState(null);
   const [statsLoading, setStatsLoading] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState('all'); // 'all' | 'ai_compute' | 'vocal_separation' | 'media_engine'
@@ -92,6 +105,20 @@ export const SettingsModal = () => {
   const [isCleaningCache, setIsCleaningCache] = useState(false);
   const [cachePromptData, setCachePromptData] = useState(null);
   const [isPurgingInProgress, setIsPurgingInProgress] = useState(false);
+
+  // AI Motion Director Form State
+  const [aiForm, setAiForm] = useState({
+    provider: 'mcp',
+    model: 'autocaption-mcp',
+    baseUrl: '',
+    apiKey: '',
+    clearApiKey: false,
+    temperature: 0.4
+  });
+  const [showAiApiKey, setShowAiApiKey] = useState(false);
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState(null);
 
   const consoleLogsEndRef = useRef(null);
 
@@ -101,8 +128,23 @@ export const SettingsModal = () => {
       fetchDependenciesStatus();
       fetchVocalModelsStatus();
       fetchSystemStats();
+      fetchAiSettings();
+      setAiTestResult(null);
     }
   }, [isSettingsModalOpen]);
+
+  useEffect(() => {
+    if (aiSettingsSummary) {
+      setAiForm({
+        provider: aiSettingsSummary.provider || 'mcp',
+        model: aiSettingsSummary.model || '',
+        baseUrl: aiSettingsSummary.baseUrl || '',
+        apiKey: '',
+        clearApiKey: false,
+        temperature: typeof aiSettingsSummary.temperature === 'number' ? aiSettingsSummary.temperature : 0.4
+      });
+    }
+  }, [aiSettingsSummary]);
 
   // Auto-scroll console output when new logs arrive
   useEffect(() => {
@@ -131,6 +173,66 @@ export const SettingsModal = () => {
     fetchDependenciesStatus(false);
     fetchVocalModelsStatus();
     fetchSystemStats();
+    fetchAiSettings();
+  };
+
+  const AI_PROVIDER_DEFAULTS = {
+    mcp: { label: 'MCP Bridge (Zero-Key)', baseUrl: '', model: 'autocaption-mcp' },
+    openai: { label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+    anthropic: { label: 'Anthropic (Claude)', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-3-5-sonnet-latest' },
+    gemini: { label: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash' },
+    openai_compatible: { label: 'OpenAI-Compatible (Ollama / LM Studio)', baseUrl: 'http://localhost:11434/v1', model: 'llama3.2' }
+  };
+
+  const handleAiProviderChange = (nextProvider) => {
+    const defaultsMap = aiSettingsSummary?.defaults || AI_PROVIDER_DEFAULTS;
+    const prevDef = defaultsMap[aiForm.provider] || AI_PROVIDER_DEFAULTS[aiForm.provider] || {};
+    const nextDef = defaultsMap[nextProvider] || AI_PROVIDER_DEFAULTS[nextProvider] || {};
+    const shouldSwapModel = !aiForm.model || aiForm.model === prevDef.model;
+    const shouldSwapUrl = !aiForm.baseUrl || aiForm.baseUrl === prevDef.baseUrl;
+    setAiTestResult(null);
+    setAiForm((prev) => ({
+      ...prev,
+      provider: nextProvider,
+      model: shouldSwapModel ? (nextDef.model || '') : prev.model,
+      baseUrl: shouldSwapUrl ? (nextDef.baseUrl || '') : prev.baseUrl
+    }));
+  };
+
+  const handleSaveAiSettings = async () => {
+    setAiSaving(true);
+    const payload = {
+      provider: aiForm.provider,
+      model: aiForm.model.trim(),
+      baseUrl: aiForm.baseUrl.trim(),
+      temperature: Number(aiForm.temperature ?? 0.4),
+      clearApiKey: Boolean(aiForm.clearApiKey)
+    };
+    if (aiForm.apiKey.trim()) {
+      payload.apiKey = aiForm.apiKey.trim();
+      payload.clearApiKey = false;
+    }
+    await saveAiSettings(payload);
+    setAiSaving(false);
+  };
+
+  const handleTestAiConnection = async () => {
+    setAiTesting(true);
+    setAiTestResult(null);
+    const payload = {
+      provider: aiForm.provider,
+      model: aiForm.model.trim(),
+      baseUrl: aiForm.baseUrl.trim(),
+      temperature: Number(aiForm.temperature ?? 0.4),
+      clearApiKey: Boolean(aiForm.clearApiKey)
+    };
+    if (aiForm.apiKey.trim()) {
+      payload.apiKey = aiForm.apiKey.trim();
+      payload.clearApiKey = false;
+    }
+    const res = await testAiConnection(payload);
+    setAiTestResult(res);
+    setAiTesting(false);
   };
 
   const handleCopyPath = () => {
@@ -328,6 +430,37 @@ export const SettingsModal = () => {
           >
             <Cpu size={13} />
             <span>Hardware Resources</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('ai_director')}
+            className="segmented-control-item"
+            style={{
+              padding: '7px 14px',
+              fontSize: '12px',
+              fontWeight: '500',
+              borderRadius: '6px 6px 0 0',
+              borderBottom: activeTab === 'ai_director' ? '2px solid #F3D06B' : '2px solid transparent',
+              color: activeTab === 'ai_director' ? '#F3D06B' : 'var(--text-tertiary)',
+              background: 'none',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              whiteSpace: 'nowrap'
+            }}
+          >
+            <Wand2 size={13} />
+            <span>AI Motion Director</span>
+            <span style={{
+              fontSize: '9px',
+              fontWeight: '700',
+              padding: '1px 5px',
+              borderRadius: 'var(--radius-pill)',
+              background: 'rgba(243, 208, 107, 0.16)',
+              color: '#F3D06B'
+            }}>
+              {(aiSettingsSummary?.provider || 'mcp').toUpperCase()}
+            </span>
           </button>
         </div>
 
@@ -1128,6 +1261,304 @@ export const SettingsModal = () => {
                     {systemStats?.gpu?.available ? `${systemStats.gpu.util_percent}% Load • ${systemStats.gpu.used_mb}MB / ${systemStats.gpu.total_mb}MB VRAM` : 'No Hardware GPU detected'}
                   </span>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* ========================================================================= */}
+          {/* TAB 5: AI MOTION DIRECTOR                                                 */}
+          {/* ========================================================================= */}
+          {activeTab === 'ai_director' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              {/* Hero Banner */}
+              <div style={{
+                padding: '14px 16px',
+                borderRadius: 'var(--radius-md)',
+                background: 'linear-gradient(135deg, rgba(243, 208, 107, 0.10) 0%, rgba(243, 208, 107, 0.02) 100%)',
+                border: '1px solid rgba(243, 208, 107, 0.28)',
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '12px'
+              }}>
+                <div style={{
+                  width: '36px',
+                  height: '36px',
+                  borderRadius: '8px',
+                  background: '#F3D06B',
+                  color: '#0B0D12',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0
+                }}>
+                  <Wand2 size={18} />
+                </div>
+                <div style={{ flex: 1 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '3px' }}>
+                    <span style={{ fontSize: '13px', fontWeight: '700', color: 'var(--text-primary)' }}>
+                      Hybrid AI Motion Director Configuration
+                    </span>
+                    <span style={{
+                      fontSize: '9px',
+                      fontWeight: '700',
+                      padding: '1px 6px',
+                      borderRadius: 'var(--radius-pill)',
+                      background: 'rgba(243, 208, 107, 0.18)',
+                      color: '#F3D06B'
+                    }}>
+                      LOCAL-ONLY KEY STORAGE
+                    </span>
+                  </div>
+                  <p style={{ fontSize: '11px', color: 'var(--text-secondary)', margin: 0, lineHeight: '1.45' }}>
+                    Choose an in-app LLM provider for one-click &ldquo;Direct Scene with AI&rdquo;, or keep <strong>MCP Bridge</strong> for zero-key direction from Antigravity / Claude Code via <code>get_director_context</code> &amp; <code>apply_motion_direction</code>. Keys are stored strictly in <code>backend/storage/ai_settings.json</code> and never embedded in projects.
+                  </p>
+                </div>
+              </div>
+
+              {/* Provider Selector */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-secondary)' }}>
+                  Director Provider
+                </label>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '6px' }}>
+                  {[
+                    { id: 'mcp', title: 'MCP Bridge', sub: 'Zero-Key' },
+                    { id: 'openai', title: 'OpenAI', sub: 'GPT-4o' },
+                    { id: 'anthropic', title: 'Anthropic', sub: 'Claude' },
+                    { id: 'gemini', title: 'Gemini', sub: '2.5 Flash' },
+                    { id: 'openai_compatible', title: 'Local / OpenAI', sub: 'Ollama / LM' }
+                  ].map((prov) => {
+                    const active = aiForm.provider === prov.id;
+                    return (
+                      <button
+                        key={prov.id}
+                        type="button"
+                        onClick={() => handleAiProviderChange(prov.id)}
+                        style={{
+                          padding: '8px 6px',
+                          borderRadius: 'var(--radius-md)',
+                          border: active ? '1.5px solid #F3D06B' : '1px solid var(--border-subtle)',
+                          background: active ? '#F3D06B' : 'var(--bg-surface)',
+                          color: active ? '#0B0D12' : 'var(--text-primary)',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          gap: '2px',
+                          textAlign: 'center',
+                          transition: 'all 140ms ease'
+                        }}
+                      >
+                        <span style={{ fontSize: '11px', fontWeight: '700' }}>{prov.title}</span>
+                        <span style={{ fontSize: '9px', opacity: active ? 0.85 : 0.6 }}>{prov.sub}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Model & Base URL */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-secondary)' }}>
+                    Model Name
+                  </label>
+                  <input
+                    type="text"
+                    value={aiForm.model}
+                    onChange={(e) => setAiForm((p) => ({ ...p, model: e.target.value }))}
+                    placeholder={AI_PROVIDER_DEFAULTS[aiForm.provider]?.model || 'Model ID'}
+                    style={{
+                      padding: '7px 10px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: '1px solid var(--border-subtle)',
+                      background: 'var(--bg-surface)',
+                      color: 'var(--text-primary)',
+                      fontSize: '11.5px',
+                      fontFamily: 'SF Mono, monospace',
+                      outline: 'none'
+                    }}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-secondary)' }}>
+                    Endpoint Base URL
+                  </label>
+                  <input
+                    type="text"
+                    value={aiForm.baseUrl}
+                    disabled={aiForm.provider === 'mcp'}
+                    onChange={(e) => setAiForm((p) => ({ ...p, baseUrl: e.target.value }))}
+                    placeholder={aiForm.provider === 'mcp' ? 'Not required for MCP Bridge' : (AI_PROVIDER_DEFAULTS[aiForm.provider]?.baseUrl || 'https://...')}
+                    style={{
+                      padding: '7px 10px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: '1px solid var(--border-subtle)',
+                      background: 'var(--bg-surface)',
+                      color: aiForm.provider === 'mcp' ? 'var(--text-tertiary)' : 'var(--text-primary)',
+                      fontSize: '11.5px',
+                      fontFamily: 'SF Mono, monospace',
+                      outline: 'none',
+                      opacity: aiForm.provider === 'mcp' ? 0.55 : 1
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Masked API Key & Temperature */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1.5fr 0.7fr', gap: '10px', alignItems: 'end' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      <Key size={11} />
+                      <span>API Key (Masked on Read)</span>
+                    </label>
+                    {aiSettingsSummary?.hasApiKey && !aiForm.clearApiKey && (
+                      <span style={{ fontSize: '10px', color: 'var(--system-success)', fontFamily: 'SF Mono, monospace' }}>
+                        Saved: {aiSettingsSummary.apiKey}
+                      </span>
+                    )}
+                    {aiForm.clearApiKey && (
+                      <span style={{ fontSize: '10px', color: 'var(--system-warning)' }}>
+                        Key will be cleared on Save
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <div style={{ position: 'relative', flex: 1, display: 'flex', alignItems: 'center' }}>
+                      <input
+                        type={showAiApiKey ? 'text' : 'password'}
+                        value={aiForm.apiKey}
+                        disabled={aiForm.provider === 'mcp'}
+                        onChange={(e) => setAiForm((p) => ({ ...p, apiKey: e.target.value, clearApiKey: false }))}
+                        placeholder={
+                          aiForm.provider === 'mcp'
+                            ? 'Zero-Key MCP mode active'
+                            : (aiSettingsSummary?.hasApiKey && !aiForm.clearApiKey
+                              ? `Leave blank to keep ${aiSettingsSummary.apiKey}`
+                              : 'Paste provider API key...')
+                        }
+                        autoComplete="off"
+                        style={{
+                          width: '100%',
+                          padding: '7px 32px 7px 10px',
+                          borderRadius: 'var(--radius-sm)',
+                          border: '1px solid var(--border-subtle)',
+                          background: 'var(--bg-surface)',
+                          color: 'var(--text-primary)',
+                          fontSize: '11.5px',
+                          fontFamily: 'SF Mono, monospace',
+                          outline: 'none',
+                          opacity: aiForm.provider === 'mcp' ? 0.55 : 1
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowAiApiKey((v) => !v)}
+                        disabled={aiForm.provider === 'mcp'}
+                        className="btn-ghost"
+                        style={{ position: 'absolute', right: '4px', padding: '4px' }}
+                        title={showAiApiKey ? 'Hide key' : 'Show typed key'}
+                      >
+                        {showAiApiKey ? <EyeOff size={13} /> : <Eye size={13} />}
+                      </button>
+                    </div>
+                    {aiSettingsSummary?.hasApiKey && aiForm.provider !== 'mcp' && (
+                      <button
+                        type="button"
+                        onClick={() => setAiForm((p) => ({ ...p, apiKey: '', clearApiKey: !p.clearApiKey }))}
+                        className="btn-ghost"
+                        style={{
+                          padding: '6px 9px',
+                          fontSize: '10.5px',
+                          border: '1px solid var(--border-subtle)',
+                          borderRadius: 'var(--radius-sm)',
+                          color: aiForm.clearApiKey ? 'var(--text-primary)' : 'var(--system-error)'
+                        }}
+                      >
+                        {aiForm.clearApiKey ? 'Keep Saved' : 'Clear Key'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <label style={{ fontSize: '11px', fontWeight: '600', color: 'var(--text-secondary)' }}>
+                      Creativity
+                    </label>
+                    <span style={{ fontSize: '10.5px', fontFamily: 'SF Mono, monospace', color: 'var(--text-primary)' }}>
+                      {Number(aiForm.temperature ?? 0.4).toFixed(2)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={aiForm.temperature ?? 0.4}
+                    onChange={(e) => setAiForm((p) => ({ ...p, temperature: parseFloat(e.target.value) }))}
+                  />
+                </div>
+              </div>
+
+              {/* Test Result Banner */}
+              {aiTestResult && (
+                <div style={{
+                  padding: '10px 12px',
+                  borderRadius: 'var(--radius-md)',
+                  background: aiTestResult.ok ? 'rgba(48, 209, 88, 0.1)' : 'rgba(255, 69, 58, 0.1)',
+                  border: aiTestResult.ok ? '1px solid rgba(48, 209, 88, 0.3)' : '1px solid rgba(255, 69, 58, 0.3)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  fontSize: '11px',
+                  color: aiTestResult.ok ? 'var(--system-success)' : 'var(--system-error)'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+                    {aiTestResult.ok ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
+                    <span>{aiTestResult.message}</span>
+                  </div>
+                  {aiTestResult.latencyMs !== null && aiTestResult.latencyMs !== undefined && (
+                    <span style={{ fontFamily: 'SF Mono, monospace', fontSize: '10px', opacity: 0.85 }}>
+                      {aiTestResult.latencyMs} ms
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Save & Test Action Row */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', paddingTop: '4px' }}>
+                <button
+                  type="button"
+                  onClick={handleTestAiConnection}
+                  disabled={aiTesting || aiSaving}
+                  className="btn-secondary"
+                  style={{ padding: '7px 14px', fontSize: '11.5px', gap: '6px' }}
+                >
+                  {aiTesting ? <Loader2 size={13} className="animate-spin" /> : <Zap size={13} />}
+                  <span>{aiTesting ? 'Testing...' : 'Test Connection'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveAiSettings}
+                  disabled={aiSaving || aiTesting}
+                  className="btn-primary"
+                  style={{
+                    padding: '7px 16px',
+                    fontSize: '11.5px',
+                    fontWeight: '700',
+                    gap: '6px',
+                    background: '#F3D06B',
+                    color: '#0B0D12',
+                    border: 'none'
+                  }}
+                >
+                  {aiSaving ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                  <span>{aiSaving ? 'Saving...' : 'Save Director Settings'}</span>
+                </button>
               </div>
             </div>
           )}

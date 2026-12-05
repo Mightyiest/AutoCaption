@@ -22,6 +22,7 @@ import {
   ChevronRight, 
   FolderPlus, 
   Folder,
+  FolderOpen,
   Plus,
   Eye, 
   Zap,
@@ -57,12 +58,12 @@ import { autoAssignEmojis } from '../engine/emojiEngine';
 import { autoApplyEmphasis } from '../engine/emphasisEngine';
 import { applyCleanupRulesToSegments } from '../engine/cleanupRules';
 import { measureAllSegmentsLayout } from '../engine/layoutMeasurer';
-import { browseLocalFile, getStreamUrl, isTempOrGeneratedName, isUuid } from '../engine/mediaLinker';
+import { browseLocalFile, browseLocalFolder, openLocalFolder, getStreamUrl, isTempOrGeneratedName, isUuid } from '../engine/mediaLinker';
 import { ClientSceneExporter, exportTransparentCaptionTrack } from '../engine/sceneExporter';
 import { renderPreviewOverlay } from '../engine/captionCanvasRenderer';
 import { createCaptionScene } from '../engine/captionScene';
 import { videoSourceCache } from '../engine/videoSourceCache';
-import { BUILT_IN_FONTS, ensureFontLoaded } from '../engine/fontLoader';
+import { BUILT_IN_FONTS, ensureFontLoaded, ensureFontPackLoaded, ensureMotionDirectionFontsLoaded } from '../engine/fontLoader';
 import { isTimelineEdited, getEditedDuration, projectSourceSegmentsToTimeline } from '../engine/clipTimeline';
 import { getProjectById } from '../engine/projectStorage';
 import {
@@ -261,6 +262,84 @@ export const BatchExportModal = () => {
     }
   }, [isBatchModalOpen]);
 
+  const fetchStorageStats = useCallback(async () => {
+    if (!backendAvailable) return;
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/storage/stats`);
+      if (res.ok) {
+        const data = await res.json();
+        setStorageStats(data);
+      }
+    } catch (_) {}
+  }, [backendAvailable]);
+
+  useEffect(() => {
+    if (isBatchModalOpen && backendAvailable) {
+      fetchStorageStats();
+    }
+  }, [isBatchModalOpen, backendAvailable, fetchStorageStats]);
+
+  const cleanupBackendExportFiles = useCallback(async (filenames) => {
+    const cleanList = Array.from(new Set((filenames || []).filter(Boolean)));
+    if (!backendAvailable || cleanList.length === 0) return;
+    try {
+      await fetch(`${BACKEND_URL}/api/batch/cleanup-exports`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filenames: cleanList })
+      });
+      fetchStorageStats();
+    } catch (_) {}
+  }, [backendAvailable, fetchStorageStats]);
+
+  const handleChooseOutputFolder = async () => {
+    try {
+      const res = await browseLocalFolder(globalSettings.outputDir || '');
+      if (!res.cancelled && res.folderPath) {
+        setGlobalSettings({ outputDir: res.folderPath });
+        if (typeof showStudioToast === 'function') {
+          showStudioToast(`Exports will save directly to: ${res.folderPath}`, { type: 'success' });
+        }
+      }
+    } catch (e) {
+      setBatchNotice({ type: 'error', message: `Could not choose output folder: ${e.message || 'Unknown error'}` });
+    }
+  };
+
+  const handleCleanBackendStorage = async (targets = ['exports']) => {
+    if (!backendAvailable || isCleaningStorage) return;
+    setIsCleaningStorage(true);
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/storage/cleanup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targets })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || 'Storage cleanup failed');
+      }
+      const data = await res.json();
+      if (data.stats) setStorageStats(data.stats);
+      if (targets.includes('exports')) {
+        setQueue((prev) => prev.map((it) => (
+          it.savedToBackend && !it.savedToCustomDir && !it.backendDeleted
+            ? { ...it, savedToBackend: false, backendDeleted: true, stageText: it.status === 'completed' ? 'Backend copy cleared' : it.stageText }
+            : it
+        )));
+      }
+      const msg = `Freed ${data.freed_mb ?? 0} MB (${data.deleted_files ?? 0} file${data.deleted_files === 1 ? '' : 's'}) from backend storage.`;
+      setBatchNotice({ type: 'info', message: msg });
+      if (typeof showStudioToast === 'function') showStudioToast(msg, { type: 'success' });
+    } catch (e) {
+      const msg = `Cleanup failed: ${e.message || 'Unknown error'}`;
+      setBatchNotice({ type: 'error', message: msg });
+      if (typeof showStudioToast === 'function') showStudioToast(msg, { type: 'error' });
+    } finally {
+      setIsCleaningStorage(false);
+    }
+  };
+
   useEffect(() => {
     if (!isBatchModalOpen) return;
     (customPresets || []).forEach((p) => {
@@ -308,6 +387,8 @@ export const BatchExportModal = () => {
   const [isPaused, setIsPaused] = useState(false);
   const [isZipping, setIsZipping] = useState(false);
   const [batchNotice, setBatchNotice] = useState(null);
+  const [storageStats, setStorageStats] = useState(null);
+  const [isCleaningStorage, setIsCleaningStorage] = useState(false);
   const [activeTab, setActiveTab] = useState('preset'); // 'preset' | 'ai' | 'export'
   const [samplePhraseIdx, setSamplePhraseIdx] = useState(0);
 
@@ -439,6 +520,7 @@ export const BatchExportModal = () => {
       segments: currentEditorSegments,
       style: currentEditorStyle,
       activePresetId,
+      motionDirection: currentEditorMotionDirection,
       customPresets: storeCustomPresets,
       videoUrl: currentEditorVideoUrl,
       videoFilename: currentEditorVideoFilename,
@@ -510,6 +592,7 @@ export const BatchExportModal = () => {
             segments: (currentEditorSegments && currentEditorSegments.length > 0) ? currentEditorSegments : item.segments,
             style: resolvedStyle,
             presetId: resolvedPresetId,
+            motionDirection: currentEditorMotionDirection || item.motionDirection || null,
             hasCustomStyle: true,
             file: currentEditorVideoFile || item.file,
             videoUrl: currentEditorVideoUrl || item.videoUrl,
@@ -557,6 +640,7 @@ export const BatchExportModal = () => {
           segments: (currentEditorSegments && currentEditorSegments.length > 0) ? currentEditorSegments : [],
           style: resolvedStyle,
           presetId: resolvedPresetId,
+          motionDirection: currentEditorMotionDirection || null,
           hasCustomStyle: true,
           isFromExistingProject: Boolean(activeProjectId)
         };
@@ -584,6 +668,7 @@ export const BatchExportModal = () => {
                 segments: p.segments,
                 style: p.style ? sanitizeStyle(p.style) : item.style,
                 presetId: p.activePresetId || item.presetId,
+                motionDirection: p.motionDirection || item.motionDirection || null,
                 hasCustomStyle: Boolean(p.style || p.activePresetId),
                 width: p.width || p.videoWidth || item.width,
                 height: p.height || p.videoHeight || item.height,
@@ -637,6 +722,7 @@ export const BatchExportModal = () => {
               segments: full.segments,
               style: full.style ? sanitizeStyle(full.style) : it.style,
               presetId: full.activePresetId || it.presetId,
+              motionDirection: full.motionDirection || it.motionDirection || null,
               stageText: `Project captions ready (${full.segments.length} blocks)`
             };
           })
@@ -659,12 +745,20 @@ export const BatchExportModal = () => {
   }, [queue, selectedQueueId]);
 
   // Resolve effective subtitle style for an item (prefers custom project style if preserveProjectStyles is true, while applying explicit Tab 1/Tab 2 overrides)
+  const itemRequiresCanvasEngine = useCallback((item, effectiveStyle) => {
+    const layoutMode = effectiveStyle?.layoutMode || item?.style?.layoutMode || 'standard';
+    if (layoutMode === 'dynamic_grid' || layoutMode === 'ai_director') return true;
+    const segs = Array.isArray(item?.segments) ? item.segments : [];
+    return segs.some((seg) => seg?.gridMode === 'grid' || seg?.gridMode === 'custom');
+  }, []);
+
   const getEffectiveStyleForItem = useCallback((item, settings = globalSettings) => {
     const resolvedEmojiStyle = (settings.autoEmojiStyle === 'native' || settings.autoEmojiStyle === 'system')
       ? 'system'
       : 'apple';
 
     const buildStyleFromSettings = (baseStyle) => {
+      const isGridOrDirector = baseStyle?.layoutMode === 'dynamic_grid' || baseStyle?.layoutMode === 'ai_director';
       const merged = {
         ...baseStyle,
         fontSize: Math.round((baseStyle.fontSize || 34) * (settings.fontSizeMultiplier || 1.0)),
@@ -676,30 +770,33 @@ export const BatchExportModal = () => {
           ? settings.activeHighlightEnabled
           : baseStyle.activeHighlightEnabled
       };
-      if (settings.positionY !== null && settings.positionY !== undefined) {
-        merged.positionY = settings.positionY;
-      }
-      if (settings.inactiveOpacity !== null && settings.inactiveOpacity !== undefined) {
-        merged.inactiveOpacity = settings.inactiveOpacity;
-      }
-      if (settings.fontFamily) merged.fontFamily = settings.fontFamily;
-      if (settings.fontWeight) merged.fontWeight = settings.fontWeight;
-      if (settings.textTransform) merged.textTransform = settings.textTransform;
-      if (settings.textAlign) merged.textAlign = settings.textAlign;
-      if (settings.animationType) merged.animationType = settings.animationType;
-      if (settings.primaryColor) merged.primaryColor = settings.primaryColor;
-      if (settings.activeColor) merged.activeColor = settings.activeColor;
-      if (settings.strokeColor) merged.strokeColor = settings.strokeColor;
-      if (settings.strokeWidth !== null && settings.strokeWidth !== undefined) {
-        merged.strokeWidth = settings.strokeWidth;
-        merged.strokeEnabled = settings.strokeWidth > 0;
-      }
-      if (settings.backgroundColor) {
-        merged.backgroundColor = settings.backgroundColor;
-        merged.backgroundEnabled = settings.backgroundColor !== 'transparent';
-        if (settings.backgroundColor !== 'transparent') {
-          merged.backgroundPadding = merged.backgroundPadding || 12;
-          merged.borderRadius = merged.borderRadius || 8;
+      // Guard multi-role Dynamic Grid packs & AI Director styles from standard batch typography/color overrides
+      if (!isGridOrDirector) {
+        if (settings.positionY !== null && settings.positionY !== undefined) {
+          merged.positionY = settings.positionY;
+        }
+        if (settings.inactiveOpacity !== null && settings.inactiveOpacity !== undefined) {
+          merged.inactiveOpacity = settings.inactiveOpacity;
+        }
+        if (settings.fontFamily) merged.fontFamily = settings.fontFamily;
+        if (settings.fontWeight) merged.fontWeight = settings.fontWeight;
+        if (settings.textTransform) merged.textTransform = settings.textTransform;
+        if (settings.textAlign) merged.textAlign = settings.textAlign;
+        if (settings.animationType) merged.animationType = settings.animationType;
+        if (settings.primaryColor) merged.primaryColor = settings.primaryColor;
+        if (settings.activeColor) merged.activeColor = settings.activeColor;
+        if (settings.strokeColor) merged.strokeColor = settings.strokeColor;
+        if (settings.strokeWidth !== null && settings.strokeWidth !== undefined) {
+          merged.strokeWidth = settings.strokeWidth;
+          merged.strokeEnabled = settings.strokeWidth > 0;
+        }
+        if (settings.backgroundColor) {
+          merged.backgroundColor = settings.backgroundColor;
+          merged.backgroundEnabled = settings.backgroundColor !== 'transparent';
+          if (settings.backgroundColor !== 'transparent') {
+            merged.backgroundPadding = merged.backgroundPadding || 12;
+            merged.borderRadius = merged.borderRadius || 8;
+          }
         }
       }
       return sanitizeStyle(merged);
@@ -721,6 +818,23 @@ export const BatchExportModal = () => {
     const selectedPreset = getPresetById(presetId, customPresets) || PRESETS[0];
     return buildStyleFromSettings(selectedPreset.style);
   }, [globalSettings, customPresets]);
+
+  const queueRequiresCanvasEngine = useMemo(() => {
+    const globalPreset = getPresetById(globalSettings.presetId, customPresets);
+    if (globalPreset?.style?.layoutMode === 'dynamic_grid' || globalPreset?.style?.layoutMode === 'ai_director') {
+      return true;
+    }
+    return queue.some((it) => itemRequiresCanvasEngine(it, getEffectiveStyleForItem(it, globalSettings)));
+  }, [queue, globalSettings, customPresets, itemRequiresCanvasEngine, getEffectiveStyleForItem]);
+
+  useEffect(() => {
+    if (isBatchModalOpen && queueRequiresCanvasEngine && (globalSettings.engineType === 'ass' || globalSettings.engineType === 'dom')) {
+      setGlobalSettings((prev) => ({
+        ...prev,
+        engineType: backendAvailable ? 'hybrid' : 'client_canvas'
+      }));
+    }
+  }, [isBatchModalOpen, queueRequiresCanvasEngine, globalSettings.engineType, backendAvailable]);
 
   const sampleChunkIdx = Math.floor(previewTime / 2.4);
   const [previewW, previewH] = useMemo(() => {
@@ -772,6 +886,7 @@ export const BatchExportModal = () => {
     return createCaptionScene({
       style: finalStyle,
       segments: segmentsToRender,
+      motionDirection: selectedItem.motionDirection || null,
       canvasSize: { width: previewW, height: previewH, fps: selectedItem.fps || 30 },
       customDictionary,
       customEmphasisKeywords
@@ -1147,6 +1262,9 @@ export const BatchExportModal = () => {
     const targetItem = currentList.find((item) => item.id === id);
     revokeItemExportBlobUrl(targetItem);
     revokeItemVideoBlobUrl(targetItem);
+    if (targetItem?.savedToBackend && !targetItem?.savedToCustomDir && !targetItem?.backendDeleted && targetItem?.exportFilename) {
+      cleanupBackendExportFiles([targetItem.exportFilename]);
+    }
     setQueue((prev) => {
       const updated = prev.filter((item) => item.id !== id);
       if (selectedQueueId === id) {
@@ -1158,10 +1276,18 @@ export const BatchExportModal = () => {
 
   // Clear completed items
   const handleClearCompleted = () => {
-    getLiveQueue().filter((item) => item.status === 'completed').forEach((item) => {
+    const completedItems = getLiveQueue().filter((item) => item.status === 'completed');
+    const filesToClean = [];
+    completedItems.forEach((item) => {
       revokeItemExportBlobUrl(item);
       revokeItemVideoBlobUrl(item);
+      if (item.savedToBackend && !item.savedToCustomDir && !item.backendDeleted && item.exportFilename) {
+        filesToClean.push(item.exportFilename);
+      }
     });
+    if (filesToClean.length > 0) {
+      cleanupBackendExportFiles(filesToClean);
+    }
     setQueue((prev) => {
       const updated = prev.filter((item) => item.status !== 'completed');
       if (selectedQueueId && !updated.find((i) => i.id === selectedQueueId)) {
@@ -1175,10 +1301,17 @@ export const BatchExportModal = () => {
   const handleClearAll = () => {
     if (isProcessing || isTranscribingOnly) return;
     transcribeQueueRef.current = [];
+    const filesToClean = [];
     getLiveQueue().forEach((item) => {
       revokeItemExportBlobUrl(item);
       revokeItemVideoBlobUrl(item);
+      if (item.savedToBackend && !item.savedToCustomDir && !item.backendDeleted && item.exportFilename) {
+        filesToClean.push(item.exportFilename);
+      }
     });
+    if (filesToClean.length > 0) {
+      cleanupBackendExportFiles(filesToClean);
+    }
     setQueue([]);
     setSelectedQueueId(null);
   };
@@ -1187,9 +1320,25 @@ export const BatchExportModal = () => {
   const handleRetryItem = (id) => {
     const targetItem = getLiveQueue().find((item) => item.id === id);
     revokeItemExportBlobUrl(targetItem);
+    if (targetItem?.savedToBackend && !targetItem?.savedToCustomDir && !targetItem?.backendDeleted && targetItem?.exportFilename) {
+      cleanupBackendExportFiles([targetItem.exportFilename]);
+    }
     setQueue((prev) => prev.map((item) => {
       if (item.id === id) {
-        return { ...item, status: 'pending', progress: 0, stageText: 'Pending', error: null, exportUrl: null, exportDownloadUrl: null, exportBlob: null, savedToBackend: false };
+        return {
+          ...item,
+          status: 'pending',
+          progress: 0,
+          stageText: 'Pending',
+          error: null,
+          exportUrl: null,
+          exportDownloadUrl: null,
+          exportBlob: null,
+          savedPath: null,
+          savedToCustomDir: false,
+          backendDeleted: false,
+          savedToBackend: false
+        };
       }
       return item;
     }));
@@ -1423,6 +1572,7 @@ export const BatchExportModal = () => {
           segments: styledSegments,
           style: finalStyle,
           activePresetId: latestItem.presetId || settings.presetId,
+          ...(latestItem.motionDirection !== undefined ? { motionDirection: latestItem.motionDirection } : {}),
           videoFilename: uploadedToBackend ? backendFilename : null,
           width: latestItem.width,
           height: latestItem.height,
@@ -1618,6 +1768,7 @@ export const BatchExportModal = () => {
             segments: styledSegments,
             style: finalStyle,
             activePresetId: latestItem.presetId || activeGlobalSettings.presetId,
+            ...(latestItem.motionDirection !== undefined ? { motionDirection: latestItem.motionDirection } : {}),
             videoFilename: uploadedToBackend ? backendFilename : null,
             width: latestItem.width,
             height: latestItem.height,
@@ -1674,9 +1825,13 @@ export const BatchExportModal = () => {
         }
 
         // STEP 5: Render Video (Hybrid Studio Overlay | Client Canvas | Backend ASS / DOM)
-        const resolvedEngine = (activeGlobalSettings.engineType === 'hybrid' && !backendAvailable)
+        const itemNeedsCanvas = itemRequiresCanvasEngine(latestItem, finalStyle);
+        let resolvedEngine = (activeGlobalSettings.engineType === 'hybrid' && !backendAvailable)
           ? 'client_canvas'
           : (activeGlobalSettings.engineType || 'hybrid');
+        if (itemNeedsCanvas && (resolvedEngine === 'ass' || resolvedEngine === 'dom')) {
+          resolvedEngine = backendAvailable ? 'hybrid' : 'client_canvas';
+        }
 
         updateItemState({
           status: 'rendering',
@@ -1691,6 +1846,12 @@ export const BatchExportModal = () => {
         let exportedBlobData = null;
         let savedExportFilename = finalOutputFilename;
         let savedToBackend = false;
+        let savedPath = null;
+        let savedToCustomDir = false;
+
+        const outputDir = (activeGlobalSettings.outputDir || '').trim();
+        const autoCleanup = activeGlobalSettings.autoCleanupBackendExports !== false;
+        const autoDownload = Boolean(activeGlobalSettings.autoDownloadOnComplete);
 
         const sanitizedFinalStyle = sanitizeStyle(finalStyle);
         const itemIsAudioOnly = Boolean(
@@ -1707,6 +1868,12 @@ export const BatchExportModal = () => {
               sanitizedFinalStyle.fontStyle || 'normal'
             ).catch(() => {});
           }
+          if (itemNeedsCanvas) {
+            await ensureFontPackLoaded(sanitizedFinalStyle).catch(() => {});
+          }
+          if (latestItem.motionDirection) {
+            await ensureMotionDirectionFontsLoaded(latestItem.motionDirection).catch(() => {});
+          }
           const overlayBlob = await exportTransparentCaptionTrack({
             width: exportW,
             height: exportH,
@@ -1714,6 +1881,7 @@ export const BatchExportModal = () => {
             duration: transDuration,
             segments: styledSegments,
             style: sanitizedFinalStyle,
+            motionDirection: latestItem.motionDirection || null,
             customDictionary,
             customEmphasisKeywords,
             isAudioOnly: itemIsAudioOnly,
@@ -1742,6 +1910,9 @@ export const BatchExportModal = () => {
             formData.append('linked_path', latestItem.linkedPath);
           }
           formData.append('output_filename', finalOutputFilename);
+          if (outputDir) {
+            formData.append('output_dir', outputDir);
+          }
           formData.append('width', String(exportW));
           formData.append('height', String(exportH));
           formData.append('fps', String(fpsToUse));
@@ -1750,6 +1921,9 @@ export const BatchExportModal = () => {
           formData.append('brightness', String((latestItem.brightness ?? 100) / 100));
           formData.append('contrast', String((latestItem.contrast ?? 100) / 100));
           formData.append('video_duration', String(transDuration));
+          if (latestItem.motionDirection) {
+            formData.append('motion_direction', JSON.stringify(latestItem.motionDirection));
+          }
           if (itemSerializedClips) {
             formData.append('video_clips', JSON.stringify(itemSerializedClips));
           }
@@ -1818,16 +1992,20 @@ export const BatchExportModal = () => {
 
           activeJobIdRef.current = null;
           const returnedUrl = renderResult?.download_url || renderData?.download_url || '';
-          const urlFilename = returnedUrl ? decodeURIComponent(returnedUrl.split('/').pop() || '') : '';
+          savedPath = renderResult?.saved_path || renderData?.saved_path || null;
+          savedToCustomDir = Boolean(renderResult?.saved_to_custom_dir ?? renderData?.saved_to_custom_dir ?? outputDir);
+          const urlFilename = (!savedToCustomDir && returnedUrl) ? decodeURIComponent(returnedUrl.split('/').pop() || '') : '';
           savedExportFilename = renderResult?.export_filename || renderData?.export_filename || urlFilename || finalOutputFilename;
-          savedToBackend = true;
-          exportDownloadUrl = `${BACKEND_URL}/static/exports/${encodeURIComponent(savedExportFilename)}`;
+          savedToBackend = !savedToCustomDir;
+          exportDownloadUrl = savedToCustomDir
+            ? (returnedUrl ? `${BACKEND_URL}${returnedUrl}` : '')
+            : `${BACKEND_URL}/static/exports/${encodeURIComponent(savedExportFilename)}`;
           exportBlobUrl = exportDownloadUrl;
 
         } else if (resolvedEngine === 'client_canvas') {
-          const clientQuality = globalSettings.videoQuality === 'crf18'
+          const clientQuality = activeGlobalSettings.videoQuality === 'crf18'
             ? 'very_high'
-            : (globalSettings.videoQuality === 'crf26' ? 'medium' : 'high');
+            : (activeGlobalSettings.videoQuality === 'crf26' ? 'medium' : 'high');
 
           const targetDuration = transDuration;
           const exporter = new ClientSceneExporter({
@@ -1854,6 +2032,7 @@ export const BatchExportModal = () => {
               videoClips: itemHasClipEdits ? item.videoClips : null,
               segments: styledSegments,
               style: finalStyle,
+              motionDirection: latestItem.motionDirection || null,
               customDictionary,
               customEmphasisKeywords,
               brightness: item.brightness ?? 100,
@@ -1879,31 +2058,46 @@ export const BatchExportModal = () => {
           if (isCancelledRef.current) break;
 
           revokeItemExportBlobUrl(item);
-          exportBlobUrl = URL.createObjectURL(renderedBlob);
-          exportDownloadUrl = exportBlobUrl;
-          exportedBlobData = renderedBlob;
 
-          // Save rendered MP4 to backend storage for batch ZIP archive capability
-          try {
-            const formData = new FormData();
-            formData.append('file', renderedBlob, finalOutputFilename);
-            formData.append('filename', finalOutputFilename);
-            const saveRes = await fetch(`${BACKEND_URL}/api/batch/save-export`, {
-              method: 'POST',
-              body: formData
-            });
-            if (saveRes.ok) {
-              const saveData = await saveRes.json();
-              if (saveData.filename) {
-                savedExportFilename = saveData.filename;
+          if (outputDir && backendAvailable) {
+            try {
+              const formData = new FormData();
+              formData.append('file', renderedBlob, finalOutputFilename);
+              formData.append('filename', finalOutputFilename);
+              formData.append('output_dir', outputDir);
+              const saveRes = await fetch(`${BACKEND_URL}/api/batch/save-export`, {
+                method: 'POST',
+                body: formData
+              });
+              if (saveRes.ok) {
+                const saveData = await saveRes.json();
+                if (saveData.filename) {
+                  savedExportFilename = saveData.filename;
+                }
+                savedPath = saveData.saved_path || null;
+                savedToCustomDir = Boolean(saveData.saved_to_custom_dir);
+                savedToBackend = !savedToCustomDir;
+                exportDownloadUrl = saveData.download_url ? `${BACKEND_URL}${saveData.download_url}` : '';
+                exportBlobUrl = exportDownloadUrl;
+                exportedBlobData = null;
+              } else {
+                exportBlobUrl = URL.createObjectURL(renderedBlob);
+                exportDownloadUrl = exportBlobUrl;
+                exportedBlobData = renderedBlob;
               }
-              if (saveData.download_url) {
-                exportDownloadUrl = `${BACKEND_URL}${saveData.download_url}`;
-              }
-              savedToBackend = true;
+            } catch (saveErr) {
+              console.warn('Failed to write client export directly to output folder:', saveErr);
+              exportBlobUrl = URL.createObjectURL(renderedBlob);
+              exportDownloadUrl = exportBlobUrl;
+              exportedBlobData = renderedBlob;
             }
-          } catch (saveErr) {
-            console.warn('Failed to save client export to backend for ZIP packaging:', saveErr);
+          } else {
+            // Keep rendered MP4 purely in browser memory until user downloads or requests ZIP (0 bytes in backend/storage/exports)
+            exportBlobUrl = URL.createObjectURL(renderedBlob);
+            exportDownloadUrl = exportBlobUrl;
+            exportedBlobData = renderedBlob;
+            savedToBackend = false;
+            savedToCustomDir = false;
           }
 
         } else {
@@ -1920,12 +2114,13 @@ export const BatchExportModal = () => {
             width: exportW,
             height: exportH,
             video_duration: transDuration,
-            encoder_mode: globalSettings.encoderMode || 'gpu_nvenc',
-            engine_type: globalSettings.engineType === 'dom' ? 'dom' : 'ass',
+            encoder_mode: activeGlobalSettings.encoderMode || 'gpu_nvenc',
+            engine_type: activeGlobalSettings.engineType === 'dom' ? 'dom' : 'ass',
             preview_metrics: previewMetrics,
             output_filename: finalOutputFilename,
+            output_dir: outputDir || null,
             fps: fpsToUse,
-            video_quality: globalSettings.videoQuality || 'crf18',
+            video_quality: activeGlobalSettings.videoQuality || 'crf18',
             brightness: (item.brightness ?? 100) / 100,
             contrast: (item.contrast ?? 100) / 100,
             ...(itemSerializedClips ? { video_clips: itemSerializedClips } : {})
@@ -2003,27 +2198,39 @@ export const BatchExportModal = () => {
 
           activeJobIdRef.current = null;
           const returnedUrl = renderResult?.download_url || renderData?.download_url || '';
-          const urlFilename = returnedUrl ? decodeURIComponent(returnedUrl.split('/').pop() || '') : '';
+          savedPath = renderResult?.saved_path || renderData?.saved_path || null;
+          savedToCustomDir = Boolean(renderResult?.saved_to_custom_dir ?? renderData?.saved_to_custom_dir ?? outputDir);
+          const urlFilename = (!savedToCustomDir && returnedUrl) ? decodeURIComponent(returnedUrl.split('/').pop() || '') : '';
           savedExportFilename = renderResult?.export_filename || renderData?.export_filename || urlFilename || finalOutputFilename;
-          savedToBackend = true;
-          exportDownloadUrl = `${BACKEND_URL}/static/exports/${encodeURIComponent(savedExportFilename)}`;
+          savedToBackend = !savedToCustomDir;
+          exportDownloadUrl = savedToCustomDir
+            ? (returnedUrl ? `${BACKEND_URL}${returnedUrl}` : '')
+            : `${BACKEND_URL}/static/exports/${encodeURIComponent(savedExportFilename)}`;
           exportBlobUrl = exportDownloadUrl;
         }
 
         if (isCancelledRef.current) break;
 
         // Mark item completed
-        updateItemState({
+        const completedPatch = {
           status: 'completed',
           progress: 100,
-          stageText: 'Export Complete!',
+          stageText: savedToCustomDir ? 'Saved to output folder!' : 'Export Complete!',
           exportUrl: exportBlobUrl,
           exportDownloadUrl: exportDownloadUrl,
           exportBlob: exportedBlobData,
           exportFilename: savedExportFilename,
+          savedPath,
+          savedToCustomDir,
           savedToBackend,
+          backendDeleted: false,
           segments: styledSegments
-        });
+        };
+        updateItemState(completedPatch);
+
+        if (!savedToCustomDir && autoDownload) {
+          await handleDownloadItem({ ...latestItem, ...completedPatch }, { deleteAfter: autoCleanup });
+        }
 
       } catch (err) {
         if (isCancelledRef.current || err.message?.toLowerCase().includes('cancel')) {
@@ -2046,13 +2253,19 @@ export const BatchExportModal = () => {
       isProcessingRef.current = false;
       setIsProcessing(false);
       setIsPaused(false);
+      fetchStorageStats();
     }
   };
 
-  // Download Individual Video File
-  const handleDownloadItem = async (item) => {
+  // Download Individual Video File (or open directly if saved to a custom folder)
+  const handleDownloadItem = async (item, options = {}) => {
     if (!item) return;
     try {
+      if (item.savedToCustomDir && item.savedPath) {
+        await openLocalFolder(globalSettings.outputDir, item.savedPath);
+        return;
+      }
+
       const cleanFname = (item.exportFilename || item.name.replace(/\.[^/.]+$/, '') + '_captioned.mp4').replace(/[/\\?%*:|"<>]/g, '');
       if (item.exportUrl && item.exportUrl.startsWith('blob:')) {
         const a = document.createElement('a');
@@ -2063,7 +2276,21 @@ export const BatchExportModal = () => {
         document.body.removeChild(a);
         return;
       }
-      const downloadUrl = `${BACKEND_URL}/api/download/${encodeURIComponent(cleanFname)}`;
+
+      if (item.backendDeleted) {
+        const msg = `"${cleanFname}" was already downloaded and its temporary backend copy was freed. Click Retry to re-export if needed.`;
+        setBatchNotice({ type: 'info', message: msg });
+        if (typeof showStudioToast === 'function') showStudioToast(msg, { type: 'info' });
+        return;
+      }
+
+      const liveSettings = useEditorStore.getState().batchGlobalSettings || globalSettings;
+      const shouldDelete = options.deleteAfter ?? (
+        liveSettings.autoCleanupBackendExports !== false
+        && Boolean(item.savedToBackend)
+        && !item.savedToCustomDir
+      );
+      const downloadUrl = `${BACKEND_URL}/api/download/${encodeURIComponent(cleanFname)}${shouldDelete ? '?delete_after=1' : ''}`;
       const res = await fetch(downloadUrl);
       if (!res.ok) {
         throw new Error(`File "${cleanFname}" is not available on backend disk (${res.status})`);
@@ -2077,6 +2304,15 @@ export const BatchExportModal = () => {
       a.click();
       document.body.removeChild(a);
       setTimeout(() => window.URL.revokeObjectURL(blobUrl), 10000);
+
+      if (shouldDelete) {
+        setQueue((prev) => prev.map((it) => (
+          it.id === item.id
+            ? { ...it, backendDeleted: true, savedToBackend: false, stageText: 'Downloaded (backend copy freed)' }
+            : it
+        )));
+        setTimeout(() => fetchStorageStats(), 400);
+      }
     } catch (e) {
       console.error('Failed to download video file:', e);
       const msg = `Could not download video: ${e.message}`;
@@ -2092,11 +2328,25 @@ export const BatchExportModal = () => {
 
     setBatchNotice(null);
     setIsZipping(true);
+    const tempUploadedFilenames = [];
+    const backendExportFilenames = [];
+    const customFilePaths = [];
+    const includedItemIds = [];
+
     try {
       const filenames = [];
 
-      // Ensure all completed exports exist in backend EXPORTS_DIR and collect exact server filenames
+      // Collect existing custom-folder paths, backend filenames, or upload client blobs temporarily to zip
       for (const item of completed) {
+        if (item.savedToCustomDir && item.savedPath) {
+          customFilePaths.push(item.savedPath);
+          includedItemIds.push(item.id);
+          continue;
+        }
+        if (item.backendDeleted && !(item.exportBlob || (item.exportUrl && item.exportUrl.startsWith('blob:')))) {
+          continue;
+        }
+
         let resolvedExportFilename = item.exportFilename || null;
 
         if (!item.savedToBackend) {
@@ -2123,33 +2373,34 @@ export const BatchExportModal = () => {
                 if (saveData.filename) {
                   resolvedExportFilename = saveData.filename;
                 }
-                setQueue((prev) => prev.map((it) => (
-                  it.id === item.id
-                    ? {
-                        ...it,
-                        exportFilename: resolvedExportFilename,
-                        savedToBackend: true,
-                        exportDownloadUrl: saveData.download_url ? `${BACKEND_URL}${saveData.download_url}` : it.exportDownloadUrl
-                      }
-                    : it
-                )));
+                tempUploadedFilenames.push(resolvedExportFilename);
               }
             } catch (_) {}
           }
         }
 
-        if (resolvedExportFilename && !isTempOrGeneratedName(resolvedExportFilename)) {
-          filenames.push(resolvedExportFilename);
-        } else {
-          const candidate = (!isTempOrGeneratedName(item.originalFilename) && item.originalFilename)
-            || (item.file && !isTempOrGeneratedName(item.file.name) && item.file.name)
-            || (item.linkedPath && !isTempOrGeneratedName(item.linkedPath.split(/[/\\]/).pop()) && item.linkedPath.split(/[/\\]/).pop())
-            || (!isTempOrGeneratedName(item.projectTitle) ? item.projectTitle : null)
-            || (!isTempOrGeneratedName(item.name) ? item.name : 'video');
-          let clean = candidate.replace(/\.[^/.]+$/, '').replace(/[/\\?%*:|"<>]/g, '').trim() || 'video';
-          clean = clean.replace(/_captioned$/i, '');
-          filenames.push(`${clean}_captioned.mp4`);
+        const targetName = (resolvedExportFilename && !isTempOrGeneratedName(resolvedExportFilename))
+          ? resolvedExportFilename
+          : (() => {
+              const candidate = (!isTempOrGeneratedName(item.originalFilename) && item.originalFilename)
+                || (item.file && !isTempOrGeneratedName(item.file.name) && item.file.name)
+                || (item.linkedPath && !isTempOrGeneratedName(item.linkedPath.split(/[/\\]/).pop()) && item.linkedPath.split(/[/\\]/).pop())
+                || (!isTempOrGeneratedName(item.projectTitle) ? item.projectTitle : null)
+                || (!isTempOrGeneratedName(item.name) ? item.name : 'video');
+              let clean = candidate.replace(/\.[^/.]+$/, '').replace(/[/\\?%*:|"<>]/g, '').trim() || 'video';
+              clean = clean.replace(/_captioned$/i, '');
+              return `${clean}_captioned.mp4`;
+            })();
+
+        filenames.push(targetName);
+        if (item.savedToBackend && !item.savedToCustomDir) {
+          backendExportFilenames.push(targetName);
+          includedItemIds.push(item.id);
         }
+      }
+
+      if (filenames.length === 0 && customFilePaths.length === 0) {
+        throw new Error('No export files remain on disk to zip (already downloaded and freed).');
       }
 
       const res = await fetch(`${BACKEND_URL}/api/batch/zip-exports`, {
@@ -2157,6 +2408,7 @@ export const BatchExportModal = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           filenames,
+          file_paths: customFilePaths,
           zip_name: `AutoCaption_Batch_${Date.now()}.zip`
         })
       });
@@ -2168,7 +2420,7 @@ export const BatchExportModal = () => {
 
       const data = await res.json();
       if (data.zip_filename) {
-        const zipDownloadUrl = `${BACKEND_URL}/api/download/${encodeURIComponent(data.zip_filename)}`;
+        const zipDownloadUrl = `${BACKEND_URL}/api/download/${encodeURIComponent(data.zip_filename)}?delete_after=1`;
         const zipRes = await fetch(zipDownloadUrl);
         if (!zipRes.ok) {
           throw new Error(`ZIP download failed with status ${zipRes.status}`);
@@ -2182,6 +2434,25 @@ export const BatchExportModal = () => {
         a.click();
         document.body.removeChild(a);
         setTimeout(() => window.URL.revokeObjectURL(blobUrl), 10000);
+
+        const liveSettings = useEditorStore.getState().batchGlobalSettings || globalSettings;
+        const autoClean = liveSettings.autoCleanupBackendExports !== false;
+        const toCleanup = autoClean
+          ? [...tempUploadedFilenames, ...backendExportFilenames]
+          : tempUploadedFilenames;
+
+        if (toCleanup.length > 0) {
+          await cleanupBackendExportFiles(toCleanup);
+        }
+        if (autoClean && backendExportFilenames.length > 0) {
+          const cleanedIdSet = new Set(includedItemIds);
+          setQueue((prev) => prev.map((it) => (
+            cleanedIdSet.has(it.id) && it.savedToBackend && !it.savedToCustomDir
+              ? { ...it, backendDeleted: true, savedToBackend: false, stageText: 'Zipped & backend freed' }
+              : it
+          )));
+        }
+        setTimeout(() => fetchStorageStats(), 400);
       }
     } catch (err) {
       console.error('Error generating batch ZIP:', err);
@@ -2602,7 +2873,26 @@ export const BatchExportModal = () => {
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                {completedCount > 0 && (
+                {completedCount > 0 && globalSettings.outputDir && queue.some((i) => i.status === 'completed' && i.savedToCustomDir) && (
+                  <button
+                    onClick={() => openLocalFolder(globalSettings.outputDir).catch(() => {})}
+                    className="btn-secondary"
+                    style={{
+                      fontSize: '11px',
+                      padding: '4px 10px',
+                      borderColor: 'rgba(16, 185, 129, 0.4)',
+                      backgroundColor: 'rgba(16, 185, 129, 0.1)',
+                      color: '#10B981',
+                      fontWeight: '700'
+                    }}
+                    title="Open output folder in Explorer"
+                  >
+                    <FolderOpen size={11} />
+                    <span>Open Folder</span>
+                  </button>
+                )}
+
+                {completedCount > 0 && queue.some((i) => i.status === 'completed' && (!i.backendDeleted || i.savedToCustomDir || i.exportBlob || (i.exportUrl && i.exportUrl.startsWith('blob:')))) && (
                   <button
                     onClick={handleDownloadAllZip}
                     disabled={isZipping}
@@ -2894,18 +3184,46 @@ export const BatchExportModal = () => {
                           )}
 
                           {isItemDone && (
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleDownloadItem(item);
-                              }}
-                              className="btn-primary"
-                              style={{ padding: '3px 8px', fontSize: '10px', backgroundColor: '#10B981', borderColor: '#10B981' }}
-                              title="Download MP4"
-                            >
-                              <Download size={11} />
-                              <span>Save</span>
-                            </button>
+                            item.savedToCustomDir ? (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDownloadItem(item);
+                                }}
+                                className="btn-primary"
+                                style={{ padding: '3px 8px', fontSize: '10px', backgroundColor: '#10B981', borderColor: '#10B981' }}
+                                title={item.savedPath || 'Reveal in output folder'}
+                              >
+                                <FolderOpen size={11} />
+                                <span>Open</span>
+                              </button>
+                            ) : item.backendDeleted && !(item.exportUrl && item.exportUrl.startsWith('blob:')) ? (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleRetryItem(item.id);
+                                }}
+                                className="btn-secondary"
+                                style={{ padding: '3px 7px', fontSize: '10px' }}
+                                title="Downloaded & backend copy freed. Click to re-export"
+                              >
+                                <RotateCcw size={11} />
+                                <span>Re-export</span>
+                              </button>
+                            ) : (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDownloadItem(item);
+                                }}
+                                className="btn-primary"
+                                style={{ padding: '3px 8px', fontSize: '10px', backgroundColor: '#10B981', borderColor: '#10B981' }}
+                                title="Download MP4"
+                              >
+                                <Download size={11} />
+                                <span>Save</span>
+                              </button>
+                            )
                           )}
 
                           {isItemError && (
@@ -3030,6 +3348,61 @@ export const BatchExportModal = () => {
                   );
                 })
               )}
+            </div>
+
+            {/* COMPACT OUTPUT FOLDER QUICK BAR */}
+            <div
+              style={{
+                padding: '7px 16px',
+                borderTop: '1px solid var(--border-subtle)',
+                backgroundColor: 'var(--bg-surface)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px'
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: 1 }}>
+                <Folder size={12} color={globalSettings.outputDir ? '#10B981' : '#A855F7'} style={{ flexShrink: 0 }} />
+                <span
+                  style={{
+                    fontSize: '10.5px',
+                    color: globalSettings.outputDir ? '#10B981' : 'var(--text-secondary)',
+                    fontWeight: globalSettings.outputDir ? '600' : '500',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap'
+                  }}
+                  title={globalSettings.outputDir || 'No custom folder selected — temporary backend copies auto-delete after download'}
+                >
+                  {globalSettings.outputDir
+                    ? `Direct Save: ${globalSettings.outputDir}`
+                    : `Output: Browser Download (${globalSettings.autoCleanupBackendExports !== false ? 'Auto-clean ON' : 'Temp Backend'})`}
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                <button
+                  type="button"
+                  onClick={handleChooseOutputFolder}
+                  disabled={!backendAvailable || isProcessing}
+                  className="btn-secondary"
+                  style={{ fontSize: '10px', padding: '3px 8px' }}
+                  title="Choose a local folder on your PC to save exports directly (0 MB in backend)"
+                >
+                  Choose Folder
+                </button>
+                {globalSettings.outputDir && (
+                  <button
+                    type="button"
+                    onClick={() => openLocalFolder(globalSettings.outputDir).catch(() => {})}
+                    className="btn-ghost"
+                    style={{ fontSize: '10px', padding: '3px 6px', color: '#10B981' }}
+                    title="Open output folder"
+                  >
+                    <FolderOpen size={12} />
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* BOTTOM BATCH PROCESS TRIGGER */}
@@ -4581,6 +4954,159 @@ export const BatchExportModal = () => {
               {/* TAB 3: EXPORT FORMAT, QUALITY & HARDWARE ENGINES */}
               {activeTab === 'export' && (
                 <>
+                  {/* Export Destination & Backend Disk Space */}
+                  <div
+                    style={{
+                      padding: '10px',
+                      borderRadius: 'var(--radius-md)',
+                      border: globalSettings.outputDir ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid var(--border-subtle)',
+                      backgroundColor: globalSettings.outputDir ? 'rgba(16, 185, 129, 0.06)' : 'var(--bg-surface)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                      <label style={{ fontSize: '11px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.5px', color: 'var(--text-tertiary)' }}>
+                        Export Destination & Disk Space
+                      </label>
+                      {globalSettings.outputDir && (
+                        <span style={{ fontSize: '9px', fontWeight: '700', color: '#10B981', backgroundColor: 'rgba(16, 185, 129, 0.12)', padding: '2px 6px', borderRadius: '4px' }}>
+                          Direct to PC • 0 MB backend
+                        </span>
+                      )}
+                    </div>
+
+                    <div
+                      style={{
+                        padding: '6px 8px',
+                        borderRadius: 'var(--radius-sm)',
+                        backgroundColor: 'var(--bg-canvas)',
+                        border: '1px solid var(--border-subtle)',
+                        fontSize: '10.5px',
+                        color: globalSettings.outputDir ? 'var(--text-primary)' : 'var(--text-tertiary)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap'
+                      }}
+                      title={globalSettings.outputDir || 'Default: Browser Download (temporary backend storage)'}
+                    >
+                      {globalSettings.outputDir || 'Default: Browser Download (temp backend)'}
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <button
+                        type="button"
+                        onClick={handleChooseOutputFolder}
+                        disabled={!backendAvailable || isProcessing}
+                        className="btn-secondary"
+                        style={{ flex: 1, fontSize: '10.5px', padding: '5px 8px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}
+                      >
+                        <Folder size={12} color="#A855F7" />
+                        <span>Choose Folder</span>
+                      </button>
+                      {globalSettings.outputDir && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => openLocalFolder(globalSettings.outputDir).catch(() => {})}
+                            className="btn-secondary"
+                            style={{ fontSize: '10.5px', padding: '5px 8px', display: 'flex', alignItems: 'center', gap: '4px', color: '#10B981' }}
+                            title="Open output folder"
+                          >
+                            <FolderOpen size={12} />
+                            <span>Open</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setGlobalSettings({ outputDir: '' })}
+                            disabled={isProcessing}
+                            className="btn-ghost"
+                            style={{ fontSize: '10.5px', padding: '5px 8px', color: 'var(--text-tertiary)' }}
+                            title="Clear custom folder"
+                          >
+                            Clear
+                          </button>
+                        </>
+                      )}
+                    </div>
+
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '7px', cursor: 'pointer', fontSize: '10.5px', color: 'var(--text-primary)' }}>
+                      <input
+                        type="checkbox"
+                        checked={globalSettings.autoCleanupBackendExports !== false}
+                        onChange={(e) => setGlobalSettings({ autoCleanupBackendExports: e.target.checked })}
+                        style={{ accentColor: '#A855F7', width: '13px', height: '13px' }}
+                      />
+                      <span>Auto-delete backend temp exports after download / ZIP</span>
+                    </label>
+
+                    {!globalSettings.outputDir && (
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '7px', cursor: 'pointer', fontSize: '10.5px', color: 'var(--text-primary)' }}>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(globalSettings.autoDownloadOnComplete)}
+                          onChange={(e) => setGlobalSettings({ autoDownloadOnComplete: e.target.checked })}
+                          style={{ accentColor: '#A855F7', width: '13px', height: '13px' }}
+                        />
+                        <span>Auto-download each video &amp; free backend space immediately</span>
+                      </label>
+                    )}
+
+                    {backendAvailable && (
+                      <div
+                        style={{
+                          paddingTop: '6px',
+                          borderTop: '1px solid var(--border-subtle)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '6px'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px', color: 'var(--text-secondary)' }}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <HardDrive size={11} color="#A855F7" />
+                            <span>
+                              Exports: <strong>{storageStats?.exports?.mb ?? 0} MB</strong>
+                              {' • '}
+                              Unused Uploads: <strong>{storageStats?.unused_uploads?.mb ?? 0} MB</strong>
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={fetchStorageStats}
+                            className="btn-ghost"
+                            style={{ padding: '2px', color: 'var(--text-tertiary)' }}
+                            title="Refresh backend storage stats"
+                          >
+                            <RefreshCw size={11} />
+                          </button>
+                        </div>
+
+                        <div style={{ display: 'flex', gap: '6px' }}>
+                          <button
+                            type="button"
+                            onClick={() => handleCleanBackendStorage(['exports'])}
+                            disabled={isCleaningStorage || isProcessing || !(storageStats?.exports?.bytes > 0)}
+                            className="btn-secondary"
+                            style={{ flex: 1, fontSize: '10px', padding: '4px 6px' }}
+                          >
+                            Clear Exports
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCleanBackendStorage(['unused_uploads'])}
+                            disabled={isCleaningStorage || isProcessing || !(storageStats?.unused_uploads?.bytes > 0)}
+                            className="btn-secondary"
+                            style={{ flex: 1, fontSize: '10px', padding: '4px 6px' }}
+                          >
+                            Clear Unused Uploads
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
                   {/* Render Engine Selector */}
                   <div>
                     <label style={{ fontSize: '11px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.5px', color: 'var(--text-tertiary)', display: 'block', marginBottom: '6px' }}>
@@ -4631,41 +5157,73 @@ export const BatchExportModal = () => {
                       </div>
 
                       <div
-                        onClick={() => setGlobalSettings((prev) => ({ ...prev, engineType: 'ass' }))}
+                        onClick={() => !queueRequiresCanvasEngine && setGlobalSettings((prev) => ({ ...prev, engineType: 'ass' }))}
                         style={{
                           padding: '8px 10px',
                           borderRadius: 'var(--radius-md)',
                           border: globalSettings.engineType === 'ass' ? '2px solid #A855F7' : '1px solid var(--border-subtle)',
                           backgroundColor: globalSettings.engineType === 'ass' ? 'rgba(168, 85, 247, 0.08)' : 'var(--bg-surface)',
-                          cursor: 'pointer'
+                          cursor: queueRequiresCanvasEngine ? 'not-allowed' : 'pointer',
+                          opacity: queueRequiresCanvasEngine ? 0.42 : 1
                         }}
+                        title={queueRequiresCanvasEngine ? 'Disabled: queue contains Dynamic Grid / AI Director items' : 'Hardware libass subtitle burn-in'}
                       >
-                        <div style={{ fontSize: '11px', fontWeight: '700', color: globalSettings.engineType === 'ass' ? '#A855F7' : 'var(--text-primary)' }}>
-                          ⚡ ASS Fast Burn (FFmpeg)
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <span style={{ fontSize: '11px', fontWeight: '700', color: globalSettings.engineType === 'ass' ? '#A855F7' : 'var(--text-primary)' }}>
+                            ⚡ ASS Fast Burn (FFmpeg)
+                          </span>
+                          {queueRequiresCanvasEngine && (
+                            <span style={{ fontSize: '8px', fontWeight: '700', color: '#F3D06B', backgroundColor: 'rgba(243, 208, 107, 0.14)', padding: '1px 5px', borderRadius: '4px' }}>
+                              DISABLED
+                            </span>
+                          )}
                         </div>
                         <div style={{ fontSize: '10px', color: 'var(--text-tertiary)', marginTop: '2px' }}>
-                          Hardware libass subtitle burn-in
+                          {queueRequiresCanvasEngine ? 'Unavailable for Dynamic Grid / AI Director' : 'Hardware libass subtitle burn-in'}
                         </div>
                       </div>
 
                       <div
-                        onClick={() => setGlobalSettings((prev) => ({ ...prev, engineType: 'dom' }))}
+                        onClick={() => !queueRequiresCanvasEngine && setGlobalSettings((prev) => ({ ...prev, engineType: 'dom' }))}
                         style={{
                           padding: '8px 10px',
                           borderRadius: 'var(--radius-md)',
                           border: globalSettings.engineType === 'dom' ? '2px solid #A855F7' : '1px solid var(--border-subtle)',
                           backgroundColor: globalSettings.engineType === 'dom' ? 'rgba(168, 85, 247, 0.08)' : 'var(--bg-surface)',
-                          cursor: 'pointer'
+                          cursor: queueRequiresCanvasEngine ? 'not-allowed' : 'pointer',
+                          opacity: queueRequiresCanvasEngine ? 0.42 : 1
                         }}
+                        title={queueRequiresCanvasEngine ? 'Disabled: queue contains Dynamic Grid / AI Director items' : 'Server-side headless Chrome frame renderer'}
                       >
-                        <div style={{ fontSize: '11px', fontWeight: '700', color: globalSettings.engineType === 'dom' ? '#A855F7' : 'var(--text-primary)' }}>
-                          🌐 Backend Chrome DOM Engine
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <span style={{ fontSize: '11px', fontWeight: '700', color: globalSettings.engineType === 'dom' ? '#A855F7' : 'var(--text-primary)' }}>
+                            🌐 Backend Chrome DOM Engine
+                          </span>
+                          {queueRequiresCanvasEngine && (
+                            <span style={{ fontSize: '8px', fontWeight: '700', color: '#F3D06B', backgroundColor: 'rgba(243, 208, 107, 0.14)', padding: '1px 5px', borderRadius: '4px' }}>
+                              DISABLED
+                            </span>
+                          )}
                         </div>
                         <div style={{ fontSize: '10px', color: 'var(--text-tertiary)', marginTop: '2px' }}>
-                          Server-side headless Chrome frame renderer
+                          {queueRequiresCanvasEngine ? 'Unavailable for Dynamic Grid / AI Director' : 'Server-side headless Chrome frame renderer'}
                         </div>
                       </div>
                     </div>
+                    {queueRequiresCanvasEngine && (
+                      <div style={{
+                        marginTop: '6px',
+                        padding: '7px 9px',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'rgba(243, 208, 107, 0.1)',
+                        border: '1px solid rgba(243, 208, 107, 0.35)',
+                        fontSize: '10px',
+                        color: '#F3D06B',
+                        lineHeight: '1.35'
+                      }}>
+                        Queue contains Dynamic Grid / AI Director items — ASS &amp; legacy DOM engines are disabled and routed to <strong>Hybrid Studio</strong> or <strong>Client Canvas</strong>.
+                      </div>
+                    )}
                   </div>
 
                   {/* Hardware Acceleration Mode (for Backend) */}

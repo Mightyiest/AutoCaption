@@ -1,5 +1,6 @@
 {
   "dependencies": {
+    "hyperframes": "^0.10.15",
     "puppeteer-core": "^25.8.0"
   }
 }

@@ -10,7 +10,10 @@ import datetime
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
+import time
 import urllib.parse
 import uuid
 from typing import Any, Dict, List, Optional
@@ -24,6 +27,7 @@ from caption_ops import (
     normalize_segments,
     normalize_video_clips,
 )
+from motion_director_store import sanitize_motion_direction
 from presets_store import get_preset_by_id, sanitize_style
 from transcriber import log_msg
 
@@ -58,6 +62,13 @@ def is_valid_media_file(path: Optional[str]) -> bool:
 
 def clean_project_id(project_id: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "", str(project_id or "").strip())
+
+
+def get_project_dir(project_id: str) -> str:
+    pid = clean_project_id(project_id)
+    if not pid:
+        raise ValueError(f"Invalid project_id: {project_id!r}")
+    return os.path.join(PROJECTS_DIR, pid)
 
 
 def detect_aspect_ratio(width: int, height: int) -> str:
@@ -300,7 +311,38 @@ def _sync_project_metadata(project: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(proj.get("style"), dict):
         proj["style"] = sanitize_style(proj["style"])
 
+    if isinstance(proj.get("motionDirection"), dict):
+        eff_dur = float(proj.get("duration") or proj.get("sourceDuration") or 0.0)
+        proj["motionDirection"] = sanitize_motion_direction(
+            proj["motionDirection"],
+            {"duration": eff_dur} if eff_dur > 0 else None,
+        )
+    elif "motionDirection" in proj and proj["motionDirection"] is None:
+        proj["motionDirection"] = None
+
     now_iso = datetime.datetime.now().isoformat()
+    if isinstance(proj.get("generativeScene"), dict):
+        raw_gs = proj["generativeScene"]
+        raw_audio = raw_gs.get("audio") if isinstance(raw_gs.get("audio"), dict) else {}
+        gs_clean = {
+            "schemaVersion": "autocaption.generative_scene.v5",
+            "enabled": bool(raw_gs.get("enabled", False)),
+            "entryFile": str(raw_gs.get("entryFile") or "scene.html"),
+            "version": int(raw_gs.get("version") or 1),
+            "fonts": [str(f) for f in (raw_gs.get("fonts") or []) if str(f or "").strip()],
+            "assets": list(raw_gs.get("assets") or []) if isinstance(raw_gs.get("assets"), list) else [],
+            "subjectZones": list(raw_gs.get("subjectZones") or []) if isinstance(raw_gs.get("subjectZones"), list) else [],
+            "audio": dict(raw_audio),
+            "lastContactSheet": raw_gs.get("lastContactSheet"),
+            "updatedAt": str(raw_gs.get("updatedAt") or now_iso),
+        }
+        for extra_k, extra_v in raw_gs.items():
+            if extra_k not in gs_clean:
+                gs_clean[extra_k] = extra_v
+        proj["generativeScene"] = gs_clean
+    elif "generativeScene" in proj and proj["generativeScene"] is None:
+        proj["generativeScene"] = None
+
     if not proj.get("created_at"):
         proj["created_at"] = proj.get("createdAt") or now_iso
     if not proj.get("createdAt"):
@@ -393,6 +435,8 @@ def list_projects(include_segments: bool = False) -> List[Dict[str, Any]]:
             "videoFilename": data.get("videoFilename"),
             "resolvedSourcePath": src,
             "mediaOnline": media_online,
+            "hasMotionDirection": bool(data.get("motionDirection")),
+            "hasGenerativeScene": bool((data.get("generativeScene") or {}).get("enabled")),
             "updatedAt": data.get("updated_at") or data.get("updatedAt") or data.get("created_at") or "",
             "createdAt": data.get("created_at") or data.get("createdAt") or "",
         }
@@ -400,10 +444,39 @@ def list_projects(include_segments: bool = False) -> List[Dict[str, Any]]:
             summary["segments"] = data.get("segments") or []
             summary["style"] = data.get("style") or {}
             summary["videoClips"] = clips
+            if data.get("motionDirection") is not None:
+                summary["motionDirection"] = data.get("motionDirection")
+            if data.get("generativeScene") is not None:
+                summary["generativeScene"] = data.get("generativeScene")
         projects.append(summary)
 
     projects.sort(key=lambda p: p.get("updatedAt") or p.get("createdAt") or "", reverse=True)
     return projects
+
+
+def _rmtree_with_retry(path: str, attempts: int = 5, delay: float = 0.15) -> None:
+    if not os.path.isdir(path):
+        return
+
+    def _handle_readonly(func, p, exc_info):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except OSError:
+            pass
+
+    for idx in range(attempts):
+        if not os.path.isdir(path):
+            return
+        try:
+            shutil.rmtree(path, onerror=_handle_readonly)
+            if not os.path.isdir(path):
+                return
+        except OSError:
+            pass
+        if idx + 1 < attempts:
+            time.sleep(delay)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def delete_project(project_id: str) -> bool:
@@ -411,11 +484,17 @@ def delete_project(project_id: str) -> bool:
     if not pid:
         return False
     fpath = os.path.join(PROJECTS_DIR, f"{pid}.json")
+    pdir = os.path.join(PROJECTS_DIR, pid)
+    removed = False
     if os.path.isfile(fpath):
         os.remove(fpath)
+        removed = True
+    if os.path.isdir(pdir):
+        _rmtree_with_retry(pdir)
+        removed = True
+    if removed:
         log_msg("PROJECTS", f"Deleted project {pid}")
-        return True
-    return False
+    return removed
 
 
 def create_project_from_video_path(
@@ -467,6 +546,7 @@ def create_project_from_video_path(
         "wordsCount": 0,
         "segments": [],
         "style": final_style,
+        "motionDirection": None,
         "activePresetId": preset["id"] if preset else "default",
         "customKeywordRules": [],
         "videoFilename": orig_filename,

@@ -19,10 +19,11 @@ import {
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from '../store/useEditorStore';
-import { renderPreviewOverlay, findActiveSegment } from '../engine/captionCanvasRenderer';
+import { renderPreviewOverlay, findActiveSegment, shouldUseDynamicGrid } from '../engine/captionCanvasRenderer';
 import { createCaptionScene } from '../engine/captionScene';
 import { findActiveSegmentId } from '../engine/animator';
-import { ensureFontLoaded, onFontLoaded } from '../engine/fontLoader';
+import { ensureFontLoaded, ensureFontPackLoaded, ensureMotionDirectionFontsLoaded, onFontLoaded } from '../engine/fontLoader';
+import { createBeatSfxTracker, unlockSfxAudio } from '../engine/sfxSynthesizer';
 import { TransportControls } from './TransportControls';
 import { CaptionDragHandle } from './CaptionDragHandle';
 import {
@@ -33,12 +34,33 @@ import {
   isTimelineEdited
 } from '../engine/clipTimeline';
 
+function findActiveBeatAtTime(motionDirection, currentTime) {
+  const beats = Array.isArray(motionDirection?.beats) ? motionDirection.beats : [];
+  if (beats.length === 0) return null;
+  for (let i = 0; i < beats.length; i++) {
+    const b = beats[i];
+    if (currentTime >= b.start && (currentTime < b.end || (i === beats.length - 1 && currentTime <= b.end))) {
+      return b;
+    }
+  }
+  return null;
+}
+
 const CaptionDragHandleLayer = React.memo(({ style, isDragging, onMouseDown }) => {
-  const hasActiveSegment = useEditorStore((s) => Boolean(findActiveSegmentId(s.segments, s.currentTime)));
-  if (!hasActiveSegment) return null;
+  const activeSegmentId = useEditorStore((s) => findActiveSegmentId(s.segments, s.currentTime));
+  const activeSegment = useEditorStore((s) => (
+    activeSegmentId ? (s.segments || []).find((seg) => seg.id === activeSegmentId) || null : null
+  ));
+  const activeBeat = useEditorStore((s) => (
+    s.style?.layoutMode === 'ai_director' ? findActiveBeatAtTime(s.motionDirection, s.currentTime) : null
+  ));
+
+  if (!activeSegment && !(style?.layoutMode === 'ai_director' && activeBeat)) return null;
   return (
     <CaptionDragHandle
       style={style}
+      activeSegment={activeSegment}
+      activeBeat={activeBeat}
       isDragging={isDragging}
       onMouseDown={onMouseDown}
     />
@@ -85,6 +107,7 @@ export const VideoPlayer = () => {
     isColorTagged,
     segments,
     style,
+    motionDirection,
     setSourceDuration,
     splitClipAtPlayhead,
     resetVideoClips,
@@ -95,6 +118,9 @@ export const VideoPlayer = () => {
     setIsMuted,
     setPlaybackRate,
     updateStyle,
+    updateBeat,
+    pushHistoryState,
+    triggerAutoSave,
     triggerVideoPicker,
     handleFileSelected,
     loadDemoData,
@@ -141,6 +167,7 @@ export const VideoPlayer = () => {
     isColorTagged: s.isColorTagged,
     segments: s.segments,
     style: s.style,
+    motionDirection: s.motionDirection,
     setSourceDuration: s.setSourceDuration,
     splitClipAtPlayhead: s.splitClipAtPlayhead,
     resetVideoClips: s.resetVideoClips,
@@ -151,6 +178,9 @@ export const VideoPlayer = () => {
     setIsMuted: s.setIsMuted,
     setPlaybackRate: s.setPlaybackRate,
     updateStyle: s.updateStyle,
+    updateBeat: s.updateBeat,
+    pushHistoryState: s.pushHistoryState,
+    triggerAutoSave: s.triggerAutoSave,
     triggerVideoPicker: s.triggerVideoPicker,
     handleFileSelected: s.handleFileSelected,
     loadDemoData: s.loadDemoData,
@@ -189,6 +219,25 @@ export const VideoPlayer = () => {
   const seekSafetyTimerRef = useRef(null);
   const seamFadeTimerRef = useRef(null);
   const errorRetryCountRef = useRef(0);
+  const sfxTrackerRef = useRef(null);
+  if (!sfxTrackerRef.current) {
+    sfxTrackerRef.current = createBeatSfxTracker();
+  }
+
+  useEffect(() => {
+    if (!isPlaying) {
+      sfxTrackerRef.current?.reset();
+    } else if (useEditorStore.getState().motionDirection?.audio?.cutSfxEnabled) {
+      unlockSfxAudio();
+    }
+  }, [isPlaying]);
+
+  const handleUserTogglePlay = useCallback(() => {
+    if (useEditorStore.getState().motionDirection?.audio?.cutSfxEnabled) {
+      unlockSfxAudio();
+    }
+    togglePlay();
+  }, [togglePlay]);
 
   useEffect(() => {
     setMediaLoadError(false);
@@ -394,6 +443,7 @@ export const VideoPlayer = () => {
   const baseCaptionScene = useMemo(() => createCaptionScene({
     style,
     segments,
+    motionDirection,
     canvasSize: {
       width: previewCanvasDims.width,
       height: previewCanvasDims.height,
@@ -410,6 +460,7 @@ export const VideoPlayer = () => {
   }), [
     style,
     segments,
+    motionDirection,
     previewCanvasDims.width,
     previewCanvasDims.height,
     videoFps,
@@ -427,7 +478,11 @@ export const VideoPlayer = () => {
 
     try {
       const activeSegment = findActiveSegment(baseCaptionScene.segments, time);
-      if (!activeSegment) {
+      const hasDirectorBeats =
+        baseCaptionScene.style?.layoutMode === 'ai_director' &&
+        Array.isArray(baseCaptionScene.motionDirection?.beats) &&
+        baseCaptionScene.motionDirection.beats.length > 0;
+      if (!activeSegment && !hasDirectorBeats) {
         if (!force && wasCanvasEmptyRef.current) return;
         const ctx = canvas.getContext('2d');
         if (ctx) {
@@ -477,14 +532,34 @@ export const VideoPlayer = () => {
     return unsub;
   }, [drawOverlay]);
 
-  // Ensure selected font (including Adobe CC / PC fonts) is loaded and redraw overlay when ready
+  // Ensure selected font (including Adobe CC / PC fonts, Grid font packs, and AI Director fonts) is loaded and redraw overlay when ready
   useEffect(() => {
-    ensureFontLoaded(style?.fontFamily, style?.fontWeight || '900', style?.fontStyle || 'normal')
+    const jobs = [
+      ensureFontLoaded(style?.fontFamily, style?.fontWeight || '900', style?.fontStyle || 'normal')
+    ];
+    if (style?.layoutMode === 'dynamic_grid' || style?.layoutMode === 'ai_director') {
+      jobs.push(ensureFontPackLoaded(style));
+    }
+    if (style?.layoutMode === 'ai_director' && motionDirection) {
+      jobs.push(ensureMotionDirectionFontsLoaded(motionDirection));
+    }
+    Promise.all(jobs)
       .then(() => {
         drawOverlayRef.current?.(useEditorStore.getState().currentTime, true);
       })
       .catch(() => {});
-  }, [style?.fontFamily, style?.fontWeight, style?.fontStyle]);
+  }, [
+    style?.fontFamily,
+    style?.fontWeight,
+    style?.fontStyle,
+    style?.layoutMode,
+    style?.gridFontPack,
+    style?.gridPrimaryFont,
+    style?.gridHeroFont,
+    style?.gridEditorialFont,
+    style?.gridMonoFont,
+    motionDirection
+  ]);
 
   useEffect(() => {
     return onFontLoaded((loadedFamily) => {
@@ -842,6 +917,9 @@ export const VideoPlayer = () => {
     errorRetryCountRef.current = 0;
     setMediaLoadError(false);
     pendingSeekTimeRef.current = null;
+    if (useEditorStore.getState().motionDirection?.audio?.cutSfxEnabled) {
+      unlockSfxAudio();
+    }
     if (!useEditorStore.getState().isPlaying) {
       setIsPlaying(true);
     }
@@ -874,6 +952,7 @@ export const VideoPlayer = () => {
               lastDrawnTimeRef.current = rawSource;
               setCurrentTime(rawSource);
               drawOverlayRef.current?.(rawSource);
+              sfxTrackerRef.current?.update(rawSource, st.motionDirection, true);
             }
           } else {
             const mapped = sourceToTimelineTime(rawSource, clips);
@@ -889,6 +968,7 @@ export const VideoPlayer = () => {
                 const finalEnd = clips[clips.length - 1].end;
                 video.pause();
                 setIsPlaying(false);
+                sfxTrackerRef.current?.reset();
                 lastDrawnTimeRef.current = finalEnd;
                 setCurrentTime(finalEnd);
                 drawOverlayRef.current?.(finalEnd, true);
@@ -915,25 +995,30 @@ export const VideoPlayer = () => {
                   lastDrawnTimeRef.current = nextClip.start;
                   setCurrentTime(nextClip.start);
                   drawOverlayRef.current?.(nextClip.start);
+                  sfxTrackerRef.current?.update(nextClip.start, st.motionDirection, true);
                 } else if (Math.abs(nextClip.start - lastDrawnTimeRef.current) >= 0.0005) {
                   lastDrawnTimeRef.current = nextClip.start;
                   setCurrentTime(nextClip.start);
                   drawOverlayRef.current?.(nextClip.start);
+                  sfxTrackerRef.current?.update(nextClip.start, st.motionDirection, true);
                 }
               }
             } else if (Math.abs(mapped.timelineTime - lastDrawnTimeRef.current) >= 0.0005) {
               lastDrawnTimeRef.current = mapped.timelineTime;
               setCurrentTime(mapped.timelineTime);
               drawOverlayRef.current?.(mapped.timelineTime);
+              sfxTrackerRef.current?.update(mapped.timelineTime, st.motionDirection, true);
             }
           }
         }
       } else if (isPlaying && isOfflineFallback) {
         const delta = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
         const maxDur = effectiveDuration > 0 ? effectiveDuration : 10;
-        const cur = useEditorStore.getState().currentTime;
+        const stOffline = useEditorStore.getState();
+        const cur = stOffline.currentTime;
         const nextTime = cur + delta * (playbackRate || 1.0);
         if (nextTime >= maxDur) {
+          sfxTrackerRef.current?.reset();
           lastDrawnTimeRef.current = 0;
           setCurrentTime(0);
           if (drawOverlayRef.current) drawOverlayRef.current(0);
@@ -941,6 +1026,7 @@ export const VideoPlayer = () => {
           lastDrawnTimeRef.current = nextTime;
           setCurrentTime(nextTime);
           if (drawOverlayRef.current) drawOverlayRef.current(nextTime);
+          sfxTrackerRef.current?.update(nextTime, stOffline.motionDirection, true);
         }
       }
       lastTs = now;
@@ -979,22 +1065,57 @@ export const VideoPlayer = () => {
     [videoClips, sourceDuration, effectiveDuration]
   );
 
-  // Drag-to-position caption overlay
+  // Drag-to-position caption overlay (Standard Y, Dynamic Grid 2D X/Y, AI Director Beat Anchor, Locked on Fullframe)
   const handleCaptionMouseDown = (e) => {
     e.preventDefault();
     e.stopPropagation();
+
+    const st = useEditorStore.getState();
+    const activeSegment = findActiveSegment(st.segments, st.currentTime);
+    const isAiDirector = st.style?.layoutMode === 'ai_director';
+    const activeBeat = isAiDirector ? findActiveBeatAtTime(st.motionDirection, st.currentTime) : null;
+    const isBeatAnchorable = Boolean(
+      isAiDirector && activeBeat && (activeBeat.mode === 'editorial_cluster' || activeBeat.mode === 'minimal_story')
+    );
+    const isGridMode = !isAiDirector && shouldUseDynamicGrid(st.style, activeSegment);
+    const effectiveTemplate = activeSegment?.gridTemplate || st.style?.gridTemplate || 'bento_editorial';
+
+    if (isAiDirector && !isBeatAnchorable) {
+      return;
+    }
+    if (isGridMode && effectiveTemplate === 'fullframe_takeover') {
+      return;
+    }
+
+    pushHistoryState();
     setIsDraggingCaption(true);
 
     const handleMouseMove = (moveEvent) => {
       if (!canvasRef.current) return;
       const rect = canvasRef.current.getBoundingClientRect();
-      const relativeY = moveEvent.clientY - rect.top;
-      const pctY = Math.max(10, Math.min(90, (relativeY / rect.height) * 100));
-      updateStyle({ positionY: Math.round(pctY) });
+      if (!rect.width || !rect.height) return;
+      const rawPctX = ((moveEvent.clientX - rect.left) / rect.width) * 100;
+      const rawPctY = ((moveEvent.clientY - rect.top) / rect.height) * 100;
+
+      if (isBeatAnchorable && activeBeat) {
+        const clampedX = Math.max(10, Math.min(90, rawPctX));
+        const clampedY = Math.max(12, Math.min(88, rawPctY));
+        const anchorX = Math.round((clampedX / 100) * 540);
+        const anchorY = Math.round((clampedY / 100) * 960);
+        updateBeat(activeBeat.id, { anchorX, anchorY }, { skipHistory: true, skipAutoSave: true });
+      } else if (isGridMode) {
+        const safeX = Math.max(20, Math.min(80, Math.round(rawPctX)));
+        const safeY = Math.max(18, Math.min(82, Math.round(rawPctY)));
+        updateStyle({ positionX: safeX, positionY: safeY });
+      } else {
+        const pctY = Math.max(10, Math.min(90, Math.round(rawPctY)));
+        updateStyle({ positionY: pctY });
+      }
     };
 
     const handleMouseUp = () => {
       setIsDraggingCaption(false);
+      triggerAutoSave();
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
@@ -1531,7 +1652,7 @@ export const VideoPlayer = () => {
                   />
                   {/* Clean White Audio Stage Background */}
                   <div 
-                    onClick={togglePlay}
+                    onClick={handleUserTogglePlay}
                     style={{
                       position: 'absolute',
                       inset: 0,
@@ -1573,8 +1694,13 @@ export const VideoPlayer = () => {
                   crossOrigin="anonymous"
                   preload="auto"
                   muted={isMuted}
-                  onClick={togglePlay}
-                  onPlay={() => setIsPlaying(true)}
+                  onClick={handleUserTogglePlay}
+                  onPlay={() => {
+                    if (useEditorStore.getState().motionDirection?.audio?.cutSfxEnabled) {
+                      unlockSfxAudio();
+                    }
+                    setIsPlaying(true);
+                  }}
                   onPlaying={handleMediaPlaying}
                   onPause={() => setIsPlaying(false)}
                   onError={handleMediaError}
@@ -1863,7 +1989,7 @@ export const VideoPlayer = () => {
             isVideoEdited={isVideoEditedFlag}
             onSplitClip={handleTransportSplitClip}
             onResetTrim={resetVideoClips}
-            onTogglePlay={togglePlay}
+            onTogglePlay={handleUserTogglePlay}
             onSeek={seek}
             onSeekChange={handleSeekChange}
             onSetVolume={setVolume}

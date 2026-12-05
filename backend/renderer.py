@@ -1295,32 +1295,185 @@ def render_captioned_video(
                 pass
 
 
-def render_hybrid_overlay_video(
+def _build_overlay_ffmpeg_cmd(
+    ffmpeg_exe: str,
     source_video_path: str,
-    overlay_webm_path: str,
+    overlay_input_args: list,
     output_video_path: str,
-    video_width: int = 1080,
-    video_height: int = 1920,
-    video_duration: float = None,
-    encoder_mode: str = "gpu_nvenc",
-    video_quality: str = "crf18",
-    brightness: float = 1.0,
-    contrast: float = 1.0,
-    target_fps: float = None,
-    video_clips: list = None,
-    on_proc_ready=None,
-    progress_callback=None,
-    is_cancelled=None
-) -> None:
-    """
-    Renders master export by burning transparent caption WebM over native video with zero color/gamma loss.
-    - Preserves 100% of original source video bitstream colors, contrast, and black levels in Rec.709.
-    - Supports non-destructive multi-clip trim + concat with 8ms audio anti-click fades.
-    - Decodes WebM VP9 alpha channel directly using libvpx-vp9 for exact previewer caption animation.
-    - GPU-accelerated NVENC encoding with safe fallback to AAC transcode and CPU libx264.
-    """
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    video_width: int,
+    video_height: int,
+    duration: float,
+    effective_fps: float,
+    clips: list,
+    is_audio_only: bool,
+    has_audio: bool,
+    has_sfx: bool,
+    sfx_wav_path: str,
+    bg_filter_str: str,
+    color_flags: list,
+    video_quality: str,
+    can_stream_copy_audio: bool,
+    use_nvenc: bool,
+    copy_audio: bool = True,
+) -> list:
+    if use_nvenc:
+        cq_val = _resolve_quality_str(video_quality, "20")
+        c_codec = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", cq_val, "-pix_fmt", "yuv420p", *color_flags]
+    else:
+        crf_val = _resolve_quality_str(video_quality, "20")
+        c_codec = ["-c:v", "libx264", "-preset", "fast", "-crf", crf_val, "-pix_fmt", "yuv420p", *color_flags]
 
+    has_out_audio = has_audio or has_sfx
+    a_codec = (
+        ["-c:a", "copy"]
+        if (has_audio and copy_audio and can_stream_copy_audio)
+        else (["-c:a", "aac", "-b:a", "192k"] if has_out_audio else ["-an"])
+    )
+
+    if clips:
+        input_args, filter_parts, v_lbl, a_lbl = _build_multi_clip_inputs_and_filter(
+            source_video_path,
+            clips,
+            has_video=not is_audio_only,
+            has_audio=has_audio,
+        )
+        if is_audio_only:
+            bg_idx = len(clips)
+            fg_idx = bg_idx + 1
+            input_args.extend([
+                "-f", "lavfi",
+                "-i", f"color=c=white:s={video_width}x{video_height}:r={effective_fps}:d={max(duration, 0.5)}",
+                *overlay_input_args,
+            ])
+            filter_parts.extend([
+                f"[{bg_idx}:v]format=yuva420p[bg]",
+                f"[{fg_idx}:v]scale={video_width}:{video_height},format=rgba[fg]",
+                "[bg][fg]overlay=0:0:eof_action=pass:repeatlast=0[outv]",
+            ])
+        else:
+            fg_idx = len(clips)
+            input_args.extend(overlay_input_args)
+            filter_parts.extend([
+                f"[{v_lbl}]{bg_filter_str}[bg]",
+                f"[{fg_idx}:v]scale={video_width}:{video_height},format=rgba[fg]",
+                "[bg][fg]overlay=0:0:eof_action=pass:repeatlast=0[outv]",
+            ])
+
+        sfx_idx = None
+        if has_sfx:
+            sfx_idx = fg_idx + 1
+            input_args.extend(["-i", sfx_wav_path])
+        audio_map_args = []
+        if a_lbl and has_sfx and sfx_idx is not None:
+            filter_parts.extend([
+                f"[{a_lbl}]aresample=48000[orig_a]",
+                f"[{sfx_idx}:a]aresample=48000[sfx_a]",
+                "[orig_a][sfx_a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]",
+            ])
+            audio_map_args = ["-map", "[outa]"]
+        elif a_lbl:
+            audio_map_args = ["-map", f"[{a_lbl}]"]
+        elif has_sfx and sfx_idx is not None:
+            audio_map_args = ["-map", f"{sfx_idx}:a"]
+
+        cmd = [
+            ffmpeg_exe, "-nostdin", "-y",
+            *input_args,
+            "-filter_complex", "; ".join(filter_parts),
+            "-map", "[outv]",
+            *audio_map_args,
+        ]
+        if is_audio_only:
+            cmd.append("-shortest")
+        elif duration and duration > 0.1:
+            cmd.extend(["-t", str(duration)])
+    elif is_audio_only:
+        overlay_filter = (
+            f"[0:v]format=yuva420p[bg]; "
+            f"[1:v]scale={video_width}:{video_height},format=rgba[fg]; "
+            f"[bg][fg]overlay=0:0:eof_action=pass:repeatlast=0[outv]"
+        )
+        fc = overlay_filter
+        extra_inputs = []
+        audio_map_args = ["-map", "2:a?"]
+        if has_sfx:
+            extra_inputs = ["-i", sfx_wav_path]
+            if has_audio:
+                fc = (
+                    f"{overlay_filter}; "
+                    "[2:a]aresample=48000[orig_a]; "
+                    "[3:a]aresample=48000[sfx_a]; "
+                    "[orig_a][sfx_a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]"
+                )
+                audio_map_args = ["-map", "[outa]"]
+            else:
+                audio_map_args = ["-map", "3:a"]
+        cmd = [
+            ffmpeg_exe, "-nostdin", "-y",
+            "-f", "lavfi",
+            "-i", f"color=c=white:s={video_width}x{video_height}:r={effective_fps}:d={max(duration, 0.5)}",
+            *overlay_input_args,
+            "-i", source_video_path,
+            *extra_inputs,
+            "-filter_complex", fc,
+            "-map", "[outv]",
+            *audio_map_args,
+            "-shortest",
+        ]
+    else:
+        overlay_filter = (
+            f"[0:v]{bg_filter_str}[bg]; "
+            f"[1:v]scale={video_width}:{video_height},format=rgba[fg]; "
+            f"[bg][fg]overlay=0:0:eof_action=pass:repeatlast=0[outv]"
+        )
+        fc = overlay_filter
+        extra_inputs = []
+        audio_map_args = ["-map", "0:a?"] if has_audio else []
+        if has_sfx:
+            extra_inputs = ["-i", sfx_wav_path]
+            if has_audio:
+                fc = (
+                    f"{overlay_filter}; "
+                    "[0:a]aresample=48000[orig_a]; "
+                    "[2:a]aresample=48000[sfx_a]; "
+                    "[orig_a][sfx_a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]"
+                )
+                audio_map_args = ["-map", "[outa]"]
+            else:
+                audio_map_args = ["-map", "2:a"]
+        cmd = [
+            ffmpeg_exe, "-nostdin", "-y",
+            "-i", source_video_path,
+            *overlay_input_args,
+            *extra_inputs,
+            "-filter_complex", fc,
+            "-map", "[outv]",
+            *audio_map_args,
+        ]
+        if duration and duration > 0.1:
+            cmd.extend(["-t", str(duration)])
+
+    cmd.extend([
+        *c_codec,
+        *a_codec,
+        "-progress", "pipe:1",
+        "-nostats",
+        output_video_path,
+    ])
+    return cmd
+
+
+def _prepare_overlay_params(
+    source_video_path: str,
+    video_width: int,
+    video_height: int,
+    video_duration: float,
+    brightness: float,
+    contrast: float,
+    target_fps: float,
+    video_clips: list,
+    sfx_wav_path: str,
+):
     video_width = max(2, int(video_width) & ~1)
     video_height = max(2, int(video_height) & ~1)
 
@@ -1336,7 +1489,7 @@ def render_hybrid_overlay_video(
 
     bg_filters = [
         f"scale={video_width}:{video_height}:force_original_aspect_ratio=increase:out_color_matrix=bt709:out_range=tv",
-        f"crop={video_width}:{video_height}"
+        f"crop={video_width}:{video_height}",
     ]
     if target_fps and float(target_fps) > 0:
         bg_filters.append(f"fps={float(target_fps)}")
@@ -1349,124 +1502,93 @@ def render_hybrid_overlay_video(
         bg_filters.append(f"eq={':'.join(eq_parts)}")
     bg_filter_str = ",".join(bg_filters)
 
-    if not clips:
-        if is_audio_only:
-            overlay_filter = (
-                f"[0:v]format=yuva420p[bg]; "
-                f"[1:v]scale={video_width}:{video_height},format=rgba[fg]; "
-                f"[bg][fg]overlay=0:0:eof_action=pass:repeatlast=0[outv]"
-            )
-        else:
-            overlay_filter = (
-                f"[0:v]{bg_filter_str}[bg]; "
-                f"[1:v]scale={video_width}:{video_height},format=rgba[fg]; "
-                f"[bg][fg]overlay=0:0:eof_action=pass:repeatlast=0[outv]"
-            )
-
     color_flags = [
         "-colorspace", "bt709",
         "-color_primaries", "bt709",
         "-color_trc", "bt709",
         "-color_range", "tv",
     ]
-
-    use_gpu = (encoder_mode == "gpu_nvenc")
     _, src_ext = os.path.splitext(source_video_path.lower())
-    can_stream_copy_audio = (not clips) and (not is_audio_only) and (src_ext in {".mp4", ".m4v", ".m4a"})
+    has_sfx = bool(sfx_wav_path and isinstance(sfx_wav_path, str) and os.path.isfile(sfx_wav_path))
+    can_stream_copy_audio = (not has_sfx) and (not clips) and (not is_audio_only) and (src_ext in {".mp4", ".m4v", ".m4a"})
+
+    return {
+        "video_width": video_width,
+        "video_height": video_height,
+        "is_audio_only": is_audio_only,
+        "has_audio": has_audio,
+        "clips": clips,
+        "duration": duration,
+        "effective_fps": effective_fps,
+        "total_frames": total_frames,
+        "bg_filter_str": bg_filter_str,
+        "color_flags": color_flags,
+        "has_sfx": has_sfx,
+        "can_stream_copy_audio": can_stream_copy_audio,
+    }
+
+
+def render_hybrid_overlay_video(
+    source_video_path: str,
+    overlay_webm_path: str,
+    output_video_path: str,
+    video_width: int = 1080,
+    video_height: int = 1920,
+    video_duration: float = None,
+    encoder_mode: str = "gpu_nvenc",
+    video_quality: str = "crf18",
+    brightness: float = 1.0,
+    contrast: float = 1.0,
+    target_fps: float = None,
+    video_clips: list = None,
+    sfx_wav_path: str = None,
+    on_proc_ready=None,
+    progress_callback=None,
+    is_cancelled=None
+) -> None:
+    """
+    Renders master export by burning transparent caption WebM over native video with zero color/gamma loss.
+    - Preserves 100% of original source video bitstream colors, contrast, and black levels in Rec.709.
+    - Supports non-destructive multi-clip trim + concat with 8ms audio anti-click fades.
+    - Decodes WebM VP9 alpha channel directly using libvpx-vp9 for exact previewer caption animation.
+    - GPU-accelerated NVENC encoding with safe fallback to AAC transcode and CPU libx264.
+    """
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    params = _prepare_overlay_params(
+        source_video_path, video_width, video_height, video_duration,
+        brightness, contrast, target_fps, video_clips, sfx_wav_path,
+    )
+    use_gpu = (encoder_mode == "gpu_nvenc")
+    overlay_input_args = ["-c:v", "libvpx-vp9", "-i", overlay_webm_path]
 
     def build_cmd(use_nvenc: bool, copy_audio: bool = True):
-        if use_nvenc:
-            cq_val = _resolve_quality_str(video_quality, "20")
-            c_codec = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", cq_val, "-pix_fmt", "yuv420p", *color_flags]
-        else:
-            crf_val = _resolve_quality_str(video_quality, "20")
-            c_codec = ["-c:v", "libx264", "-preset", "fast", "-crf", crf_val, "-pix_fmt", "yuv420p", *color_flags]
+        return _build_overlay_ffmpeg_cmd(
+            ffmpeg_exe=ffmpeg_exe,
+            source_video_path=source_video_path,
+            overlay_input_args=overlay_input_args,
+            output_video_path=output_video_path,
+            video_width=params["video_width"],
+            video_height=params["video_height"],
+            duration=params["duration"],
+            effective_fps=params["effective_fps"],
+            clips=params["clips"],
+            is_audio_only=params["is_audio_only"],
+            has_audio=params["has_audio"],
+            has_sfx=params["has_sfx"],
+            sfx_wav_path=sfx_wav_path,
+            bg_filter_str=params["bg_filter_str"],
+            color_flags=params["color_flags"],
+            video_quality=video_quality,
+            can_stream_copy_audio=params["can_stream_copy_audio"],
+            use_nvenc=use_nvenc,
+            copy_audio=copy_audio,
+        )
 
-        a_codec = ["-c:a", "copy"] if (has_audio and copy_audio and can_stream_copy_audio) else (["-c:a", "aac", "-b:a", "192k"] if has_audio else ["-an"])
-
-        if clips:
-            input_args, filter_parts, v_lbl, a_lbl = _build_multi_clip_inputs_and_filter(
-                source_video_path,
-                clips,
-                has_video=not is_audio_only,
-                has_audio=has_audio,
-            )
-            if is_audio_only:
-                bg_idx = len(clips)
-                fg_idx = bg_idx + 1
-                input_args.extend([
-                    "-f", "lavfi",
-                    "-i", f"color=c=white:s={video_width}x{video_height}:r={effective_fps}:d={max(duration, 0.5)}",
-                    "-c:v", "libvpx-vp9",
-                    "-i", overlay_webm_path,
-                ])
-                filter_parts.extend([
-                    f"[{bg_idx}:v]format=yuva420p[bg]",
-                    f"[{fg_idx}:v]scale={video_width}:{video_height},format=rgba[fg]",
-                    "[bg][fg]overlay=0:0:eof_action=pass:repeatlast=0[outv]",
-                ])
-                cmd = [
-                    ffmpeg_exe, "-nostdin", "-y",
-                    *input_args,
-                    "-filter_complex", "; ".join(filter_parts),
-                    "-map", "[outv]",
-                ]
-                if a_lbl:
-                    cmd.extend(["-map", f"[{a_lbl}]"])
-                cmd.append("-shortest")
-            else:
-                fg_idx = len(clips)
-                input_args.extend(["-c:v", "libvpx-vp9", "-i", overlay_webm_path])
-                filter_parts.extend([
-                    f"[{v_lbl}]{bg_filter_str}[bg]",
-                    f"[{fg_idx}:v]scale={video_width}:{video_height},format=rgba[fg]",
-                    "[bg][fg]overlay=0:0:eof_action=pass:repeatlast=0[outv]",
-                ])
-                cmd = [
-                    ffmpeg_exe, "-nostdin", "-y",
-                    *input_args,
-                    "-filter_complex", "; ".join(filter_parts),
-                    "-map", "[outv]",
-                ]
-                if a_lbl:
-                    cmd.extend(["-map", f"[{a_lbl}]"])
-                if duration and duration > 0.1:
-                    cmd.extend(["-t", str(duration)])
-        elif is_audio_only:
-            cmd = [
-                ffmpeg_exe, "-nostdin", "-y",
-                "-f", "lavfi",
-                "-i", f"color=c=white:s={video_width}x{video_height}:r={effective_fps}:d={max(duration, 0.5)}",
-                "-c:v", "libvpx-vp9",
-                "-i", overlay_webm_path,
-                "-i", source_video_path,
-                "-filter_complex", overlay_filter,
-                "-map", "[outv]",
-                "-map", "2:a?",
-                "-shortest",
-            ]
-        else:
-            cmd = [
-                ffmpeg_exe, "-nostdin", "-y",
-                "-i", source_video_path,
-                "-c:v", "libvpx-vp9",
-                "-i", overlay_webm_path,
-                "-filter_complex", overlay_filter,
-                "-map", "[outv]",
-            ]
-            if has_audio:
-                cmd.extend(["-map", "0:a?"])
-            if duration and duration > 0.1:
-                cmd.extend(["-t", str(duration)])
-
-        cmd.extend([
-            *c_codec,
-            *a_codec,
-            "-progress", "pipe:1",
-            "-nostats",
-            output_video_path
-        ])
-        return cmd
+    duration = params["duration"]
+    total_frames = params["total_frames"]
+    effective_fps = params["effective_fps"]
+    can_stream_copy_audio = params["can_stream_copy_audio"]
+    has_audio = params["has_audio"]
 
     try:
         proc, stderr_lines, cur_frame, cur_fps, cur_speed, total_frames, cancelled = _run_ffmpeg_with_progress(
@@ -1533,6 +1655,267 @@ def render_hybrid_overlay_video(
                 "fps": cur_fps,
                 "speed": cur_speed,
                 "message": "Hybrid master export complete!"
+            })
+    except Exception:
+        _cleanup_partial_file(output_video_path)
+        raise
+
+
+def _run_ffmpeg_png_pipe(
+    cmd: list,
+    feed_frames_fn,
+    duration: float,
+    total_frames: int,
+    native_fps: float,
+    progress_callback=None,
+    on_proc_ready=None,
+    is_cancelled=None,
+    status_prefix: str = "Rendering generative scene",
+):
+    """Execute FFmpeg with binary PNG image2pipe stdin and background stdout/stderr drain threads."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    if on_proc_ready:
+        try:
+            on_proc_ready(proc)
+        except Exception:
+            pass
+
+    stderr_lines = []
+    progress_state = {"cur_frame": 0, "cur_fps": 0.0, "cur_speed": "1x", "last_pct": 0}
+
+    def _drain_stderr():
+        try:
+            for raw_line in iter(proc.stderr.readline, b""):
+                if not raw_line:
+                    break
+                line_clean = raw_line.decode("utf-8", errors="replace").strip()
+                if line_clean:
+                    stderr_lines.append(line_clean)
+                    if len(stderr_lines) > 50:
+                        stderr_lines.pop(0)
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+
+    def _drain_stdout():
+        try:
+            for raw_line in iter(proc.stdout.readline, b""):
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("frame="):
+                    try:
+                        progress_state["cur_frame"] = int(line.split("=", 1)[1].strip())
+                    except Exception:
+                        pass
+                elif line.startswith("fps="):
+                    try:
+                        progress_state["cur_fps"] = float(line.split("=", 1)[1].strip())
+                    except Exception:
+                        pass
+                elif line.startswith("speed="):
+                    try:
+                        progress_state["cur_speed"] = line.split("=", 1)[1].strip()
+                    except Exception:
+                        pass
+                elif line.startswith("out_time_ms="):
+                    try:
+                        out_ms = int(line.split("=", 1)[1].strip())
+                        if progress_callback and duration > 0:
+                            pct = min(99, int((out_ms / 1000000.0) / duration * 100))
+                            progress_state["last_pct"] = max(progress_state["last_pct"], pct)
+                            progress_callback({
+                                "percent": progress_state["last_pct"],
+                                "current_frame": progress_state["cur_frame"],
+                                "total_frames": total_frames,
+                                "fps": progress_state["cur_fps"],
+                                "speed": progress_state["cur_speed"],
+                                "message": (
+                                    f"{status_prefix}: Frame {progress_state['cur_frame']}/{total_frames}"
+                                    if total_frames > 0
+                                    else f"{status_prefix}: {progress_state['last_pct']}%"
+                                ),
+                            })
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_out = threading.Thread(target=_drain_stdout, daemon=True)
+    t_err.start()
+    t_out.start()
+
+    cancelled = False
+    try:
+        try:
+            feed_frames_fn(proc.stdin)
+        except (BrokenPipeError, OSError):
+            # FFmpeg exited early (e.g. NVENC unavailable); let returncode drive fallback
+            pass
+        finally:
+            try:
+                if proc.stdin:
+                    proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+
+        if is_cancelled and is_cancelled():
+            cancelled = True
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+        proc.wait()
+        return proc, stderr_lines, progress_state["cur_frame"], progress_state["cur_fps"], progress_state["cur_speed"], total_frames, cancelled
+    finally:
+        t_err.join(timeout=2.0)
+        t_out.join(timeout=2.0)
+
+
+def render_png_pipe_overlay_video(
+    source_video_path: str,
+    feed_frames_fn,
+    output_video_path: str,
+    video_width: int = 1080,
+    video_height: int = 1920,
+    video_duration: float = None,
+    encoder_mode: str = "gpu_nvenc",
+    video_quality: str = "crf18",
+    brightness: float = 1.0,
+    contrast: float = 1.0,
+    target_fps: float = None,
+    video_clips: list = None,
+    sfx_wav_path: str = None,
+    on_proc_ready=None,
+    progress_callback=None,
+    is_cancelled=None,
+) -> None:
+    """
+    Composites a real-time PNG image2pipe RGBA overlay stream (`feed_frames_fn(stdin_stream)`)
+    over the source video using the shared multi-clip, Rec.709, brightness/contrast, SFX amix,
+    and NVENC -> libx264 fallback pipeline.
+    """
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    params = _prepare_overlay_params(
+        source_video_path, video_width, video_height, video_duration,
+        brightness, contrast, target_fps, video_clips, sfx_wav_path,
+    )
+    use_gpu = (encoder_mode == "gpu_nvenc")
+    effective_fps = params["effective_fps"]
+    overlay_input_args = ["-f", "image2pipe", "-vcodec", "png", "-framerate", str(effective_fps), "-i", "pipe:0"]
+
+    def build_cmd(use_nvenc: bool, copy_audio: bool = True):
+        return _build_overlay_ffmpeg_cmd(
+            ffmpeg_exe=ffmpeg_exe,
+            source_video_path=source_video_path,
+            overlay_input_args=overlay_input_args,
+            output_video_path=output_video_path,
+            video_width=params["video_width"],
+            video_height=params["video_height"],
+            duration=params["duration"],
+            effective_fps=effective_fps,
+            clips=params["clips"],
+            is_audio_only=params["is_audio_only"],
+            has_audio=params["has_audio"],
+            has_sfx=params["has_sfx"],
+            sfx_wav_path=sfx_wav_path,
+            bg_filter_str=params["bg_filter_str"],
+            color_flags=params["color_flags"],
+            video_quality=video_quality,
+            can_stream_copy_audio=params["can_stream_copy_audio"],
+            use_nvenc=use_nvenc,
+            copy_audio=copy_audio,
+        )
+
+    duration = params["duration"]
+    total_frames = params["total_frames"]
+    can_stream_copy_audio = params["can_stream_copy_audio"]
+    has_audio = params["has_audio"]
+
+    try:
+        proc, stderr_lines, cur_frame, cur_fps, cur_speed, total_frames, cancelled = _run_ffmpeg_png_pipe(
+            build_cmd(use_nvenc=use_gpu, copy_audio=can_stream_copy_audio),
+            feed_frames_fn=feed_frames_fn,
+            duration=duration,
+            total_frames=total_frames,
+            native_fps=effective_fps,
+            progress_callback=progress_callback,
+            on_proc_ready=on_proc_ready,
+            is_cancelled=is_cancelled,
+            status_prefix="Rendering generative scene",
+        )
+
+        if cancelled or (is_cancelled and is_cancelled()):
+            _cleanup_partial_file(output_video_path)
+            return
+
+        if proc.returncode != 0 and use_gpu and can_stream_copy_audio and has_audio:
+            proc, stderr_lines, cur_frame, cur_fps, cur_speed, total_frames, cancelled = _run_ffmpeg_png_pipe(
+                build_cmd(use_nvenc=True, copy_audio=False),
+                feed_frames_fn=feed_frames_fn,
+                duration=duration,
+                total_frames=total_frames,
+                native_fps=effective_fps,
+                progress_callback=progress_callback,
+                on_proc_ready=on_proc_ready,
+                is_cancelled=is_cancelled,
+                status_prefix="Rendering generative scene (AAC)",
+            )
+            if cancelled or (is_cancelled and is_cancelled()):
+                _cleanup_partial_file(output_video_path)
+                return
+
+        if proc.returncode != 0:
+            proc, stderr_lines, cur_frame, cur_fps, cur_speed, total_frames, cancelled = _run_ffmpeg_png_pipe(
+                build_cmd(use_nvenc=False, copy_audio=False),
+                feed_frames_fn=feed_frames_fn,
+                duration=duration,
+                total_frames=total_frames,
+                native_fps=effective_fps,
+                progress_callback=progress_callback,
+                on_proc_ready=on_proc_ready,
+                is_cancelled=is_cancelled,
+                status_prefix="Rendering generative scene (CPU)",
+            )
+            if cancelled or (is_cancelled and is_cancelled()):
+                _cleanup_partial_file(output_video_path)
+                return
+
+        if proc.returncode != 0:
+            _cleanup_partial_file(output_video_path)
+            err_summary = "\n".join(stderr_lines[-10:]) if stderr_lines else "No stderr logged"
+            raise RuntimeError(f"FFmpeg PNG-pipe overlay failed with exit code {proc.returncode}:\n{err_summary}")
+
+        if progress_callback and proc.returncode == 0:
+            progress_callback({
+                "percent": 100,
+                "current_frame": total_frames,
+                "total_frames": total_frames,
+                "fps": cur_fps,
+                "speed": cur_speed,
+                "message": "Generative scene export complete!",
             })
     except Exception:
         _cleanup_partial_file(output_video_path)

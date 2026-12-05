@@ -1,4 +1,67 @@
-@import url('https://fonts.googleapis.com/css2?family=Bangers&family=Bebas+Neue&family=Inter:wght@300;400;500;600;700;800&family=Montserrat:wght@600;700;800;900&family=Outfit:wght@500;600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Russo+One&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Bangers&family=Bebas+Neue&family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@500;700&family=Montserrat:wght@600;700;800;900&family=Outfit:wght@500;600;700;800&family=Playfair+Display:ital,wght@0,400;0,700;1,400;1,700&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Russo+One&family=UnifrakturMaguntia&display=swap');
+
+@font-face {
+  font-family: 'UnifrakturMaguntia';
+  font-weight: 400 900;
+  font-style: normal;
+  font-display: swap;
+  src: url('/storage/fonts/UnifrakturMaguntia-Regular.ttf') format('truetype'),
+       url('/static/fonts/UnifrakturMaguntia-Regular.ttf') format('truetype');
+}
+
+@font-face {
+  font-family: 'Playfair Display';
+  font-weight: 400 600;
+  font-style: normal;
+  font-display: swap;
+  src: url('/storage/fonts/PlayfairDisplay-Regular.ttf') format('truetype'),
+       url('/static/fonts/PlayfairDisplay-Regular.ttf') format('truetype');
+}
+
+@font-face {
+  font-family: 'Playfair Display';
+  font-weight: 400 600;
+  font-style: italic;
+  font-display: swap;
+  src: url('/storage/fonts/PlayfairDisplay-Italic.ttf') format('truetype'),
+       url('/static/fonts/PlayfairDisplay-Italic.ttf') format('truetype');
+}
+
+@font-face {
+  font-family: 'Playfair Display';
+  font-weight: 700 900;
+  font-style: normal;
+  font-display: swap;
+  src: url('/storage/fonts/PlayfairDisplay-Bold.ttf') format('truetype'),
+       url('/static/fonts/PlayfairDisplay-Bold.ttf') format('truetype');
+}
+
+@font-face {
+  font-family: 'Playfair Display';
+  font-weight: 700 900;
+  font-style: italic;
+  font-display: swap;
+  src: url('/storage/fonts/PlayfairDisplay-BoldItalic.ttf') format('truetype'),
+       url('/static/fonts/PlayfairDisplay-BoldItalic.ttf') format('truetype');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-weight: 400 500;
+  font-style: normal;
+  font-display: swap;
+  src: url('/storage/fonts/JetBrainsMono-Medium.ttf') format('truetype'),
+       url('/static/fonts/JetBrainsMono-Medium.ttf') format('truetype');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-weight: 600 900;
+  font-style: normal;
+  font-display: swap;
+  src: url('/storage/fonts/JetBrainsMono-Bold.ttf') format('truetype'),
+       url('/static/fonts/JetBrainsMono-Bold.ttf') format('truetype');
+}
 
 /* ==========================================================================
    Apple Pro Studio Design System - AutoCaption

@@ -22,6 +22,7 @@ from fastapi.responses import StreamingResponse, FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 import imageio_ffmpeg
 from transcriber import (
@@ -68,6 +69,14 @@ from cleanup_rules import (
 from subtitle_exporter import generate_srt, generate_vtt
 from audio_separator import process_audio_separation, VOCALS_DIR
 from upscaler import is_upscaler_installed, ensure_upscaler_ready, upscale_video, AVAILABLE_MODELS, get_video_stream_info as get_upscaler_video_info
+from ai_settings import (
+    direct_motion_with_llm,
+    get_ai_settings,
+    save_ai_settings,
+    test_ai_connection,
+)
+from motion_director_store import sanitize_motion_direction
+from sfx_synthesizer import generate_sfx_wav
 
 # Base Directories
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -148,6 +157,140 @@ def sanitize_filename(raw_name: Optional[str], fallback_stem: str, ext: str = ".
     return f"{stem}{ext}" if ext else stem
 
 
+def _safe_remove_file(path: Optional[str]) -> bool:
+    """Safely remove a file if it exists and is not .gitkeep."""
+    if not path:
+        return False
+    try:
+        if os.path.basename(path) == ".gitkeep":
+            return False
+        if os.path.isfile(path):
+            os.remove(path)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _resolve_export_output_dir(output_dir: Optional[str]) -> tuple:
+    """Resolve target directory for rendered exports; defaults to EXPORTS_DIR."""
+    if not output_dir or not str(output_dir).strip():
+        return (EXPORTS_DIR, False)
+    norm_dir = os.path.normpath(str(output_dir).strip())
+    if not os.path.isabs(norm_dir):
+        raise HTTPException(status_code=400, detail="output_dir must be an absolute directory path")
+    if os.path.isfile(norm_dir):
+        raise HTTPException(status_code=400, detail="output_dir points to an existing file, not a folder")
+    try:
+        os.makedirs(norm_dir, exist_ok=True)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Cannot create output directory: {e}")
+    if os.path.abspath(norm_dir).lower() == os.path.abspath(EXPORTS_DIR).lower():
+        return (EXPORTS_DIR, False)
+    return (norm_dir, True)
+
+
+def _collect_referenced_upload_filenames() -> set:
+    """Collect upload filenames referenced by saved projects in PROJECTS_DIR."""
+    refs = set()
+    if not os.path.isdir(PROJECTS_DIR):
+        return refs
+    for fname in os.listdir(PROJECTS_DIR):
+        if not fname.endswith(".json"):
+            continue
+        fpath = os.path.join(PROJECTS_DIR, fname)
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                continue
+            vf = data.get("videoFilename")
+            if vf and isinstance(vf, str) and vf.strip():
+                vnorm = vf.strip()
+                refs.add(vnorm.lower() if sys.platform == "win32" else vnorm)
+                bname = os.path.basename(vnorm)
+                refs.add(bname.lower() if sys.platform == "win32" else bname)
+        except Exception:
+            continue
+    return refs
+
+
+def _dir_size_and_count(folder: str, exclude_names: tuple = (".gitkeep",)) -> Dict[str, Any]:
+    """Compute file count and byte/MB size for a directory."""
+    count = 0
+    total_bytes = 0
+    if os.path.isdir(folder):
+        for root, _, files in os.walk(folder):
+            for fname in files:
+                if fname in exclude_names:
+                    continue
+                fpath = os.path.join(root, fname)
+                try:
+                    total_bytes += os.path.getsize(fpath)
+                    count += 1
+                except Exception:
+                    pass
+    return {
+        "files": count,
+        "bytes": total_bytes,
+        "mb": round(total_bytes / (1024 * 1024), 2),
+    }
+
+
+def _get_storage_stats() -> Dict[str, Any]:
+    """Return live storage breakdown for backend/storage subdirectories."""
+    debug_dir = os.path.join(STORAGE_DIR, "debug")
+    exports_stats = _dir_size_and_count(EXPORTS_DIR)
+    uploads_stats = _dir_size_and_count(UPLOADS_DIR)
+    debug_stats = _dir_size_and_count(debug_dir)
+    thumbnails_stats = _dir_size_and_count(THUMBNAILS_DIR)
+    waveforms_stats = _dir_size_and_count(WAVEFORMS_DIR)
+    vocals_stats = _dir_size_and_count(VOCALS_DIR)
+
+    refs = _collect_referenced_upload_filenames()
+    unused_count = 0
+    unused_bytes = 0
+    if os.path.isdir(UPLOADS_DIR):
+        for fname in os.listdir(UPLOADS_DIR):
+            if fname == ".gitkeep":
+                continue
+            fpath = os.path.join(UPLOADS_DIR, fname)
+            if not os.path.isfile(fpath):
+                continue
+            key = fname.lower() if sys.platform == "win32" else fname
+            if key not in refs:
+                try:
+                    unused_bytes += os.path.getsize(fpath)
+                    unused_count += 1
+                except Exception:
+                    pass
+
+    unused_uploads_stats = {
+        "files": unused_count,
+        "bytes": unused_bytes,
+        "mb": round(unused_bytes / (1024 * 1024), 2),
+    }
+    total_bytes = (
+        exports_stats["bytes"]
+        + uploads_stats["bytes"]
+        + debug_stats["bytes"]
+        + thumbnails_stats["bytes"]
+        + waveforms_stats["bytes"]
+        + vocals_stats["bytes"]
+    )
+    return {
+        "exports": exports_stats,
+        "uploads": uploads_stats,
+        "unused_uploads": unused_uploads_stats,
+        "debug": debug_stats,
+        "thumbnails": thumbnails_stats,
+        "waveforms": waveforms_stats,
+        "vocals": vocals_stats,
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 2),
+    }
+
+
 def _kill_proc_tree(proc: Optional[subprocess.Popen]) -> None:
     if not proc:
         return
@@ -226,6 +369,7 @@ class RenderRequest(BaseModel):
     preview_metrics: Optional[Dict[str, Any]] = None
     linked_path: Optional[str] = None
     output_filename: Optional[str] = None
+    output_dir: Optional[str] = None
     ai_upscale: Optional[bool] = False
     ai_model: Optional[str] = "realesr-animevideov3"
     fps: Optional[float] = None
@@ -276,8 +420,26 @@ class VocalModelActionRequest(BaseModel):
     model_id: str
 
 class BatchZipRequest(BaseModel):
-    filenames: List[str]
+    filenames: List[str] = []
+    file_paths: Optional[List[str]] = None
     zip_name: Optional[str] = "AutoCaption_Batch_Export.zip"
+
+
+class BrowseFolderRequest(BaseModel):
+    initial_dir: Optional[str] = None
+
+
+class OpenFolderRequest(BaseModel):
+    folder_path: Optional[str] = None
+    file_path: Optional[str] = None
+
+
+class BatchCleanupRequest(BaseModel):
+    filenames: List[str]
+
+
+class StorageCleanupRequest(BaseModel):
+    targets: List[str] = ["exports"]
 
 class TagRec709Request(BaseModel):
     file_path: Optional[str] = None
@@ -706,6 +868,84 @@ def browse_file_endpoint():
     except Exception as e:
         log_msg("ERROR", f"Native browse file failed: {e}")
         return {"cancelled": True, "error": str(e)}
+
+
+@app.post("/api/media/browse-folder")
+def browse_folder_endpoint(req: Optional[BrowseFolderRequest] = Body(default=None)):
+    """Launches the native Windows folder picker dialog without copying files."""
+    try:
+        picker_script = os.path.join(BASE_DIR, "file_picker.py")
+        cmd = [sys.executable, picker_script, "--mode", "folder"]
+        initial_dir = (req.initial_dir or "").strip() if req else ""
+        if initial_dir and os.path.isdir(initial_dir):
+            cmd.extend(["--initial-dir", os.path.normpath(initial_dir)])
+
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+        )
+        output = res.stdout.strip()
+        if not output:
+            return {"cancelled": True}
+
+        selected_folder = None
+        try:
+            parsed = json.loads(output)
+            if parsed.get("cancelled", False):
+                return {"cancelled": True}
+            selected_folder = parsed.get("folder_path") or parsed.get("path")
+        except Exception:
+            selected_folder = output
+
+        if not selected_folder or selected_folder == "__CANCELLED__":
+            return {"cancelled": True}
+
+        norm_path = os.path.normpath(selected_folder)
+        os.makedirs(norm_path, exist_ok=True)
+        if not os.path.isdir(norm_path):
+            return {"cancelled": True}
+
+        log_msg("MEDIA", f"Selected batch output folder: '{norm_path}'")
+        return {"cancelled": False, "folder_path": norm_path}
+    except Exception as e:
+        log_msg("ERROR", f"Native browse folder failed: {e}")
+        return {"cancelled": True, "error": str(e)}
+
+
+@app.post("/api/media/open-folder")
+def open_folder_endpoint(req: OpenFolderRequest):
+    """Opens a local folder (or highlights an exported file in Windows Explorer)."""
+    file_path = os.path.normpath(req.file_path.strip()) if req.file_path and req.file_path.strip() else None
+    folder_path = os.path.normpath(req.folder_path.strip()) if req.folder_path and req.folder_path.strip() else None
+
+    target_to_open = None
+    if file_path and os.path.isfile(file_path):
+        target_to_open = file_path
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", f"/select,{file_path}"])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(file_path)])
+    elif folder_path and os.path.isdir(folder_path):
+        target_to_open = folder_path
+        if sys.platform == "win32":
+            os.startfile(folder_path)
+        else:
+            subprocess.Popen(["xdg-open", folder_path])
+    elif file_path and os.path.isdir(os.path.dirname(file_path)):
+        target_to_open = os.path.dirname(file_path)
+        if sys.platform == "win32":
+            os.startfile(target_to_open)
+        else:
+            subprocess.Popen(["xdg-open", target_to_open])
+    else:
+        raise HTTPException(status_code=404, detail="Target folder or file does not exist on disk")
+
+    return {"status": "opened", "path": target_to_open}
 
 @app.post("/api/media/link-path")
 def link_path_endpoint(req: LinkPathRequest):
@@ -1753,7 +1993,7 @@ def _do_render_task(job_id: str, req: RenderRequest, source_path: str, output_pa
                 active_clips = normalize_export_clips(req.video_clips, src_info["duration"])
                 if active_clips:
                     RENDER_JOBS[job_id]["message"] = "Phase 1/2: Pre-trimming kept clips before AI super-resolution..."
-                    temp_upscale_trim_path = os.path.join(EXPORTS_DIR, f"tmp_pretrim_{job_id}.mp4")
+                    temp_upscale_trim_path = os.path.join(tempfile.gettempdir(), f"autocaption_pretrim_{job_id}.mp4")
                     render_trimmed_clean_video(
                         source_video_path=source_path,
                         output_video_path=temp_upscale_trim_path,
@@ -1848,15 +2088,22 @@ def _do_render_task(job_id: str, req: RenderRequest, source_path: str, output_pa
             )
         
         if RENDER_JOBS[job_id].get("status") != "cancelled":
+            saved_to_custom = bool(RENDER_JOBS[job_id].get("saved_to_custom_dir"))
+            final_download_url = (
+                f"/api/media/stream?path={urllib.parse.quote(output_path)}"
+                if saved_to_custom
+                else f"/static/exports/{export_filename}"
+            )
             RENDER_JOBS[job_id]["percent"] = 100
             RENDER_JOBS[job_id]["status"] = "done"
             RENDER_JOBS[job_id]["stage"] = "completed"
             RENDER_JOBS[job_id]["message"] = "Export successfully completed!"
             RENDER_JOBS[job_id]["export_filename"] = export_filename
-            RENDER_JOBS[job_id]["download_url"] = f"/static/exports/{export_filename}"
+            RENDER_JOBS[job_id]["saved_path"] = output_path
+            RENDER_JOBS[job_id]["download_url"] = final_download_url
             if clean_filename and os.path.isfile(os.path.join(EXPORTS_DIR, clean_filename)):
                 RENDER_JOBS[job_id]["clean_download_url"] = f"/static/exports/{clean_filename}"
-            log_msg("SUCCESS", f"[{engine_name} | {mode_label}] Export complete: {export_filename}")
+            log_msg("SUCCESS", f"[{engine_name} | {mode_label}] Export complete: {output_path}")
     except Exception as e:
         if RENDER_JOBS[job_id].get("status") != "cancelled":
             RENDER_JOBS[job_id]["status"] = "error"
@@ -1871,6 +2118,19 @@ def _do_render_task(job_id: str, req: RenderRequest, source_path: str, output_pa
 def render_endpoint(req: RenderRequest, background_tasks: BackgroundTasks):
     if req.segments is None:
         req.segments = []
+    layout_mode = str((req.style or {}).get("layoutMode") or "standard").strip().lower()
+    has_grid_seg = any(
+        isinstance(s, dict) and str(s.get("gridMode") or "").strip().lower() in ("grid", "custom")
+        for s in req.segments
+    )
+    if layout_mode in ("dynamic_grid", "ai_director") or has_grid_seg:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Layout mode '{layout_mode}' (and per-segment Dynamic Grid overrides) cannot be rendered "
+                "with legacy 'ass' or 'dom' engines. Use '/api/render-hybrid' ('hybrid') or 'client_canvas'."
+            ),
+        )
     if (req.width or 0) <= 0 or (req.height or 0) <= 0:
         raise HTTPException(status_code=400, detail="Invalid export dimensions")
 
@@ -1881,11 +2141,12 @@ def render_endpoint(req: RenderRequest, background_tasks: BackgroundTasks):
 
     _prune_old_jobs()
     job_id = uuid.uuid4().hex[:12]
+    target_dir, is_custom_dir = _resolve_export_output_dir(req.output_dir)
     export_filename = sanitize_filename(req.output_filename, f"export_{job_id}", ".mp4")
-    output_path = os.path.join(EXPORTS_DIR, export_filename)
+    output_path = os.path.join(target_dir, export_filename)
     if os.path.abspath(output_path) == os.path.abspath(source_path):
         export_filename = f"{os.path.splitext(export_filename)[0]}_{job_id[:6]}.mp4"
-        output_path = os.path.join(EXPORTS_DIR, export_filename)
+        output_path = os.path.join(target_dir, export_filename)
 
     debug_dir = os.path.join(BASE_DIR, "storage", "debug")
     os.makedirs(debug_dir, exist_ok=True)
@@ -1895,13 +2156,21 @@ def render_endpoint(req: RenderRequest, background_tasks: BackgroundTasks):
             f.write(req.model_dump_json(indent=2))
     except Exception:
         pass
-    
+
+    download_url = (
+        f"/api/media/stream?path={urllib.parse.quote(output_path)}"
+        if is_custom_dir
+        else f"/static/exports/{export_filename}"
+    )
+
     RENDER_JOBS[job_id] = {
         "job_id": job_id,
         "percent": 0,
         "status": "queued",
         "export_filename": export_filename,
-        "download_url": f"/static/exports/{export_filename}",
+        "saved_path": output_path,
+        "saved_to_custom_dir": is_custom_dir,
+        "download_url": download_url,
         "error": None
     }
     
@@ -1911,7 +2180,9 @@ def render_endpoint(req: RenderRequest, background_tasks: BackgroundTasks):
         "status": "queued",
         "job_id": job_id,
         "export_filename": export_filename,
-        "download_url": f"/static/exports/{export_filename}"
+        "saved_path": output_path,
+        "saved_to_custom_dir": is_custom_dir,
+        "download_url": download_url
     }
 
 def _do_hybrid_render_task(
@@ -1929,6 +2200,7 @@ def _do_hybrid_render_task(
     contrast: float,
     video_duration: Optional[float] = None,
     video_clips: Optional[List[Dict[str, Any]]] = None,
+    sfx_wav_path: Optional[str] = None,
 ):
     def is_cancelled():
         return RENDER_JOBS.get(job_id, {}).get("status") == "cancelled"
@@ -1966,19 +2238,27 @@ def _do_hybrid_render_task(
             contrast=contrast,
             target_fps=fps,
             video_clips=video_clips,
+            sfx_wav_path=sfx_wav_path,
             on_proc_ready=on_proc,
             progress_callback=on_progress,
             is_cancelled=is_cancelled
         )
 
         if RENDER_JOBS[job_id].get("status") != "cancelled":
+            saved_to_custom = bool(RENDER_JOBS[job_id].get("saved_to_custom_dir"))
+            final_download_url = (
+                f"/api/media/stream?path={urllib.parse.quote(output_path)}"
+                if saved_to_custom
+                else f"/static/exports/{export_filename}"
+            )
             RENDER_JOBS[job_id]["percent"] = 100
             RENDER_JOBS[job_id]["status"] = "done"
             RENDER_JOBS[job_id]["stage"] = "completed"
             RENDER_JOBS[job_id]["message"] = "Hybrid Studio export successfully completed!"
             RENDER_JOBS[job_id]["export_filename"] = export_filename
-            RENDER_JOBS[job_id]["download_url"] = f"/static/exports/{export_filename}"
-            log_msg("SUCCESS", f"[Hybrid Studio Overlay] Export complete: {export_filename}")
+            RENDER_JOBS[job_id]["saved_path"] = output_path
+            RENDER_JOBS[job_id]["download_url"] = final_download_url
+            log_msg("SUCCESS", f"[Hybrid Studio Overlay] Export complete: {output_path}")
     except Exception as e:
         if RENDER_JOBS[job_id].get("status") != "cancelled":
             RENDER_JOBS[job_id]["status"] = "error"
@@ -1988,11 +2268,12 @@ def _do_hybrid_render_task(
     finally:
         if job_id in ACTIVE_RENDER_PROCESSES:
             del ACTIVE_RENDER_PROCESSES[job_id]
-        if os.path.exists(overlay_webm_path):
-            try:
-                os.remove(overlay_webm_path)
-            except Exception:
-                pass
+        for tmp_file in (overlay_webm_path, sfx_wav_path):
+            if tmp_file and os.path.exists(tmp_file):
+                try:
+                    os.remove(tmp_file)
+                except Exception:
+                    pass
 
 @app.post("/api/render-hybrid")
 def render_hybrid_endpoint(
@@ -2001,6 +2282,7 @@ def render_hybrid_endpoint(
     video_filename: str = Form(""),
     linked_path: Optional[str] = Form(None),
     output_filename: Optional[str] = Form(None),
+    output_dir: Optional[str] = Form(None),
     width: int = Form(1080),
     height: int = Form(1920),
     fps: float = Form(30.0),
@@ -2010,6 +2292,7 @@ def render_hybrid_endpoint(
     contrast: float = Form(1.0),
     video_duration: Optional[float] = Form(None),
     video_clips: Optional[str] = Form(None),
+    motion_direction: Optional[str] = Form(None),
 ):
     parsed_clips = None
     if video_clips and isinstance(video_clips, str) and video_clips.strip():
@@ -2019,6 +2302,19 @@ def render_hybrid_endpoint(
                 parsed_clips = loaded
         except Exception:
             parsed_clips = None
+
+    parsed_motion = None
+    if motion_direction and isinstance(motion_direction, str) and motion_direction.strip():
+        try:
+            loaded_md = json.loads(motion_direction)
+            if isinstance(loaded_md, dict):
+                parsed_motion = sanitize_motion_direction(
+                    loaded_md,
+                    {"duration": video_duration} if (video_duration and video_duration > 0) else None,
+                )
+        except Exception:
+            parsed_motion = None
+
     source_path = resolve_media_path(video_filename, linked_path)
     if not source_path:
         log_msg("RENDER", f"Source file not found: video_filename='{video_filename}', linked_path='{linked_path}'")
@@ -2026,20 +2322,41 @@ def render_hybrid_endpoint(
 
     _prune_old_jobs()
     job_id = uuid.uuid4().hex[:12]
+    target_dir, is_custom_dir = _resolve_export_output_dir(output_dir)
 
-    overlay_filename = f"overlay_{job_id}.webm"
-    overlay_path = os.path.join(UPLOADS_DIR, overlay_filename)
+    overlay_path = os.path.join(tempfile.gettempdir(), f"autocaption_overlay_{job_id}.webm")
     try:
         with open(overlay_path, "wb") as f_out:
             shutil.copyfileobj(file.file, f_out)
     except Exception as save_err:
         raise HTTPException(status_code=500, detail=f"Failed to save overlay track: {save_err}")
 
+    sfx_wav_path = None
+    if parsed_motion and (parsed_motion.get("audio") or {}).get("cutSfxEnabled"):
+        try:
+            eff_dur = float(video_duration or 0.0)
+            if eff_dur <= 0.1:
+                probed_dur, _, _ = get_video_stream_info(source_path)
+                norm_clips = normalize_export_clips(parsed_clips, probed_dur)
+                eff_dur = sum(e - s for s, e in norm_clips) if norm_clips else probed_dur
+            if eff_dur > 0.1:
+                sfx_cand = os.path.join(tempfile.gettempdir(), f"autocaption_sfx_{job_id}.wav")
+                sfx_wav_path = generate_sfx_wav(parsed_motion, eff_dur, sfx_cand)
+        except Exception as sfx_err:
+            log_msg("WARN", f"Cut SFX synthesis skipped for job {job_id}: {sfx_err}")
+            sfx_wav_path = None
+
     export_filename = sanitize_filename(output_filename, f"export_{job_id}", ".mp4")
-    output_path = os.path.join(EXPORTS_DIR, export_filename)
+    output_path = os.path.join(target_dir, export_filename)
     if os.path.abspath(output_path) == os.path.abspath(source_path):
         export_filename = f"{os.path.splitext(export_filename)[0]}_{job_id[:6]}.mp4"
-        output_path = os.path.join(EXPORTS_DIR, export_filename)
+        output_path = os.path.join(target_dir, export_filename)
+
+    download_url = (
+        f"/api/media/stream?path={urllib.parse.quote(output_path)}"
+        if is_custom_dir
+        else f"/static/exports/{export_filename}"
+    )
 
     RENDER_JOBS[job_id] = {
         "job_id": job_id,
@@ -2048,7 +2365,10 @@ def render_hybrid_endpoint(
         "stage": "starting",
         "message": "Initializing Hybrid Studio pipeline...",
         "export_filename": export_filename,
-        "download_url": f"/static/exports/{export_filename}",
+        "saved_path": output_path,
+        "saved_to_custom_dir": is_custom_dir,
+        "download_url": download_url,
+        "sfx_applied": bool(sfx_wav_path),
         "error": None
     }
     
@@ -2068,13 +2388,17 @@ def render_hybrid_endpoint(
         contrast,
         video_duration,
         parsed_clips,
+        sfx_wav_path,
     )
 
     return {
         "status": "queued",
         "job_id": job_id,
         "export_filename": export_filename,
-        "download_url": f"/static/exports/{export_filename}"
+        "saved_path": output_path,
+        "saved_to_custom_dir": is_custom_dir,
+        "download_url": download_url,
+        "sfx_applied": bool(sfx_wav_path),
     }
 
 @app.post("/api/render-cancel/{job_id}")
@@ -2096,58 +2420,75 @@ def get_render_progress(job_id: str):
     return RENDER_JOBS[job_id]
 
 @app.get("/api/download/{filename}")
-def download_file_endpoint(filename: str):
+def download_file_endpoint(filename: str, delete_after: bool = False):
     """
     Forces browser to download the file directly as an attachment without navigating or streaming in the active tab.
+    When delete_after=True and the file resides in EXPORTS_DIR, deletes the temporary export file once sent.
     """
     clean_name = os.path.basename(urllib.parse.unquote(filename))
     fpath = os.path.join(EXPORTS_DIR, clean_name)
-    if not os.path.isfile(fpath):
+    is_in_exports = False
+    if os.path.isfile(fpath):
+        is_in_exports = True
+    else:
         up_path = os.path.join(UPLOADS_DIR, clean_name)
         if os.path.isfile(up_path):
             fpath = up_path
         else:
             raise HTTPException(status_code=404, detail="File not found on disk")
 
+    bg_task = BackgroundTask(_safe_remove_file, fpath) if (delete_after and is_in_exports) else None
     return FileResponse(
         fpath,
         media_type="application/octet-stream",
         filename=clean_name,
         headers={
             "Content-Disposition": f'attachment; filename="{clean_name}"'
-        }
+        },
+        background=bg_task,
     )
 
 @app.post("/api/batch/save-export")
 def save_batch_export_endpoint(
     file: UploadFile = File(...),
-    filename: Optional[str] = Form(None)
+    filename: Optional[str] = Form(None),
+    output_dir: Optional[str] = Form(None),
 ):
     """
-    Saves a finished client-rendered video export directly into EXPORTS_DIR
-    with its real target filename for batch download and ZIP packaging.
+    Saves a finished client-rendered video export directly into EXPORTS_DIR (or custom output_dir)
+    with its real target filename.
     """
-    os.makedirs(EXPORTS_DIR, exist_ok=True)
+    target_dir, is_custom_dir = _resolve_export_output_dir(output_dir)
+    os.makedirs(target_dir, exist_ok=True)
     clean_name = sanitize_filename(filename or file.filename, f"export_{uuid.uuid4().hex[:8]}", ".mp4")
-    out_path = os.path.join(EXPORTS_DIR, clean_name)
+    out_path = os.path.join(target_dir, clean_name)
     with open(out_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
     file_size = os.path.getsize(out_path)
-    log_msg("EXPORT", f"Saved client export to backend storage: '{clean_name}' ({file_size} bytes)")
+    download_url = (
+        f"/api/media/stream?path={urllib.parse.quote(out_path)}"
+        if is_custom_dir
+        else f"/static/exports/{clean_name}"
+    )
+    log_msg("EXPORT", f"Saved client export to {'custom folder' if is_custom_dir else 'backend storage'}: '{out_path}' ({file_size} bytes)")
     return {
         "status": "saved",
         "filename": clean_name,
-        "download_url": f"/static/exports/{clean_name}"
+        "saved_path": out_path,
+        "saved_to_custom_dir": is_custom_dir,
+        "download_url": download_url,
     }
 
 @app.post("/api/batch/zip-exports")
 def create_batch_zip_endpoint(req: BatchZipRequest):
     """
-    Creates a single ZIP archive containing all specified exported video filenames
+    Creates a single ZIP archive containing all specified exported video filenames or file_paths
     and returns direct download metadata.
     """
-    if not req.filenames:
+    has_filenames = bool(req.filenames)
+    has_paths = bool(req.file_paths)
+    if not has_filenames and not has_paths:
         raise HTTPException(status_code=400, detail="No filenames provided for batch ZIP archive")
 
     os.makedirs(EXPORTS_DIR, exist_ok=True)
@@ -2158,8 +2499,37 @@ def create_batch_zip_endpoint(req: BatchZipRequest):
 
     added_count = 0
     seen_arcnames = set()
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for fname in req.filenames:
+    added_realpaths = set()
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
+        def _add_file_to_zip(fpath: str, preferred_name: Optional[str] = None):
+            nonlocal added_count
+            if not _is_valid_media_file(fpath):
+                return
+            rpath = os.path.abspath(fpath).lower() if sys.platform == "win32" else os.path.abspath(fpath)
+            if rpath in added_realpaths:
+                return
+            base = preferred_name or os.path.basename(fpath)
+            arcname = base if base.lower().endswith(".mp4") else f"{base}.mp4"
+            if arcname in seen_arcnames:
+                stem, ext = os.path.splitext(arcname)
+                idx = 2
+                while f"{stem}_{idx}{ext}" in seen_arcnames:
+                    idx += 1
+                arcname = f"{stem}_{idx}{ext}"
+            seen_arcnames.add(arcname)
+            added_realpaths.add(rpath)
+            zf.write(fpath, arcname=arcname)
+            added_count += 1
+
+        if req.file_paths:
+            for raw_path in req.file_paths:
+                if not raw_path or not isinstance(raw_path, str):
+                    continue
+                norm_p = os.path.normpath(raw_path.strip())
+                if os.path.isabs(norm_p) and _is_valid_media_file(norm_p):
+                    _add_file_to_zip(norm_p)
+
+        for fname in (req.filenames or []):
             clean_fname = os.path.basename(urllib.parse.unquote(str(fname)))
             if not clean_fname:
                 continue
@@ -2178,7 +2548,9 @@ def create_batch_zip_endpoint(req: BatchZipRequest):
                 if resolved and _is_valid_media_file(resolved):
                     fpath = resolved
             if _is_valid_media_file(fpath):
-                arcname = clean_fname if clean_fname.lower().endswith(".mp4") else f"{clean_fname}.mp4"
+                # Allow duplicate filenames from req.filenames (e.g., identical export names) if distinct request item
+                base_arc = clean_fname if clean_fname.lower().endswith(".mp4") else f"{clean_fname}.mp4"
+                arcname = base_arc
                 if arcname in seen_arcnames:
                     stem, ext = os.path.splitext(arcname)
                     idx = 2
@@ -2203,6 +2575,139 @@ def create_batch_zip_endpoint(req: BatchZipRequest):
         "zip_filename": zip_output_filename,
         "download_url": f"/static/exports/{zip_output_filename}",
         "file_count": added_count
+    }
+
+
+@app.post("/api/batch/cleanup-exports")
+def cleanup_batch_exports_endpoint(req: BatchCleanupRequest):
+    """Deletes specified temporary export files from EXPORTS_DIR safely."""
+    deleted_count = 0
+    freed_bytes = 0
+    exports_root = os.path.abspath(EXPORTS_DIR)
+    for raw_name in (req.filenames or []):
+        clean_name = os.path.basename(urllib.parse.unquote(str(raw_name or "")).strip())
+        if not clean_name or clean_name in (".", "..", ".gitkeep"):
+            continue
+        fpath = os.path.abspath(os.path.join(exports_root, clean_name))
+        try:
+            if os.path.commonpath([exports_root, fpath]) != exports_root:
+                continue
+        except ValueError:
+            continue
+        if os.path.isfile(fpath):
+            try:
+                fsize = os.path.getsize(fpath)
+                os.remove(fpath)
+                deleted_count += 1
+                freed_bytes += fsize
+            except Exception:
+                pass
+    if deleted_count > 0:
+        log_msg("EXPORT", f"Freed {round(freed_bytes / (1024 * 1024), 2)} MB ({deleted_count} export file(s)) from backend storage")
+    return {
+        "deleted_count": deleted_count,
+        "freed_bytes": freed_bytes,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+    }
+
+
+@app.get("/api/storage/stats")
+def get_storage_stats_endpoint():
+    """Returns disk usage stats for backend/storage subdirectories."""
+    return _get_storage_stats()
+
+
+@app.post("/api/storage/cleanup")
+def cleanup_storage_endpoint(req: StorageCleanupRequest):
+    """Cleans temporary backend storage targets while preserving active renders and project-referenced uploads."""
+    targets = {str(t).strip().lower() for t in (req.targets or []) if t}
+    deleted_files = 0
+    freed_bytes = 0
+
+    active_export_names = set()
+    with _JOBS_LOCK:
+        for job in RENDER_JOBS.values():
+            if job.get("status") in _ACTIVE_JOB_STATES and job.get("export_filename"):
+                ef = str(job["export_filename"])
+                active_export_names.add(ef.lower() if sys.platform == "win32" else ef)
+
+    if "exports" in targets and os.path.isdir(EXPORTS_DIR):
+        for fname in os.listdir(EXPORTS_DIR):
+            if fname == ".gitkeep":
+                continue
+            key = fname.lower() if sys.platform == "win32" else fname
+            if key in active_export_names:
+                continue
+            fpath = os.path.join(EXPORTS_DIR, fname)
+            if os.path.isfile(fpath):
+                try:
+                    fsize = os.path.getsize(fpath)
+                    os.remove(fpath)
+                    deleted_files += 1
+                    freed_bytes += fsize
+                except Exception:
+                    pass
+
+    if "unused_uploads" in targets and os.path.isdir(UPLOADS_DIR):
+        refs = _collect_referenced_upload_filenames()
+        for fname in os.listdir(UPLOADS_DIR):
+            if fname == ".gitkeep":
+                continue
+            key = fname.lower() if sys.platform == "win32" else fname
+            if key in refs:
+                continue
+            fpath = os.path.join(UPLOADS_DIR, fname)
+            if os.path.isfile(fpath):
+                try:
+                    fsize = os.path.getsize(fpath)
+                    os.remove(fpath)
+                    deleted_files += 1
+                    freed_bytes += fsize
+                except Exception:
+                    pass
+
+    if "debug" in targets:
+        debug_dir = os.path.join(STORAGE_DIR, "debug")
+        if os.path.isdir(debug_dir):
+            for fname in os.listdir(debug_dir):
+                if fname == ".gitkeep":
+                    continue
+                fpath = os.path.join(debug_dir, fname)
+                if os.path.isfile(fpath):
+                    try:
+                        fsize = os.path.getsize(fpath)
+                        os.remove(fpath)
+                        deleted_files += 1
+                        freed_bytes += fsize
+                    except Exception:
+                        pass
+
+    if "vocals" in targets and os.path.isdir(VOCALS_DIR):
+        for entry in os.listdir(VOCALS_DIR):
+            if entry == ".gitkeep":
+                continue
+            vpath = os.path.join(VOCALS_DIR, entry)
+            try:
+                if os.path.isfile(vpath):
+                    fsize = os.path.getsize(vpath)
+                    os.remove(vpath)
+                    deleted_files += 1
+                    freed_bytes += fsize
+                elif os.path.isdir(vpath):
+                    dir_stats = _dir_size_and_count(vpath)
+                    shutil.rmtree(vpath, ignore_errors=True)
+                    deleted_files += dir_stats["files"]
+                    freed_bytes += dir_stats["bytes"]
+            except Exception:
+                pass
+
+    freed_mb = round(freed_bytes / (1024 * 1024), 2)
+    log_msg("STORAGE", f"Cleaned targets {sorted(targets)}: {deleted_files} file(s), freed {freed_mb} MB")
+    return {
+        "deleted_files": deleted_files,
+        "freed_bytes": freed_bytes,
+        "freed_mb": freed_mb,
+        "stats": _get_storage_stats(),
     }
 
 # ---------------------------------------------------------------------------
@@ -2775,6 +3280,115 @@ def export_subtitles_endpoint(req: SubtitleExportRequest):
             "X-Cue-Count": str(count),
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# AI Motion Director Settings & Generation Endpoints
+# ---------------------------------------------------------------------------
+
+class AiSettingsUpdateRequest(BaseModel):
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    baseUrl: Optional[str] = None
+    apiKey: Optional[str] = None
+    clearApiKey: Optional[bool] = False
+    temperature: Optional[float] = None
+
+
+class AiDirectRequest(BaseModel):
+    project_id: Optional[str] = None
+    prompt: str = ""
+    segments: Optional[List[Dict[str, Any]]] = None
+    style: Optional[Dict[str, Any]] = None
+    video_info: Optional[Dict[str, Any]] = None
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    baseUrl: Optional[str] = None
+    apiKey: Optional[str] = None
+    temperature: Optional[float] = None
+    save_to_project: Optional[bool] = False
+
+
+@app.get("/api/ai/settings")
+def get_ai_settings_endpoint():
+    return get_ai_settings(mask=True)
+
+
+@app.put("/api/ai/settings")
+def update_ai_settings_endpoint(req: AiSettingsUpdateRequest):
+    try:
+        payload = {k: v for k, v in req.model_dump().items() if v is not None}
+        return save_ai_settings(payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/ai/test")
+def test_ai_connection_endpoint(req: Optional[AiSettingsUpdateRequest] = Body(default=None)):
+    try:
+        override = {k: v for k, v in req.model_dump().items() if v is not None} if req else None
+        return test_ai_connection(override_settings=override)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/ai/direct")
+def direct_motion_endpoint(req: AiDirectRequest):
+    from project_store import get_project as _get_proj, save_project as _save_proj
+
+    segments = req.segments
+    style = req.style
+    video_info = dict(req.video_info or {})
+    proj = None
+
+    if req.project_id:
+        proj = _get_proj(req.project_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail=f"Project '{req.project_id}' not found")
+        if segments is None:
+            segments = proj.get("segments") or []
+        if style is None:
+            style = proj.get("style") or {}
+        if not video_info:
+            video_info = {
+                "width": proj.get("videoWidth") or proj.get("width") or 1080,
+                "height": proj.get("videoHeight") or proj.get("height") or 1920,
+                "aspectRatio": proj.get("aspectRatio") or "9:16",
+                "duration": proj.get("duration") or proj.get("sourceDuration") or 0,
+            }
+
+    override: Dict[str, Any] = {}
+    for key in ("provider", "model", "baseUrl", "apiKey", "temperature"):
+        val = getattr(req, key, None)
+        if val is not None:
+            override[key] = val
+
+    try:
+        motion_direction = direct_motion_with_llm(
+            segments=segments or [],
+            prompt=req.prompt,
+            style=style,
+            video_info=video_info,
+            settings_override=override or None,
+        )
+        if proj is not None and req.save_to_project:
+            proj["motionDirection"] = motion_direction
+            if isinstance(proj.get("style"), dict):
+                proj["style"]["layoutMode"] = "ai_director"
+            _save_proj(proj)
+
+        return {
+            "status": "directed",
+            "motionDirection": motion_direction,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"AI Motion Director failed: {e}")
 
 
 if __name__ == "__main__":

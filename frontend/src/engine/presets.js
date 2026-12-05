@@ -1,5 +1,12 @@
 import builtinPresetsData from './builtinPresets.json' with { type: 'json' };
 
+export const LAYOUT_MODES = ['standard', 'dynamic_grid', 'ai_director'];
+export const GRID_TEMPLATES = ['bento_editorial', 'kinetic_collage', 'brutalist_hud', 'fullframe_takeover'];
+export const GRID_CHOREOGRAPHIES = ['progressive', 'spotlight'];
+export const GRID_EASINGS = ['editorial', 'spring', 'expo', 'back'];
+export const GRID_TRANSITION_STYLES = ['luxury_editorial', 'char_slit_ae', 'silk_camera', 'chromatic_snap'];
+export const GRID_FONT_PACKS = ['swiss_editorial', 'viral_bold', 'tech_brutalist', 'luxury_serif', 'human_craft'];
+
 export const DEFAULT_STYLE = {
   ...builtinPresetsData.defaultStyle
 };
@@ -8,6 +15,16 @@ function toNum(val, fallback) {
   if (val === null || val === undefined || val === '') return fallback;
   const n = Number(val);
   return Number.isFinite(n) ? n : fallback;
+}
+
+function cleanStr(val, fallback) {
+  const s = String(val ?? '').trim();
+  return s || fallback;
+}
+
+function pickEnum(val, allowed, fallback) {
+  const s = String(val || '').trim().toLowerCase();
+  return allowed.includes(s) ? s : fallback;
 }
 
 export function sanitizeStyle(style = {}) {
@@ -88,7 +105,7 @@ export function sanitizeStyle(style = {}) {
     positionX: Math.max(5, Math.min(95, toNum(s.positionX, DEFAULT_STYLE.positionX))),
     positionY: Math.max(5, Math.min(95, toNum(s.positionY, DEFAULT_STYLE.positionY))),
     animationType: s.animationType || DEFAULT_STYLE.animationType,
-    maxWordsPerSegment: Math.max(1, Math.min(6, toNum(s.maxWordsPerSegment, DEFAULT_STYLE.maxWordsPerSegment))),
+    maxWordsPerSegment: Math.max(1, Math.min(8, Math.round(toNum(s.maxWordsPerSegment, DEFAULT_STYLE.maxWordsPerSegment)))),
 
     // Auto-Emoji & Kinetic Stickers
     autoEmojiEnabled: s.autoEmojiEnabled !== undefined ? Boolean(s.autoEmojiEnabled) : DEFAULT_STYLE.autoEmojiEnabled,
@@ -110,7 +127,32 @@ export function sanitizeStyle(style = {}) {
     emphasisGlowEnabled: s.emphasisGlowEnabled !== undefined ? Boolean(s.emphasisGlowEnabled) : DEFAULT_STYLE.emphasisGlowEnabled,
     emphasisMode: ['active_only', 'always'].includes(String(s.emphasisMode || '').toLowerCase())
       ? String(s.emphasisMode).toLowerCase()
-      : DEFAULT_STYLE.emphasisMode
+      : DEFAULT_STYLE.emphasisMode,
+
+    // Dynamic Grid & AI Motion Director (v3 / v4)
+    layoutMode: pickEnum(s.layoutMode, LAYOUT_MODES, DEFAULT_STYLE.layoutMode),
+    gridTemplate: pickEnum(s.gridTemplate, GRID_TEMPLATES, DEFAULT_STYLE.gridTemplate),
+    gridChoreography: pickEnum(s.gridChoreography, GRID_CHOREOGRAPHIES, DEFAULT_STYLE.gridChoreography),
+    gridEasing: pickEnum(s.gridEasing, GRID_EASINGS, DEFAULT_STYLE.gridEasing),
+    gridTransitionStyle: pickEnum(s.gridTransitionStyle, GRID_TRANSITION_STYLES, DEFAULT_STYLE.gridTransitionStyle),
+    gridMotionBlurEnabled: s.gridMotionBlurEnabled !== undefined ? Boolean(s.gridMotionBlurEnabled) : DEFAULT_STYLE.gridMotionBlurEnabled,
+    gridCameraDrift: s.gridCameraDrift !== undefined ? Boolean(s.gridCameraDrift) : DEFAULT_STYLE.gridCameraDrift,
+    gridFontPack: pickEnum(s.gridFontPack, GRID_FONT_PACKS, DEFAULT_STYLE.gridFontPack),
+    gridPrimaryFont: cleanStr(s.gridPrimaryFont, DEFAULT_STYLE.gridPrimaryFont),
+    gridHeroFont: cleanStr(s.gridHeroFont, DEFAULT_STYLE.gridHeroFont),
+    gridEditorialFont: cleanStr(s.gridEditorialFont, DEFAULT_STYLE.gridEditorialFont),
+    gridMonoFont: cleanStr(s.gridMonoFont, DEFAULT_STYLE.gridMonoFont),
+    gridAccentColor: cleanStr(s.gridAccentColor, DEFAULT_STYLE.gridAccentColor),
+    gridAccentTextColor: cleanStr(s.gridAccentTextColor, DEFAULT_STYLE.gridAccentTextColor),
+    gridSurfaceColor: cleanStr(s.gridSurfaceColor, DEFAULT_STYLE.gridSurfaceColor),
+    gridSurfaceOpacity: Math.max(0, Math.min(100, toNum(s.gridSurfaceOpacity, DEFAULT_STYLE.gridSurfaceOpacity))),
+    gridBorderColor: cleanStr(s.gridBorderColor, DEFAULT_STYLE.gridBorderColor),
+    gridTileRadius: Math.max(0, Math.min(48, toNum(s.gridTileRadius, DEFAULT_STYLE.gridTileRadius))),
+    gridTileGap: Math.max(0, Math.min(48, toNum(s.gridTileGap, DEFAULT_STYLE.gridTileGap))),
+    gridBackdropDim: Math.max(0, Math.min(90, toNum(s.gridBackdropDim, DEFAULT_STYLE.gridBackdropDim))),
+    gridSeed: Math.max(1, Math.min(99999, Math.round(toNum(s.gridSeed, DEFAULT_STYLE.gridSeed)))),
+    gridShowIndices: s.gridShowIndices !== undefined ? Boolean(s.gridShowIndices) : DEFAULT_STYLE.gridShowIndices,
+    gridHollowOutline: s.gridHollowOutline !== undefined ? Boolean(s.gridHollowOutline) : DEFAULT_STYLE.gridHollowOutline
   };
 }
 

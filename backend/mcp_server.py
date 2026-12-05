@@ -20,8 +20,11 @@ CRITICAL STDIO HYGIENE:
 
 from __future__ import annotations
 
+import datetime
+import json
 import logging
 import os
+import shutil
 import sys
 
 # Enforce strict MCP stdout hygiene BEFORE importing any AutoCaption / ML modules
@@ -74,7 +77,32 @@ from cleanup_rules import (  # noqa: E402
     load_cleanup_rules,
 )
 from font_library import get_font_catalog  # noqa: E402
+from generative_renderer import (  # noqa: E402
+    SAFE_ZONES,
+    VENDOR_LIBRARIES,
+    compute_word_energies,
+    register_scene_asset_file,
+    render_contact_sheet_image,
+    run_scene_smoke_and_lint,
+)
 from hybrid_headless_renderer import ensure_frontend_dist_fresh, render_video_headless  # noqa: E402
+from hyperframes_renderer import (  # noqa: E402
+    HYPERFRAMES_SCHEMA_VERSION,
+    check_hyperframes_env,
+    check_hyperframes_project as _check_hyperframes_project,
+    prepare_hyperframes_workspace,
+    snapshot_hyperframes_project,
+)
+from motion_director_store import (  # noqa: E402
+    ALLOWED_BEAT_MODES,
+    ALLOWED_SFX,
+    ALLOWED_TIER2_LAYERS,
+    MOTION_DIRECTION_SCHEMA_VERSION,
+    TIER2_LAYER_SCHEMAS,
+    create_demo_motion_direction,
+    sanitize_motion_direction,
+    sanitize_tier2_layer,
+)
 from presets_store import (  # noqa: E402
     create_custom_preset as _create_custom_preset_store,
     delete_custom_preset as _delete_custom_preset_store,
@@ -86,6 +114,8 @@ from presets_store import (  # noqa: E402
 from project_store import (  # noqa: E402
     create_project_from_video_path,
     delete_project as _delete_project_store,
+    detect_aspect_ratio,
+    get_project_dir,
     list_projects as _list_projects_store,
     probe_media_full,
     require_project,
@@ -103,7 +133,8 @@ mcp = _MCPServerClass(
         "AutoCaption Studio MCP Server. Automates local video transcription, granular caption editing "
         "(removing keywords, trailing/leading words, time ranges, auto-replace, rechunking, emojis, emphasis), "
         "custom preset & Adobe CC/PC font styling, non-destructive video trimming/middle cuts, SRT/VTT export, "
-        "and headless MP4 rendering (default `hybrid` engine for 1:1 preview parity). Projects persist to "
+        "and headless MP4 rendering (default `auto` engine: routes to v6 `hyperframes` when `hyperframesScene.enabled` is true, "
+        "else v5 `generative` when `generativeScene.enabled` is true, otherwise v4 `hybrid`). Projects persist to "
         "backend/storage/projects/ and default MP4 exports are saved next to the source video with "
         "`_captioned.mp4` suffix (auto-deduplicated)."
     ),
@@ -895,7 +926,8 @@ def export_subtitles(
 @mcp.tool()
 def render_project(
     project_id: str,
-    engine: str = "hybrid",
+    engine: str = "auto",
+    draft: bool = False,
     output_path: Optional[str] = None,
     encoder_mode: str = "gpu_nvenc",
     video_quality: str = "crf18",
@@ -906,27 +938,35 @@ def render_project(
     upscale_scale: int = 2,
     upscale_model: str = "realesr-animevideov3",
     overwrite: bool = False,
+    output_format: str = "mp4",
 ) -> Dict[str, Any]:
     """
-    Renders a saved AutoCaption project to an MP4 video with burned-in captions.
+    Renders a saved AutoCaption project to a video with burned-in captions, generative scene, or HyperFrames composition.
     - `engine`:
-        * `'hybrid'` (default): Exact browser Canvas 2D renderer (`captionCanvasRenderer.js`) via headless Chrome
-          -> VP9 alpha WebM -> FFmpeg NVENC/x264 composite for 100% preview parity (supports Adobe CC/PC fonts, pills, emojis).
+        * `'auto'` (default): Priority order is `'hyperframes'` (if `hyperframesScene.enabled`) -> `'generative'` (if `generativeScene.enabled`) -> `'hybrid'` (falls back cleanly on error).
+        * `'hyperframes'`: v6 HyperFrames CLI composition renderer (`projects/<id>/hyperframes/index.html`).
+        * `'generative'`: v5 CDP Chromium PNG-pipe generative scene renderer (`scene.html`).
+        * `'hybrid'`: Exact browser Canvas 2D renderer (`captionCanvasRenderer.js`) via headless Chrome -> VP9 alpha WebM -> FFmpeg NVENC/x264 composite.
         * `'ass'`: Fast draft libass subtitle burn-in (with headless pill fallback & font staging).
         * `'dom'`: Headless Chromium DOM PNG snapshot burn-in.
+    - `draft`: When True on HyperFrames or generative renders, renders a fast preview (`draft` quality / ~half-resolution).
+    - `output_format`: Output container format (`'mp4'` default, or `'webm'` e.g. for transparent HyperFrames renders).
     - `output_path`: Optional custom file path or directory. When omitted, automatically saves next to the
-      original source video as `<source_dir>/<stem>_captioned.mp4` (auto-deduplicated, never overwrites source).
+      original source video as `<source_dir>/<stem>_captioned.mp4` (or `.webm`, auto-deduplicated, never overwrites source).
     """
     proj = require_project(project_id)
     src_path = resolve_project_source_path(proj)
     if not src_path or not os.path.isfile(src_path):
         raise FileNotFoundError(f"Source media for project '{project_id}' was not found on disk.")
 
+    norm_format = str(output_format or "mp4").strip().lower()
+    out_ext = ".webm" if norm_format == "webm" else ".mp4"
+
     final_output = resolve_default_export_path(
         source_video_path=src_path,
         output_path=output_path,
         suffix="_captioned",
-        ext=".mp4",
+        ext=out_ext,
         overwrite=bool(overwrite),
     )
 
@@ -948,10 +988,470 @@ def render_project(
         ai_upscale=bool(ai_upscale),
         upscale_scale=int(upscale_scale or 2),
         upscale_model=str(upscale_model or "realesr-animevideov3"),
+        motion_direction=proj.get("motionDirection"),
+        generative_scene=proj.get("generativeScene"),
+        hyperframes_scene=proj.get("hyperframesScene"),
+        project_id=proj["id"],
+        draft=bool(draft),
+        output_format=norm_format,
     )
     res["project_id"] = proj["id"]
     res["source_path"] = src_path
     return res
+
+
+# ---------------------------------------------------------------------------
+# 8. Zero-Key AI Motion Director Tools (v4) & Generative Scene Studio (v5)
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_director_context(project_id: str) -> Dict[str, Any]:
+    """
+    Returns full context for directing an AutoCaption project via Zero-Key MCP:
+    video dimensions/aspect/duration, word-level caption segments with vocal RMS `energy` & `index`,
+    current style, `generativeScene`, registered `assets`, `safeZones`, `vendorLibraries`,
+    current `motionDirection`, and all allowed v4 Tier-1/Tier-2 schemas.
+    """
+    proj = require_project(project_id)
+    src_path = resolve_project_source_path(proj)
+    raw_segs = normalize_segments(proj.get("segments") or [])
+    segs = compute_word_energies(src_path, raw_segs, proj.get("videoClips"))
+    flat_words = [w for s in segs for w in (s.get("words") or []) if isinstance(w, dict)]
+    vid_w = int(proj.get("videoWidth") or proj.get("width") or 1080)
+    vid_h = int(proj.get("videoHeight") or proj.get("height") or 1920)
+    aspect = proj.get("aspectRatio") or detect_aspect_ratio(vid_w, vid_h)
+    gs = proj.get("generativeScene") if isinstance(proj.get("generativeScene"), dict) else None
+    assets = list((gs or {}).get("assets") or [])
+
+    return {
+        "project_id": proj["id"],
+        "title": proj.get("title") or "Untitled Project",
+        "schemaVersion": MOTION_DIRECTION_SCHEMA_VERSION,
+        "video": {
+            "width": vid_w,
+            "height": vid_h,
+            "fps": proj.get("videoFps") or proj.get("fps") or 30,
+            "duration": proj.get("duration") or proj.get("sourceDuration") or 0.0,
+            "aspectRatio": aspect,
+            "source_path": src_path,
+        },
+        "style": proj.get("style") or {},
+        "motionDirection": proj.get("motionDirection"),
+        "generativeScene": gs,
+        "hyperframesScene": proj.get("hyperframesScene"),
+        "hyperframesAvailable": bool(check_hyperframes_env().get("available")),
+        "assets": assets,
+        "safeZones": SAFE_ZONES.get(aspect, SAFE_ZONES["9:16"]),
+        "safeZonesAll": SAFE_ZONES,
+        "vendorLibraries": list(VENDOR_LIBRARIES),
+        "segments": segs,
+        "words": flat_words,
+        "allowedBeatModes": ALLOWED_BEAT_MODES,
+        "allowedTier2Layers": ALLOWED_TIER2_LAYERS,
+        "allowedSfx": ALLOWED_SFX,
+        "tier2Schemas": TIER2_LAYER_SCHEMAS,
+    }
+
+
+@mcp.tool()
+def contact_sheet(
+    project_id: str,
+    overlay: bool = False,
+    mode: str = "grid",
+    timestamps: Optional[List[float]] = None,
+    around_t: Optional[float] = None,
+    step_frames: int = 2,
+    cols: int = 4,
+    rows: int = 3,
+    include_safe_zones: bool = True,
+    hero_timestamps: Optional[List[float]] = None,
+) -> Dict[str, Any]:
+    """
+    Renders a visual inspection contact sheet PNG in `backend/storage/projects/<id>/previews/`:
+      - `overlay=False`: source video frames + optional safe-zone guides (`source_sheet.png`)
+      - `overlay=True, mode='grid'`: composited generative scene over source frames + optional full-res `hero_timestamps` (`contact_sheet_v<N>.png`)
+      - `overlay=True, mode='transition'`: 8 frames (`4x2`) spaced `step_frames` apart centered on `around_t` (`transition_v<N>.png`)
+    """
+    return render_contact_sheet_image(
+        project_id=project_id,
+        overlay=bool(overlay),
+        mode=str(mode or "grid"),
+        timestamps=timestamps,
+        around_t=around_t,
+        step_frames=int(step_frames or 2),
+        cols=int(cols or 4),
+        rows=int(rows or 3),
+        include_safe_zones=bool(include_safe_zones),
+        hero_timestamps=hero_timestamps,
+    )
+
+
+@mcp.tool()
+def register_scene_asset(
+    project_id: str,
+    asset_id: str,
+    file_path: str,
+    role: str = "plate",
+    description: str = "",
+) -> Dict[str, Any]:
+    """
+    Registers a local image file into `backend/storage/projects/<id>/assets/<asset_id>.png`
+    (downscaling max dimension <= 2048px if needed) and records it in `project.generativeScene.assets`.
+    Returns `{ asset_id, url: "./assets/<asset_id>.png", file, role, width, height, description }`.
+    """
+    record = register_scene_asset_file(
+        project_id=project_id,
+        asset_id=asset_id,
+        file_path=file_path,
+        role=role,
+        description=description,
+    )
+    return {
+        "status": "registered",
+        "project_id": project_id,
+        **record,
+    }
+
+
+@mcp.tool()
+def apply_generative_scene(
+    project_id: str,
+    html_file_path: str,
+    fonts: Optional[List[str]] = None,
+    sfx_cues: Optional[List[Dict[str, Any]]] = None,
+    subject_zones: Optional[List[Dict[str, Any]]] = None,
+    enable: bool = True,
+    run_smoke_check: bool = True,
+) -> Dict[str, Any]:
+    """
+    Registers a generative `scene.html` file for a project (copies into `projects/<id>/scene.html` if external),
+    updates `project.generativeScene` without mutating `style.layoutMode`, and optionally runs the
+    headless Chromium smoke check + mechanical DOM/WCAG/safe-zone/subject-zone layout linter.
+    """
+    proj = require_project(project_id)
+    src_html = os.path.abspath(os.path.normpath(os.path.expanduser(str(html_file_path or "").strip())))
+    if not os.path.isfile(src_html):
+        raise FileNotFoundError(f"Scene HTML file not found: {src_html}")
+
+    pdir = get_project_dir(proj["id"])
+    os.makedirs(pdir, exist_ok=True)
+    dest_html = os.path.join(pdir, "scene.html")
+    if os.path.abspath(src_html) != os.path.abspath(dest_html):
+        shutil.copy2(src_html, dest_html)
+
+    prev_gs = dict(proj.get("generativeScene") or {}) if isinstance(proj.get("generativeScene"), dict) else {}
+    prev_audio = dict(prev_gs.get("audio") or {}) if isinstance(prev_gs.get("audio"), dict) else {}
+
+    if sfx_cues is not None:
+        clean_cues = [dict(c) for c in sfx_cues if isinstance(c, dict)]
+        audio_cfg = {
+            "cutSfxEnabled": bool(len(clean_cues) > 0),
+            "masterGain": float(prev_audio.get("masterGain", 0.42)),
+            "cues": clean_cues,
+        }
+    else:
+        audio_cfg = prev_audio
+
+    next_gs = {
+        "schemaVersion": "autocaption.generative_scene.v5",
+        "enabled": bool(enable),
+        "entryFile": "scene.html",
+        "version": int(prev_gs.get("version") or 0) + 1,
+        "fonts": [str(f).strip() for f in fonts if str(f or "").strip()] if fonts is not None else list(prev_gs.get("fonts") or []),
+        "assets": list(prev_gs.get("assets") or []),
+        "subjectZones": list(subject_zones) if subject_zones is not None else list(prev_gs.get("subjectZones") or []),
+        "audio": audio_cfg,
+        "lastContactSheet": prev_gs.get("lastContactSheet"),
+        "updatedAt": datetime.datetime.now().isoformat(),
+    }
+    proj["generativeScene"] = next_gs
+    saved = save_project(proj)
+
+    smoke_res = run_scene_smoke_and_lint(saved["id"]) if run_smoke_check else None
+    return {
+        "status": "applied",
+        "project_id": saved["id"],
+        "entry_path": os.path.abspath(dest_html),
+        "generativeScene": saved["generativeScene"],
+        "smoke_check": smoke_res,
+    }
+
+
+@mcp.tool()
+def apply_motion_direction(
+    project_id: str,
+    motion_direction_json: Any,
+    set_layout_mode: bool = True,
+) -> Dict[str, Any]:
+    """
+    Validates & applies a `autocaption.motion_director.v4` JSON blueprint to a project,
+    switches `style.layoutMode = 'ai_director'` (by default), and saves to `backend/storage/projects/`.
+    """
+    proj = require_project(project_id)
+    if isinstance(motion_direction_json, str):
+        raw_md = json.loads(motion_direction_json)
+    elif isinstance(motion_direction_json, dict):
+        raw_md = motion_direction_json
+    else:
+        raise ValueError("motion_direction_json must be a JSON object or JSON string.")
+
+    eff_dur = float(proj.get("duration") or proj.get("sourceDuration") or 0.0)
+    sanitized = sanitize_motion_direction(
+        raw_md,
+        {"duration": eff_dur if eff_dur > 0 else None, "provider": raw_md.get("provider") or "mcp"},
+    )
+    proj["motionDirection"] = sanitized
+    if set_layout_mode:
+        next_style = dict(proj.get("style") or {})
+        next_style["layoutMode"] = "ai_director"
+        proj["style"] = sanitize_style(next_style)
+
+    saved = save_project(proj)
+    return {
+        "status": "applied",
+        "project_id": saved["id"],
+        "layoutMode": (saved.get("style") or {}).get("layoutMode"),
+        "beatsCount": len(sanitized.get("beats") or []),
+        "motionDirection": saved.get("motionDirection"),
+    }
+
+
+@mcp.tool()
+def generate_custom_scene_spec(
+    project_id: str,
+    beat_id: str,
+    layer_type: str,
+    params: Optional[Dict[str, Any]] = None,
+    enable_tier2: bool = True,
+) -> Dict[str, Any]:
+    """
+    Safely attaches or updates a validated Tier-2 declarative `custom_scene` layer
+    (`concentric_ring`, `corner_viewfinders`, `kinetic_rule`, `polygon_burst`, or `grid_overlay`)
+    on a specific beat of a project's `motionDirection`.
+    """
+    proj = require_project(project_id)
+    if layer_type not in ALLOWED_TIER2_LAYERS:
+        raise ValueError(f"Invalid layer_type '{layer_type}'. Allowed: {', '.join(ALLOWED_TIER2_LAYERS)}")
+
+    tier2_spec = sanitize_tier2_layer({"layerType": layer_type, "params": params or {}})
+    if tier2_spec is None:
+        raise ValueError("Tier-2 custom scene params failed safety/schema validation.")
+
+    eff_dur = float(proj.get("duration") or proj.get("sourceDuration") or 0.0)
+    md = proj.get("motionDirection")
+    if not isinstance(md, dict) or not md.get("beats"):
+        md = create_demo_motion_direction(
+            reel_id="editorial_hook",
+            segments=proj.get("segments") or [],
+            duration=eff_dur if eff_dur > 0 else None,
+        )
+
+    beats = list(md.get("beats") or [])
+    target_beat = None
+    for b in beats:
+        if isinstance(b, dict) and str(b.get("id") or "") == str(beat_id):
+            b["tier2"] = tier2_spec
+            target_beat = b
+            break
+    if target_beat is None:
+        raise ValueError(f"Beat '{beat_id}' not found in project motionDirection.")
+
+    md["beats"] = beats
+    md["tier2Enabled"] = bool(enable_tier2)
+    sanitized = sanitize_motion_direction(md, {"duration": eff_dur if eff_dur > 0 else None})
+    proj["motionDirection"] = sanitized
+
+    saved = save_project(proj)
+    updated_beat = next((b for b in sanitized["beats"] if b["id"] == str(beat_id)), target_beat)
+    return {
+        "status": "updated",
+        "project_id": saved["id"],
+        "beat_id": str(beat_id),
+        "tier2Enabled": sanitized["tier2Enabled"],
+        "beat": updated_beat,
+        "motionDirection": sanitized,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 9. HyperFrames Motion Graphics Studio (v6)
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def init_hyperframes_project(
+    project_id: str,
+    fonts: Optional[List[str]] = None,
+    target_fps: float = 60.0,
+    include_source_video: bool = True,
+    overwrite_html: bool = False,
+) -> Dict[str, Any]:
+    """
+    Initializes or refreshes a HyperFrames workspace (`projects/<id>/hyperframes/`) for a saved project,
+    staging `director_context.js`, fonts, media, and `hyperframes.json` + starter `index.html`.
+    """
+    proj = require_project(project_id)
+    pdir = get_project_dir(proj["id"])
+    workspace_dir = os.path.join(pdir, "hyperframes")
+    prev_hf = dict(proj.get("hyperframesScene") or {}) if isinstance(proj.get("hyperframesScene"), dict) else {}
+
+    clean_fonts = (
+        [str(f).strip() for f in fonts if str(f or "").strip()]
+        if fonts is not None
+        else list(prev_hf.get("fonts") or [])
+    )
+    eff_fps = (
+        float(target_fps)
+        if (target_fps is not None and float(target_fps) > 0)
+        else float(prev_hf.get("targetFps") or 60.0)
+    )
+
+    next_hf = {
+        **prev_hf,
+        "schemaVersion": HYPERFRAMES_SCHEMA_VERSION,
+        "enabled": bool(prev_hf.get("enabled", False)),
+        "workspaceDir": workspace_dir,
+        "entryFile": "index.html",
+        "version": int(prev_hf.get("version") or 0),
+        "targetFps": eff_fps,
+        "fonts": clean_fonts,
+        "assets": list(prev_hf.get("assets") or []),
+        "subjectZones": list(prev_hf.get("subjectZones") or []),
+        "updatedAt": datetime.datetime.now().isoformat(),
+    }
+    proj["hyperframesScene"] = next_hf
+    saved = save_project(proj)
+
+    ws_res = prepare_hyperframes_workspace(
+        project_id=saved["id"],
+        fonts=clean_fonts if clean_fonts else None,
+        target_fps=eff_fps,
+        include_source_video=bool(include_source_video),
+        overwrite_html=bool(overwrite_html),
+    )
+    return {
+        **(ws_res if isinstance(ws_res, dict) else {"workspace": ws_res}),
+        "status": "initialized",
+        "project_id": saved["id"],
+        "hyperframesScene": saved["hyperframesScene"],
+    }
+
+
+@mcp.tool()
+def apply_hyperframes_scene(
+    project_id: str,
+    html_file_path: Optional[str] = None,
+    fonts: Optional[List[str]] = None,
+    subject_zones: Optional[List[Dict[str, Any]]] = None,
+    target_fps: Optional[float] = None,
+    enable: bool = True,
+    run_check: bool = True,
+) -> Dict[str, Any]:
+    """
+    Registers a HyperFrames composition (`index.html`) for a project (copying `html_file_path`
+    into `projects/<id>/hyperframes/index.html` if provided), updates `project.hyperframesScene`,
+    disables `generativeScene.enabled` when `enable=True` so `engine='auto'` is unambiguous,
+    refreshes workspace assets/fonts/context, and optionally runs `hyperframes check`.
+    """
+    proj = require_project(project_id)
+    pdir = get_project_dir(proj["id"])
+    workspace_dir = os.path.join(pdir, "hyperframes")
+    os.makedirs(workspace_dir, exist_ok=True)
+    dest_html = os.path.join(workspace_dir, "index.html")
+
+    if html_file_path is not None and str(html_file_path).strip():
+        src_html = os.path.abspath(os.path.normpath(os.path.expanduser(str(html_file_path).strip())))
+        if not os.path.isfile(src_html):
+            raise FileNotFoundError(f"HyperFrames HTML file not found: {src_html}")
+        if os.path.abspath(src_html) != os.path.abspath(dest_html):
+            shutil.copy2(src_html, dest_html)
+
+    prev_hf = dict(proj.get("hyperframesScene") or {}) if isinstance(proj.get("hyperframesScene"), dict) else {}
+    clean_fonts = (
+        [str(f).strip() for f in fonts if str(f or "").strip()]
+        if fonts is not None
+        else list(prev_hf.get("fonts") or [])
+    )
+    eff_fps = (
+        float(target_fps)
+        if (target_fps is not None and float(target_fps) > 0)
+        else float(prev_hf.get("targetFps") or 60.0)
+    )
+    clean_zones = (
+        [dict(z) for z in subject_zones if isinstance(z, dict)]
+        if subject_zones is not None
+        else list(prev_hf.get("subjectZones") or [])
+    )
+
+    next_hf = {
+        **prev_hf,
+        "schemaVersion": HYPERFRAMES_SCHEMA_VERSION,
+        "enabled": bool(enable),
+        "workspaceDir": workspace_dir,
+        "entryFile": "index.html",
+        "version": int(prev_hf.get("version") or 0) + 1,
+        "fonts": clean_fonts,
+        "assets": list(prev_hf.get("assets") or []),
+        "subjectZones": clean_zones,
+        "targetFps": eff_fps,
+        "updatedAt": datetime.datetime.now().isoformat(),
+    }
+    proj["hyperframesScene"] = next_hf
+    if enable and isinstance(proj.get("generativeScene"), dict):
+        proj["generativeScene"]["enabled"] = False
+    saved = save_project(proj)
+
+    prepare_hyperframes_workspace(
+        project_id=saved["id"],
+        fonts=clean_fonts if clean_fonts else None,
+        target_fps=eff_fps,
+        overwrite_html=False,
+    )
+    check_res = _check_hyperframes_project(saved["id"]) if run_check else None
+    return {
+        "status": "applied",
+        "project_id": saved["id"],
+        "entry_path": os.path.abspath(dest_html),
+        "workspace_dir": os.path.abspath(workspace_dir),
+        "hyperframesScene": saved["hyperframesScene"],
+        "check": check_res,
+    }
+
+
+@mcp.tool()
+def check_hyperframes_project(project_id: str) -> Dict[str, Any]:
+    """
+    Runs HyperFrames verification (`hyperframes check --json`) on `projects/<id>/hyperframes/`.
+    """
+    proj = require_project(project_id)
+    return _check_hyperframes_project(proj["id"])
+
+
+@mcp.tool()
+def hyperframes_snapshot(
+    project_id: str,
+    mode: str = "grid",
+    timestamps: Optional[List[float]] = None,
+    around_t: Optional[float] = None,
+    step_frames: int = 1,
+    cols: int = 4,
+    rows: int = 3,
+    hero_timestamps: Optional[List[float]] = None,
+) -> Dict[str, Any]:
+    """
+    Captures HyperFrames verification snapshots (grid contact sheet, transition burst, or hero frames)
+    from `projects/<id>/hyperframes/`.
+    """
+    proj = require_project(project_id)
+    return snapshot_hyperframes_project(
+        project_id=proj["id"],
+        mode=str(mode or "grid"),
+        timestamps=timestamps,
+        around_t=around_t,
+        step_frames=int(step_frames or 1),
+        cols=int(cols or 4),
+        rows=int(rows or 3),
+        hero_timestamps=hero_timestamps,
+    )
 
 
 @mcp.tool()
