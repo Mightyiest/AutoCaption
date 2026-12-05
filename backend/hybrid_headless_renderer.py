@@ -555,6 +555,10 @@ def render_video_headless(
             "Choose from: 'auto', 'hyperframes', 'generative', 'hybrid', 'ass', 'dom'."
         )
 
+    norm_format = str(output_format or "mp4").strip().lower().lstrip(".")
+    if norm_format not in ("mp4", "webm"):
+        raise ValueError(f"Unsupported output_format '{output_format}'. Choose from: 'mp4', 'webm'.")
+
     hf_enabled = bool(isinstance(hyperframes_scene, dict) and hyperframes_scene.get("enabled"))
     gs_enabled = bool(isinstance(generative_scene, dict) and generative_scene.get("enabled"))
     if requested_engine == "auto":
@@ -567,8 +571,32 @@ def render_video_headless(
     else:
         norm_engine = requested_engine
 
+    if norm_format == "webm" and requested_engine != "auto" and norm_engine != "hyperframes":
+        raise ValueError(
+            f"output_format='webm' is only supported for engine='hyperframes' "
+            f"(explicit engine='{requested_engine}' outputs MP4 only)."
+        )
+
     if norm_engine in ("hyperframes", "generative") and not project_id:
         raise ValueError(f"`project_id` is required when `engine='{norm_engine}'`.")
+
+    def _rewrite_webm_to_mp4(path_str: str) -> str:
+        root_p, ext_p = os.path.splitext(path_str)
+        if ext_p.lower() != ".webm":
+            return path_str
+        cand = f"{root_p}.mp4"
+        if os.path.abspath(cand).lower() == os.path.abspath(source_video_path).lower():
+            cand = f"{root_p}_captioned.mp4"
+        return cand
+
+    active_output_path = output_video_path
+    if norm_engine != "hyperframes" and active_output_path.lower().endswith(".webm"):
+        rewritten = _rewrite_webm_to_mp4(active_output_path)
+        log_msg(
+            "HYBRID-HEADLESS",
+            f"Rewriting non-HyperFrames output container from WebM to MP4: '{active_output_path}' -> '{rewritten}'",
+        )
+        active_output_path = rewritten
 
     info = probe_media_full(source_video_path)
     probed_dur = float(info["duration"] or 0.0)
@@ -627,7 +655,7 @@ def render_video_headless(
         if rule.get("isEmphasized") or rule.get("emphasize"):
             custom_emph.append(kw)
 
-    os.makedirs(os.path.dirname(os.path.abspath(output_video_path)), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(active_output_path)), exist_ok=True)
     temp_work_dir = tempfile.mkdtemp(prefix="autocaption_headless_render_")
     active_source = source_video_path
     active_clips = video_clips
@@ -685,13 +713,13 @@ def render_video_headless(
             try:
                 hf_result = render_hyperframes_video(
                     source_video_path=active_source,
-                    output_video_path=output_video_path,
+                    output_video_path=active_output_path,
                     project_id=project_id,
                     video_width=out_w,
                     video_height=out_h,
                     target_fps=target_fps,
                     draft=bool(draft),
-                    output_format=str(output_format or "mp4").strip().lower(),
+                    output_format=norm_format,
                     hyperframes_scene=hyperframes_scene,
                 )
             except Exception as hf_exc:
@@ -701,17 +729,24 @@ def render_video_headless(
                 fallback_from = "hyperframes"
                 fallback_error = str(hf_exc)
                 norm_engine = "generative" if gs_enabled else "hybrid"
-                if os.path.exists(output_video_path):
+                if os.path.exists(active_output_path):
                     try:
-                        os.remove(output_video_path)
+                        os.remove(active_output_path)
                     except OSError:
                         pass
+                if active_output_path.lower().endswith(".webm"):
+                    rewritten = _rewrite_webm_to_mp4(active_output_path)
+                    log_msg(
+                        "WARN",
+                        f"Rewriting auto-fallback output path from WebM to MP4: '{active_output_path}' -> '{rewritten}'",
+                    )
+                    active_output_path = rewritten
 
         if norm_engine == "generative":
             try:
                 gen_result = render_generative_video(
                     source_video_path=active_source,
-                    output_video_path=output_video_path,
+                    output_video_path=active_output_path,
                     project_id=project_id,
                     video_width=out_w,
                     video_height=out_h,
@@ -734,9 +769,9 @@ def render_video_headless(
                 else:
                     fallback_error = f"{fallback_error}; generative fallback failed: {gen_exc}"
                 norm_engine = "hybrid"
-                if os.path.exists(output_video_path):
+                if os.path.exists(active_output_path):
                     try:
-                        os.remove(output_video_path)
+                        os.remove(active_output_path)
                     except OSError:
                         pass
 
@@ -763,7 +798,7 @@ def render_video_headless(
             render_hybrid_overlay_video(
                 source_video_path=active_source,
                 overlay_webm_path=overlay_webm,
-                output_video_path=output_video_path,
+                output_video_path=active_output_path,
                 video_width=out_w,
                 video_height=out_h,
                 video_duration=effective_dur,
@@ -786,7 +821,7 @@ def render_video_headless(
                 pass
             render_captioned_video(
                 source_video_path=active_source,
-                output_video_path=output_video_path,
+                output_video_path=active_output_path,
                 segments=segments or [],
                 style=sanitized,
                 video_width=out_w,
@@ -802,7 +837,7 @@ def render_video_headless(
         elif norm_engine == "dom":
             render_captioned_video_dom(
                 source_video_path=active_source,
-                output_video_path=output_video_path,
+                output_video_path=active_output_path,
                 segments=segments or [],
                 style=sanitized,
                 video_width=out_w,
@@ -816,11 +851,11 @@ def render_video_headless(
                 video_clips=active_clips,
             )
 
-        out_info = probe_media_full(output_video_path)
+        out_info = probe_media_full(active_output_path)
         elapsed_total = round(time.time() - t0, 2)
         engine_result = hf_result or gen_result
         actual_output_format = (
-            str((hf_result or {}).get("output_format") or output_format or "mp4").strip().lower()
+            str((hf_result or {}).get("output_format") or norm_format or "mp4").strip().lower()
             if norm_engine == "hyperframes"
             else "mp4"
         )
@@ -829,7 +864,7 @@ def render_video_headless(
             "engine": norm_engine,
             "draft": bool(draft),
             "output_format": actual_output_format,
-            "output_path": os.path.abspath(output_video_path),
+            "output_path": os.path.abspath(active_output_path),
             "width": out_info["width"],
             "height": out_info["height"],
             "fps": out_info["fps"],

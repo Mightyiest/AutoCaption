@@ -42,6 +42,55 @@ def _parse_floats(raw: str) -> List[float]:
     return [float(x.strip()) for x in raw.split(",") if x.strip()]
 
 
+def _resolve_project_duration(repo: str, project_id: str, grid_res: Optional[Dict[str, Any]] = None) -> Optional[float]:
+    if isinstance(grid_res, dict):
+        for key in ("duration", "total_duration"):
+            val = grid_res.get(key)
+            if isinstance(val, (int, float)) and val > 0:
+                return float(val)
+
+    proj_dir = os.path.join(repo, "backend", "storage", "projects", project_id)
+    candidates = [
+        os.path.join(proj_dir, "hyperframes", "assets", "director_context.json"),
+        os.path.join(proj_dir, "project.json"),
+        os.path.join(repo, "backend", "storage", "projects", f"{project_id}.json"),
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        for candidate in (
+            data.get("duration"),
+            data.get("videoDuration"),
+            (data.get("video") or {}).get("duration") if isinstance(data.get("video"), dict) else None,
+        ):
+            if isinstance(candidate, (int, float)) and candidate > 0:
+                return float(candidate)
+    return None
+
+
+def _clamp_boundaries(boundaries: List[float], duration: Optional[float]) -> List[float]:
+    if not boundaries:
+        return []
+    if duration is None or duration <= 0:
+        return [round(max(0.1, float(b)), 3) for b in boundaries]
+
+    lo = 0.1 if duration > 0.25 else 0.0
+    hi = max(lo, duration - 0.1) if duration > 0.25 else max(0.0, duration - 0.02)
+    clamped: List[float] = []
+    for raw_b in boundaries:
+        val = round(max(lo, min(hi, float(raw_b))), 3)
+        if not any(abs(val - prev) < 0.02 for prev in clamped):
+            clamped.append(val)
+    return clamped
+
+
 def _copy_if_needed(src: str, dst: str) -> str:
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if os.path.abspath(src) != os.path.abspath(dst):
@@ -151,7 +200,12 @@ def build_hf_pack(
         heroes.append(_copy_if_needed(hp, dst_h))
     out["heroes"] = heroes
 
-    for b in boundaries:
+    duration = _resolve_project_duration(repo, project_id, grid)
+    clamped_boundaries = _clamp_boundaries(boundaries, duration)
+    if duration is not None:
+        out["duration"] = round(duration, 3)
+
+    for b in clamped_boundaries:
         tr = _call_snapshot(
             repo,
             via_mcp,

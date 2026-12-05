@@ -2,13 +2,15 @@
 Motion QA video critic via Gemini Interactions API (`google.genai` system Python).
 Watches actual rendered MP4s at high temporal sampling fps instead of static stills alone.
 Usage (system python):
-  python video_critic.py --mode round1|ab --video A.mp4 [--video-b B.mp4] --brief <brief.md> [--model gemini-4-neon] [--fps 12] --out <report.md>
+  python video_critic.py --mode round1|ab --video A.mp4 [--video-b B.mp4] --brief <brief.md> [--model gemini-4-hydrogen] [--fps 4.0] --out <report.md>
+Environment overrides:
+  AUTOCAPTION_CRITIC_MODEL          Default primary model (default: gemini-4-hydrogen)
+  AUTOCAPTION_CRITIC_FALLBACK_MODEL Secondary fallback model on error/timeout (default: gemini-2.5-pro)
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 import sys
@@ -53,13 +55,17 @@ def _call_critic_with_timeout(client: genai.Client, model: str, inputs: list, ti
 
 
 def main() -> None:
+    default_model = os.environ.get("AUTOCAPTION_CRITIC_MODEL", "").strip() or "gemini-4-hydrogen"
+    fallback_model = os.environ.get("AUTOCAPTION_CRITIC_FALLBACK_MODEL", "").strip() or "gemini-2.5-pro"
+
     parser = argparse.ArgumentParser(description="Run isolated Creative Director video critic via Gemini Interactions API.")
     parser.add_argument("--mode", choices=["round1", "ab"], required=True)
     parser.add_argument("--video", required=True)
     parser.add_argument("--video-b", default=None)
     parser.add_argument("--brief", required=True)
-    parser.add_argument("--model", default="gemini-4-hydrogen")
-    parser.add_argument("--fps", type=float, default=5.0)
+    parser.add_argument("--model", default=default_model)
+    parser.add_argument("--fallback-model", default=fallback_model)
+    parser.add_argument("--fps", type=float, default=4.0)
     parser.add_argument("--out", required=True)
     ns = parser.parse_args()
 
@@ -111,9 +117,13 @@ def main() -> None:
             },
         ]
 
+    secondary = ns.fallback_model
+    if secondary == ns.model:
+        secondary = "gemini-2.5-pro" if ns.model != "gemini-2.5-pro" else "gemini-2.5-flash"
+
     attempts = [
         (ns.model, float(ns.fps)),
-        ("gemini-4-hydrogen", 3.0),
+        (secondary, min(float(ns.fps), 3.0)),
     ]
     last_err = None
     used_model = None

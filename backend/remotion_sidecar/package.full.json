@@ -1,0 +1,31 @@
+{
+  "name": "autocaption-remotion-sidecar",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AutoCaption opt-in shared Remotion 4 sidecar runtime (Full preset: Lean + 3D R3F + Lottie)",
+  "dependencies": {
+    "@react-three/fiber": "^9.1.2",
+    "@remotion/bundler": "4.0.548",
+    "@remotion/captions": "4.0.548",
+    "@remotion/cli": "4.0.548",
+    "@remotion/google-fonts": "4.0.548",
+    "@remotion/lottie": "4.0.548",
+    "@remotion/media-utils": "4.0.548",
+    "@remotion/noise": "4.0.548",
+    "@remotion/renderer": "4.0.548",
+    "@remotion/tailwind-v4": "4.0.548",
+    "@remotion/three": "4.0.548",
+    "@remotion/transitions": "4.0.548",
+    "lottie-web": "^5.13.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.548",
+    "tailwindcss": "4.2.0",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/three": "^0.187.0",
+    "typescript": "5.9.3"
+  }
+}

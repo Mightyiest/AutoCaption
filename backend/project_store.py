@@ -437,6 +437,10 @@ def list_projects(include_segments: bool = False) -> List[Dict[str, Any]]:
             "mediaOnline": media_online,
             "hasMotionDirection": bool(data.get("motionDirection")),
             "hasGenerativeScene": bool((data.get("generativeScene") or {}).get("enabled")),
+            "hasHyperframesScene": bool((data.get("hyperframesScene") or {}).get("enabled")),
+            "hasRemotionScene": bool(
+                isinstance(data.get("remotionScene"), dict) and data["remotionScene"].get("sceneDir")
+            ),
             "updatedAt": data.get("updated_at") or data.get("updatedAt") or data.get("created_at") or "",
             "createdAt": data.get("created_at") or data.get("createdAt") or "",
         }
@@ -448,6 +452,10 @@ def list_projects(include_segments: bool = False) -> List[Dict[str, Any]]:
                 summary["motionDirection"] = data.get("motionDirection")
             if data.get("generativeScene") is not None:
                 summary["generativeScene"] = data.get("generativeScene")
+            if data.get("hyperframesScene") is not None:
+                summary["hyperframesScene"] = data.get("hyperframesScene")
+            if data.get("remotionScene") is not None:
+                summary["remotionScene"] = data.get("remotionScene")
         projects.append(summary)
 
     projects.sort(key=lambda p: p.get("updatedAt") or p.get("createdAt") or "", reverse=True)

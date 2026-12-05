@@ -8,7 +8,7 @@ Deterministic 60fps HyperFrames recipes for **beat-synced showreels, kinetic typ
 
 Instead of moving whole words as rigid blocks, ripple individual letterforms horizontally with a traveling spring/sine wave across `font-variation-settings` (or calibrated `scaleX` + flex-basis when using static fonts):
 
-1. Verify actual `fvar` axes first with `scripts/font_axes.py "<Family>"` (e.g., `Roboto Flex`, `Syne`, `Oswald`, `Inter`, `Bricolage Grotesque`, `Plus Jakarta Sans`).
+1. Verify actual `fvar` axes first with `<repo>/backend/venv` Python running `<skills-dir>/autocaption-motion-studio/scripts/font_axes.py "<Family>"` (e.g., `Roboto Flex`, `Syne`, `Oswald`, `Inter`, `Bricolage Grotesque`, `Plus Jakarta Sans`).
 2. Wrap each glyph in `<span class="ch">` inside a flex container (`align-items: baseline; justify-content: center; gap: 0.01em`).
 3. At deterministic time `t`:
    ```js

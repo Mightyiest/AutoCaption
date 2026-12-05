@@ -1,5 +1,5 @@
 """
-Generalized AutoCaption v5 MCP stdio client helper.
+Generalized AutoCaption v6 MCP stdio client helper.
 Works standalone even when a host IDE's long-running MCP server process is stale.
 Usage:
   python mcp_call.py [--repo <path>] <tool_name> [json_args | @file.json | -]
@@ -37,7 +37,10 @@ DEFAULT_REPO = _detect_default_repo()
 
 
 async def call_tool(repo: str, tool_name: str, args: Dict[str, Any]) -> Any:
-    backend_py = os.path.join(repo, "backend", "venv", "Scripts", "python.exe")
+    if os.name == "nt":
+        backend_py = os.path.join(repo, "backend", "venv", "Scripts", "python.exe")
+    else:
+        backend_py = os.path.join(repo, "backend", "venv", "bin", "python")
     if not os.path.isfile(backend_py):
         backend_py = sys.executable
     mcp_server = os.path.join(repo, "backend", "mcp_server.py")

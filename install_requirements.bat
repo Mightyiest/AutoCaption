@@ -36,7 +36,7 @@ echo  - Python found: !PYTHON_VERSION!
 where npm >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Node.js / NPM is not found in your PATH!
-    echo Please install Node.js 18+ from https://nodejs.org/
+    echo Please install Node.js 20+ from https://nodejs.org/
     echo.
     pause
     exit /b 1

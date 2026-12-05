@@ -28,7 +28,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import imageio_ffmpeg
 import numpy as np
 
-from caption_ops import get_edited_duration, is_timeline_edited
+from caption_ops import (
+    get_edited_duration,
+    is_timeline_edited,
+    normalize_segments,
+    normalize_video_clips,
+    project_source_segments_to_timeline,
+)
 from font_library import BUILTIN_FONT_MAP, FONTS_DIR, get_font_catalog, get_font_face_file
 import generative_renderer as gr
 from project_store import (
@@ -141,17 +147,29 @@ def _extract_json_payload(raw_text: str) -> Any:
     return None
 
 
-def check_hyperframes_env() -> Dict[str, Any]:
-    """Checks HyperFrames CLI availability, version, and `doctor` diagnostics."""
+_HF_ENV_CACHE: Optional[Dict[str, Any]] = None
+
+
+def check_hyperframes_env(refresh: bool = False) -> Dict[str, Any]:
+    """Checks HyperFrames CLI availability, version, and `doctor` diagnostics (process-cached)."""
+    global _HF_ENV_CACHE
+    if not refresh and _HF_ENV_CACHE is not None:
+        cached = dict(_HF_ENV_CACHE)
+        if isinstance(cached.get("cli"), list):
+            cached["cli"] = list(cached["cli"])
+        return cached
+
     cli = find_hyperframes_cli()
     if not cli:
-        return {
+        result: Dict[str, Any] = {
             "available": False,
             "cli": None,
             "version": None,
             "doctor_ok": False,
             "doctor_output": "HyperFrames CLI binary or Node.js runtime not found.",
         }
+        _HF_ENV_CACHE = dict(result)
+        return result
 
     version: Optional[str] = None
     try:
@@ -179,13 +197,15 @@ def check_hyperframes_env() -> Dict[str, Any]:
         doctor_output = f"HyperFrames doctor error: {exc}"
         log_msg("WARN", doctor_output)
 
-    return {
+    result = {
         "available": bool(cli and version),
-        "cli": cli,
+        "cli": list(cli),
         "version": version,
         "doctor_ok": doctor_ok,
         "doctor_output": doctor_output,
     }
+    _HF_ENV_CACHE = dict(result)
+    return dict(result)
 
 
 def _normalize_requested_font_name(raw: str) -> str:
@@ -395,6 +415,7 @@ def _build_starter_index_html(
     has_source_video: bool,
     has_source_audio: bool,
     first_caption: str,
+    source_audio_url: Optional[str] = None,
 ) -> str:
     fps_val = int(round(fps)) if abs(fps - round(fps)) < 1e-4 else round(fps, 3)
     dur_val = round(max(0.2, duration), 3)
@@ -408,6 +429,12 @@ def _build_starter_index_html(
             f'      <video id="source-video" class="clip" src="./assets/source_video.mp4" '
             f'data-start="0" data-duration="{dur_val}" data-track-index="0" '
             f'playsinline {audio_attr}></video>\n'
+        )
+    elif has_source_audio and source_audio_url:
+        safe_audio_url = html_lib.escape(source_audio_url, quote=True)
+        video_tag = (
+            f'      <audio id="source-audio" class="clip" src="{safe_audio_url}" '
+            f'data-start="0" data-duration="{dur_val}" data-track-index="0"></audio>\n'
         )
     else:
         video_tag = ""
@@ -604,13 +631,16 @@ def prepare_hyperframes_workspace(
     eff_fps = float(target_fps) if (target_fps and float(target_fps) > 0) else float(proj.get("videoFps") or proj.get("fps") or media_info.get("fps") or 60.0)
 
     source_dur = float(proj.get("sourceDuration") or media_info.get("duration") or proj.get("duration") or 0.0)
-    video_clips = proj.get("videoClips") or []
+    raw_video_clips = proj.get("videoClips") or []
+    video_clips = normalize_video_clips(raw_video_clips, source_dur) if (raw_video_clips and source_dur > 0) else []
     edited = is_timeline_edited(video_clips, source_dur) if (src_path and video_clips and source_dur > 0) else False
 
     has_src_video_stream = bool(src_path and os.path.isfile(src_path) and has_real_video_stream(src_path))
     has_src_audio = bool(media_info.get("has_audio"))
     dest_video_path = os.path.join(assets_dir, "source_video.mp4")
     has_staged_video = False
+    dest_audio_path: Optional[str] = None
+    source_audio_rel: Optional[str] = None
 
     if include_source_video and has_src_video_stream and src_path:
         if edited:
@@ -633,6 +663,35 @@ def prepare_hyperframes_workspace(
         else:
             _remux_or_copy_source_video(src_path, dest_video_path)
         has_staged_video = os.path.isfile(dest_video_path)
+    elif include_source_video and (not has_src_video_stream) and has_src_audio and src_path:
+        if edited:
+            audio_fname = "source_audio.m4a"
+            cand_audio_path = os.path.join(assets_dir, audio_fname)
+            clip_sig = json.dumps(video_clips, sort_keys=True)
+            sig_path = os.path.join(assets_dir, ".source_audio_sig.json")
+            sig_payload = {"src": os.path.abspath(src_path), "mtime": os.path.getmtime(src_path), "clips": clip_sig}
+            need_trim = True
+            if os.path.isfile(cand_audio_path) and os.path.isfile(sig_path):
+                try:
+                    with open(sig_path, "r", encoding="utf-8") as sf:
+                        if json.load(sf) == sig_payload:
+                            need_trim = False
+                except Exception:
+                    pass
+            if need_trim:
+                render_trimmed_clean_video(src_path, cand_audio_path, video_clips)
+                with open(sig_path, "w", encoding="utf-8") as sf:
+                    json.dump(sig_payload, sf)
+        else:
+            src_ext = os.path.splitext(src_path)[1].lower()
+            if src_ext not in (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus"):
+                src_ext = ".m4a"
+            audio_fname = f"source_audio{src_ext}"
+            cand_audio_path = os.path.join(assets_dir, audio_fname)
+            _copy_or_link_file(src_path, cand_audio_path)
+        if os.path.isfile(cand_audio_path):
+            dest_audio_path = cand_audio_path
+            source_audio_rel = f"./assets/{audio_fname}"
 
     if edited:
         eff_dur = float(get_edited_duration(video_clips, source_dur) or proj.get("duration") or source_dur or 2.0)
@@ -698,7 +757,19 @@ def prepare_hyperframes_workspace(
             )
 
     # 5. Enrich segments & build director_context.json + director_context.js
-    segs = gr.compute_word_energies(src_path, proj.get("segments") or [], video_clips)
+    segs_for_timeline = normalize_segments(proj.get("segments") or [])
+    if edited and video_clips and segs_for_timeline:
+        max_seg_end = max((float(s.get("end") or 0.0) for s in segs_for_timeline), default=0.0)
+        if (proj.get("linkCaptionsToVideo") is False) or (max_seg_end > eff_dur + 0.25):
+            projected = project_source_segments_to_timeline(segs_for_timeline, video_clips)
+            if projected:
+                segs_for_timeline = projected
+
+    segs = gr.compute_word_energies(
+        src_path,
+        segs_for_timeline,
+        video_clips if edited else (proj.get("videoClips") or None),
+    )
     flat_words = [w for s in segs for w in (s.get("words") or []) if isinstance(w, dict)]
     subject_zones = list(hf_scene.get("subjectZones") or gs_scene.get("subjectZones") or [])
     audio_cfg = dict(hf_scene.get("audio") or gs_scene.get("audio") or {})
@@ -724,6 +795,7 @@ def prepare_hyperframes_workspace(
         "hasSourceVideo": has_staged_video,
         "sourceVideoUrl": "./assets/source_video.mp4" if has_staged_video else None,
         "hasSourceAudio": has_src_audio,
+        "sourceAudioUrl": source_audio_rel,
     }
 
     ctx_json_path = os.path.join(assets_dir, "director_context.json")
@@ -774,6 +846,7 @@ def prepare_hyperframes_workspace(
             has_source_video=has_staged_video,
             has_source_audio=has_src_audio,
             first_caption=first_caption,
+            source_audio_url=source_audio_rel,
         )
         with open(index_html_path, "w", encoding="utf-8") as f:
             f.write(starter_html)
@@ -792,6 +865,8 @@ def prepare_hyperframes_workspace(
         "assets": synced_assets,
         "has_source_video": has_staged_video,
         "source_video_path": os.path.abspath(dest_video_path) if has_staged_video else None,
+        "has_source_audio": has_src_audio,
+        "source_audio_path": os.path.abspath(dest_audio_path) if dest_audio_path else None,
         "width": width,
         "height": height,
         "fps": eff_fps,

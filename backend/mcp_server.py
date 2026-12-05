@@ -10,8 +10,14 @@ Exposes AutoCaption's full studio toolkit to Antigravity / MCP clients without r
   - Persistent disk-backed transcript cleanup rules
   - Non-destructive video trimming & middle cuts with caption ripple
   - One-click `.srt` and `.vtt` subtitle export
-  - Headless `hybrid` (Canvas 2D WebM alpha + FFmpeg NVENC, default 1:1 preview parity),
-    `ass` (fast draft with headless pill fallback), and `dom` video rendering + optional AI upscale
+  - Headless video rendering across:
+      * `auto` (routes to v6 `hyperframes` -> legacy v5 `generative` -> standard `hybrid`)
+      * `hyperframes` (v6 HyperFrames CLI composition studio, MP4 or WebM output)
+      * `hybrid` (standard Canvas 2D WebM alpha + FFmpeg NVENC/x264, 1:1 Web UI preview parity)
+      * `ass` (fast draft libass burn-in with headless pill fallback), `dom`, and legacy v5 `generative`
+      * Optional Real-ESRGAN AI Super-Resolution upscaling
+  - Opt-in Remotion 4 sidecar studio (React/TSX, 3D R3F, Lottie, Tailwind, batch QA stills,
+    transparent VP9/ProRes overlays) + Rec.709 multi-clip FFmpeg stitcher
 
 CRITICAL STDIO HYGIENE:
   stdout is reserved exclusively for JSON-RPC frames. All logs, progress messages, and library
@@ -85,7 +91,7 @@ from generative_renderer import (  # noqa: E402
     render_contact_sheet_image,
     run_scene_smoke_and_lint,
 )
-from hybrid_headless_renderer import ensure_frontend_dist_fresh, render_video_headless  # noqa: E402
+from hybrid_headless_renderer import render_video_headless  # noqa: E402
 from hyperframes_renderer import (  # noqa: E402
     HYPERFRAMES_SCHEMA_VERSION,
     check_hyperframes_env,
@@ -123,6 +129,13 @@ from project_store import (  # noqa: E402
     resolve_project_source_path,
     save_project,
 )
+from remotion_renderer import (  # noqa: E402
+    bootstrap_remotion_sidecar,
+    check_remotion_env,
+    init_remotion_scene as _init_remotion_scene,
+    render_remotion_scene as _render_remotion_scene,
+    stitch_video_clips as _stitch_video_clips,
+)
 from subtitle_exporter import generate_srt, generate_vtt  # noqa: E402
 from transcriber import log_msg, transcribe_media  # noqa: E402
 
@@ -133,10 +146,13 @@ mcp = _MCPServerClass(
         "AutoCaption Studio MCP Server. Automates local video transcription, granular caption editing "
         "(removing keywords, trailing/leading words, time ranges, auto-replace, rechunking, emojis, emphasis), "
         "custom preset & Adobe CC/PC font styling, non-destructive video trimming/middle cuts, SRT/VTT export, "
-        "and headless MP4 rendering (default `auto` engine: routes to v6 `hyperframes` when `hyperframesScene.enabled` is true, "
-        "else v5 `generative` when `generativeScene.enabled` is true, otherwise v4 `hybrid`). Projects persist to "
-        "backend/storage/projects/ and default MP4 exports are saved next to the source video with "
-        "`_captioned.mp4` suffix (auto-deduplicated)."
+        "v6 HyperFrames bespoke motion graphics (MP4 & WebM), opt-in Remotion 4 sidecar scenes (React/TSX, "
+        "batch stills, transparent WebM/ProRes overlays) + multi-clip Rec.709 FFmpeg stitching, and standard "
+        "`hybrid` Canvas 2D rendering (`render_project` default `engine='auto'` routes to v6 `hyperframes` when "
+        "`hyperframesScene.enabled` is true, else legacy v5 `generative` when `generativeScene.enabled` is true, "
+        "otherwise standard `hybrid`). Projects persist to backend/storage/projects/ and default exports save "
+        "next to the source video with `_captioned.mp4` (or `.webm` for HyperFrames) / `_stitched.mp4` suffixes "
+        "(auto-deduplicated)."
     ),
 )
 
@@ -941,26 +957,42 @@ def render_project(
     output_format: str = "mp4",
 ) -> Dict[str, Any]:
     """
-    Renders a saved AutoCaption project to a video with burned-in captions, generative scene, or HyperFrames composition.
+    Renders a saved AutoCaption project to a video with burned-in captions, v6 HyperFrames composition,
+    or legacy v5 generative scene (note: Remotion scenes render via `render_remotion_scene`, not `render_project`).
     - `engine`:
-        * `'auto'` (default): Priority order is `'hyperframes'` (if `hyperframesScene.enabled`) -> `'generative'` (if `generativeScene.enabled`) -> `'hybrid'` (falls back cleanly on error).
+        * `'auto'` (default): Priority order is `'hyperframes'` (if `hyperframesScene.enabled`) -> `'generative'` (if `generativeScene.enabled`) -> standard `'hybrid'` (falls back cleanly on error).
         * `'hyperframes'`: v6 HyperFrames CLI composition renderer (`projects/<id>/hyperframes/index.html`).
-        * `'generative'`: v5 CDP Chromium PNG-pipe generative scene renderer (`scene.html`).
-        * `'hybrid'`: Exact browser Canvas 2D renderer (`captionCanvasRenderer.js`) via headless Chrome -> VP9 alpha WebM -> FFmpeg NVENC/x264 composite.
+        * `'hybrid'`: Standard Canvas 2D renderer (`captionCanvasRenderer.js`) via headless Chrome -> VP9 alpha WebM -> FFmpeg NVENC/x264 composite (1:1 Web UI preview parity).
         * `'ass'`: Fast draft libass subtitle burn-in (with headless pill fallback & font staging).
         * `'dom'`: Headless Chromium DOM PNG snapshot burn-in.
-    - `draft`: When True on HyperFrames or generative renders, renders a fast preview (`draft` quality / ~half-resolution).
-    - `output_format`: Output container format (`'mp4'` default, or `'webm'` e.g. for transparent HyperFrames renders).
-    - `output_path`: Optional custom file path or directory. When omitted, automatically saves next to the
-      original source video as `<source_dir>/<stem>_captioned.mp4` (or `.webm`, auto-deduplicated, never overwrites source).
+        * `'generative'`: Legacy v5 CDP Chromium PNG-pipe generative scene renderer (`scene.html`).
+    - `draft`: When True on HyperFrames, passes `--quality draft`; on legacy v5 `generative`, renders at ~half resolution.
+    - `output_format`: `'mp4'` (default) or `'webm'` (HyperFrames-only; rejected for explicit non-HyperFrames engines, and rewritten to `.mp4` if `engine='auto'` falls back to `hybrid`/`generative`).
+    - `encoder_mode`: `'gpu_nvenc'` (default, auto-falls back to CPU) or `'cpu'`. `video_quality`: e.g. `'crf18'`, `'crf20'`.
+    - `target_width` / `target_height` / `target_fps`: Optional output resolution and framerate overrides.
+    - `ai_upscale` / `upscale_scale` / `upscale_model`: Optional Real-ESRGAN super-resolution pre-pass (`2` or `4`, default `'realesr-animevideov3'`).
+    - `output_path` / `overwrite`: Optional file path or directory. When omitted, saves next to the source video as `<source_dir>/<stem>_captioned.mp4` (or `.webm` for HyperFrames, auto-deduplicated unless `overwrite=True`, never overwrites source).
     """
     proj = require_project(project_id)
     src_path = resolve_project_source_path(proj)
     if not src_path or not os.path.isfile(src_path):
         raise FileNotFoundError(f"Source media for project '{project_id}' was not found on disk.")
 
-    norm_format = str(output_format or "mp4").strip().lower()
-    out_ext = ".webm" if norm_format == "webm" else ".mp4"
+    norm_engine = str(engine or "auto").strip().lower()
+    norm_format = str(output_format or "mp4").strip().lower().lstrip(".")
+    if norm_format not in ("mp4", "webm"):
+        raise ValueError(f"Unsupported output_format '{output_format}'. Choose from: 'mp4', 'webm'.")
+
+    if norm_format == "webm" and norm_engine not in ("auto", "hyperframes"):
+        raise ValueError(
+            f"output_format='webm' is only supported for engine='hyperframes' "
+            f"(explicit engine='{norm_engine}' outputs MP4 only)."
+        )
+
+    hf_enabled = bool(isinstance(proj.get("hyperframesScene"), dict) and proj["hyperframesScene"].get("enabled"))
+    will_use_webm = norm_format == "webm" and (norm_engine == "hyperframes" or (norm_engine == "auto" and hf_enabled))
+    effective_format = "webm" if will_use_webm else "mp4"
+    out_ext = ".webm" if will_use_webm else ".mp4"
 
     final_output = resolve_default_export_path(
         source_video_path=src_path,
@@ -993,24 +1025,149 @@ def render_project(
         hyperframes_scene=proj.get("hyperframesScene"),
         project_id=proj["id"],
         draft=bool(draft),
-        output_format=norm_format,
+        output_format=effective_format,
     )
     res["project_id"] = proj["id"]
     res["source_path"] = src_path
     return res
 
 
+@mcp.tool()
+def quick_caption_and_render(
+    video_path: str,
+    preset_id_or_name: str = "default",
+    style_overrides: Optional[Dict[str, Any]] = None,
+    model: str = "base",
+    language: Optional[str] = None,
+    max_words_per_segment: int = 3,
+    remove_punctuation: bool = False,
+    apply_saved_cleanup_rules: bool = True,
+    remove_keywords: Optional[List[str]] = None,
+    remove_end_words_count: Optional[int] = None,
+    remove_end_matching_word: Optional[str] = None,
+    remove_first_words_count: Optional[int] = None,
+    remove_first_matching_word: Optional[str] = None,
+    replacements: Optional[List[Dict[str, Any]]] = None,
+    trim_start_seconds: Optional[float] = None,
+    trim_end_seconds: Optional[float] = None,
+    cut_ranges: Optional[List[Dict[str, float]]] = None,
+    engine: str = "hybrid",
+    output_path: Optional[str] = None,
+    encoder_mode: str = "gpu_nvenc",
+    video_quality: str = "crf18",
+    target_fps: Optional[float] = None,
+    ai_upscale: bool = False,
+    upscale_scale: int = 2,
+    export_srt: bool = False,
+    export_vtt: bool = False,
+    title: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    One-shot AutoCaption Studio automation pipeline:
+    1. Creates & saves a project in `backend/storage/projects/` (synced to Web UI Hub)
+    2. Transcribes the local video with Faster-Whisper
+    3. Applies saved cleanup rules + any requested keyword/end-word/first-word/replacement edits
+    4. Applies any requested start/end trims or middle cuts (with caption ripple)
+    5. Applies the requested built-in or custom preset + optional style overrides
+    6. Optionally exports `.srt` and/or `.vtt` subtitles next to the video
+    7. Renders the final captioned MP4 (default `hybrid` engine; supports optional `target_fps`) next to the source video (`_captioned.mp4`)
+    """
+    created = create_project_from_video(
+        video_path=video_path,
+        title=title,
+        preset_id=preset_id_or_name,
+        style_overrides=style_overrides,
+        auto_transcribe=True,
+        model=model,
+        language=language,
+        max_words_per_segment=max_words_per_segment,
+        remove_punctuation=remove_punctuation,
+        apply_saved_cleanup_rules=apply_saved_cleanup_rules,
+    )
+    pid = created["project_id"]
+
+    edit_summary = None
+    if any([
+        remove_keywords,
+        remove_end_words_count is not None,
+        remove_end_matching_word,
+        remove_first_words_count is not None,
+        remove_first_matching_word,
+        replacements,
+    ]):
+        edit_summary = edit_captions(
+            project_id=pid,
+            remove_keywords=remove_keywords,
+            remove_end_words_count=remove_end_words_count,
+            remove_end_matching_word=remove_end_matching_word,
+            remove_first_words_count=remove_first_words_count,
+            remove_first_matching_word=remove_first_matching_word,
+            replacements=replacements,
+        )
+
+    trim_summary = None
+    if any([trim_start_seconds is not None, trim_end_seconds is not None, cut_ranges]):
+        trim_summary = trim_or_cut_video(
+            project_id=pid,
+            trim_start_seconds=trim_start_seconds,
+            trim_end_seconds=trim_end_seconds,
+            cut_ranges=cut_ranges,
+            link_captions=True,
+        )
+
+    subtitle_paths: Dict[str, Optional[str]] = {}
+    if export_srt:
+        srt_res = export_subtitles(project_id=pid, format="srt", save_to_disk=True)
+        subtitle_paths["srt"] = srt_res.get("output_path")
+    if export_vtt:
+        vtt_res = export_subtitles(project_id=pid, format="vtt", save_to_disk=True)
+        subtitle_paths["vtt"] = vtt_res.get("output_path")
+
+    render_res = render_project(
+        project_id=pid,
+        engine=engine,
+        output_path=output_path,
+        encoder_mode=encoder_mode,
+        video_quality=video_quality,
+        target_fps=target_fps,
+        ai_upscale=ai_upscale,
+        upscale_scale=upscale_scale,
+    )
+
+    proj_final = require_project(pid)
+    return {
+        "status": "completed",
+        "project_id": pid,
+        "title": proj_final["title"],
+        "output_path": render_res["output_path"],
+        "engine": render_res["engine"],
+        "duration": render_res["duration"],
+        "width": render_res["width"],
+        "height": render_res["height"],
+        "file_size_bytes": render_res["file_size_bytes"],
+        "elapsed_seconds": render_res["elapsed_seconds"],
+        "linesCount": proj_final["linesCount"],
+        "wordsCount": proj_final["wordsCount"],
+        "transcript_preview": _format_transcript_preview(proj_final.get("segments") or []),
+        "subtitle_paths": subtitle_paths,
+        "edits_applied": edit_summary.get("operations") if edit_summary else [],
+        "trim_applied": trim_summary is not None,
+    }
+
+
 # ---------------------------------------------------------------------------
-# 8. Zero-Key AI Motion Director Tools (v4) & Generative Scene Studio (v5)
+# 8. Shared Motion Brain (v6 HyperFrames, Remotion, & Legacy v4/v5 Context)
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
 def get_director_context(project_id: str) -> Dict[str, Any]:
     """
-    Returns full context for directing an AutoCaption project via Zero-Key MCP:
-    video dimensions/aspect/duration, word-level caption segments with vocal RMS `energy` & `index`,
-    current style, `generativeScene`, registered `assets`, `safeZones`, `vendorLibraries`,
-    current `motionDirection`, and all allowed v4 Tier-1/Tier-2 schemas.
+    Returns full shared motion-direction context for a project across v6 HyperFrames,
+    opt-in Remotion, and legacy v4/v5 pipelines: video dimensions/aspect/fps/duration,
+    word-level caption segments with vocal RMS `energy` & `index`, current style,
+    `hyperframesScene`, cached `hyperframesAvailable`/`hyperframesVersion`/`hyperframesDoctorOk`,
+    `remotionScene`, `generativeScene`, merged registered `assets`, `safeZones`,
+    `vendorLibraries`, `motionDirection`, and v4 Tier-1/Tier-2 schemas.
     """
     proj = require_project(project_id)
     src_path = resolve_project_source_path(proj)
@@ -1021,7 +1178,24 @@ def get_director_context(project_id: str) -> Dict[str, Any]:
     vid_h = int(proj.get("videoHeight") or proj.get("height") or 1920)
     aspect = proj.get("aspectRatio") or detect_aspect_ratio(vid_w, vid_h)
     gs = proj.get("generativeScene") if isinstance(proj.get("generativeScene"), dict) else None
-    assets = list((gs or {}).get("assets") or [])
+    hf = proj.get("hyperframesScene") if isinstance(proj.get("hyperframesScene"), dict) else None
+    rm = proj.get("remotionScene") if isinstance(proj.get("remotionScene"), dict) else None
+
+    # Merge hyperframesScene.assets and generativeScene.assets (deduplicated by asset_id, HF preferred)
+    merged_assets: List[Dict[str, Any]] = []
+    seen_asset_ids = set()
+    for src_list in ((hf or {}).get("assets") or [], (gs or {}).get("assets") or []):
+        for item in src_list:
+            if not isinstance(item, dict):
+                continue
+            aid = str(item.get("asset_id") or "")
+            if aid and aid in seen_asset_ids:
+                continue
+            if aid:
+                seen_asset_ids.add(aid)
+            merged_assets.append(dict(item))
+
+    hf_env = check_hyperframes_env()
 
     return {
         "project_id": proj["id"],
@@ -1038,9 +1212,12 @@ def get_director_context(project_id: str) -> Dict[str, Any]:
         "style": proj.get("style") or {},
         "motionDirection": proj.get("motionDirection"),
         "generativeScene": gs,
-        "hyperframesScene": proj.get("hyperframesScene"),
-        "hyperframesAvailable": bool(check_hyperframes_env().get("available")),
-        "assets": assets,
+        "hyperframesScene": hf,
+        "remotionScene": rm,
+        "hyperframesAvailable": bool(hf_env.get("available")),
+        "hyperframesVersion": hf_env.get("version"),
+        "hyperframesDoctorOk": bool(hf_env.get("doctor_ok")),
+        "assets": merged_assets,
         "safeZones": SAFE_ZONES.get(aspect, SAFE_ZONES["9:16"]),
         "safeZonesAll": SAFE_ZONES,
         "vendorLibraries": list(VENDOR_LIBRARIES),
@@ -1052,6 +1229,10 @@ def get_director_context(project_id: str) -> Dict[str, Any]:
         "tier2Schemas": TIER2_LAYER_SCHEMAS,
     }
 
+
+# ---------------------------------------------------------------------------
+# 9. Shared Inspection / Assets & Legacy Motion Tools (v4 / v5)
+# ---------------------------------------------------------------------------
 
 @mcp.tool()
 def contact_sheet(
@@ -1068,9 +1249,10 @@ def contact_sheet(
 ) -> Dict[str, Any]:
     """
     Renders a visual inspection contact sheet PNG in `backend/storage/projects/<id>/previews/`:
-      - `overlay=False`: source video frames + optional safe-zone guides (`source_sheet.png`)
-      - `overlay=True, mode='grid'`: composited generative scene over source frames + optional full-res `hero_timestamps` (`contact_sheet_v<N>.png`)
-      - `overlay=True, mode='transition'`: 8 frames (`4x2`) spaced `step_frames` apart centered on `around_t` (`transition_v<N>.png`)
+      - `overlay=False` (shared Stage-1 inspection for v6 HyperFrames, Remotion, and v5): source video frames + optional safe-zone guides (`source_sheet.png`).
+      - `overlay=True` ([Legacy v5 `scene.html` only — use `hyperframes_snapshot` for v6 HyperFrames projects]):
+          * `mode='grid'`: composited v5 generative `scene.html` over source frames + optional full-res `hero_timestamps` (`contact_sheet_v<N>.png`).
+          * `mode='transition'`: 8 frames (`4x2`) spaced `step_frames` apart centered on `around_t` (`transition_v<N>.png`).
     """
     return render_contact_sheet_image(
         project_id=project_id,
@@ -1096,8 +1278,10 @@ def register_scene_asset(
 ) -> Dict[str, Any]:
     """
     Registers a local image file into `backend/storage/projects/<id>/assets/<asset_id>.png`
-    (downscaling max dimension <= 2048px if needed) and records it in `project.generativeScene.assets`.
-    Returns `{ asset_id, url: "./assets/<asset_id>.png", file, role, width, height, description }`.
+    (downscaling max dimension <= 2048px if needed). When a HyperFrames workspace or
+    `hyperframesScene` is active, ALSO copies directly to `hyperframes/assets/media/<asset_id>.png`,
+    updates `project.hyperframesScene.assets`, and returns `hyperframes_url: "./assets/media/<asset_id>.png"`
+    alongside `url: "./assets/<asset_id>.png"`.
     """
     record = register_scene_asset_file(
         project_id=project_id,
@@ -1124,9 +1308,11 @@ def apply_generative_scene(
     run_smoke_check: bool = True,
 ) -> Dict[str, Any]:
     """
-    Registers a generative `scene.html` file for a project (copies into `projects/<id>/scene.html` if external),
-    updates `project.generativeScene` without mutating `style.layoutMode`, and optionally runs the
-    headless Chromium smoke check + mechanical DOM/WCAG/safe-zone/subject-zone layout linter.
+    [Legacy v5 transparent-PNG overlay — prefer v6 HyperFrames apply_hyperframes_scene]
+    Registers a legacy v5 generative `scene.html` file for a project (copies into `projects/<id>/scene.html`
+    if external), updates `project.generativeScene` without mutating `style.layoutMode`, disables
+    `hyperframesScene.enabled` when `enable=True` so `engine='auto'` routes unambiguously, and optionally
+    runs the headless Chromium smoke check + mechanical DOM/WCAG/safe-zone/subject-zone layout linter.
     """
     proj = require_project(project_id)
     src_html = os.path.abspath(os.path.normpath(os.path.expanduser(str(html_file_path or "").strip())))
@@ -1165,6 +1351,8 @@ def apply_generative_scene(
         "updatedAt": datetime.datetime.now().isoformat(),
     }
     proj["generativeScene"] = next_gs
+    if enable and isinstance(proj.get("hyperframesScene"), dict):
+        proj["hyperframesScene"]["enabled"] = False
     saved = save_project(proj)
 
     smoke_res = run_scene_smoke_and_lint(saved["id"]) if run_smoke_check else None
@@ -1184,6 +1372,7 @@ def apply_motion_direction(
     set_layout_mode: bool = True,
 ) -> Dict[str, Any]:
     """
+    [Legacy v4 template-bound — prefer v6 HyperFrames init_hyperframes_project + apply_hyperframes_scene]
     Validates & applies a `autocaption.motion_director.v4` JSON blueprint to a project,
     switches `style.layoutMode = 'ai_director'` (by default), and saves to `backend/storage/projects/`.
     """
@@ -1225,9 +1414,10 @@ def generate_custom_scene_spec(
     enable_tier2: bool = True,
 ) -> Dict[str, Any]:
     """
+    [Legacy v4 template-bound — prefer v6 HyperFrames init_hyperframes_project + apply_hyperframes_scene]
     Safely attaches or updates a validated Tier-2 declarative `custom_scene` layer
     (`concentric_ring`, `corner_viewfinders`, `kinetic_rule`, `polygon_burst`, or `grid_overlay`)
-    on a specific beat of a project's `motionDirection`.
+    on a specific beat of a project's legacy v4 `motionDirection`.
     """
     proj = require_project(project_id)
     if layer_type not in ALLOWED_TIER2_LAYERS:
@@ -1274,7 +1464,7 @@ def generate_custom_scene_spec(
 
 
 # ---------------------------------------------------------------------------
-# 9. HyperFrames Motion Graphics Studio (v6)
+# 10. HyperFrames Motion Graphics Studio (v6)
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
@@ -1418,10 +1608,17 @@ def apply_hyperframes_scene(
 
 
 @mcp.tool()
-def check_hyperframes_project(project_id: str) -> Dict[str, Any]:
+def check_hyperframes_project(
+    project_id: Optional[str] = None,
+    refresh: bool = False,
+) -> Dict[str, Any]:
     """
-    Runs HyperFrames verification (`hyperframes check --json`) on `projects/<id>/hyperframes/`.
+    Runs HyperFrames verification:
+      - When `project_id` is provided: runs `hyperframes check --json` on `projects/<id>/hyperframes/` and verifies required files.
+      - When `project_id` is omitted (`None`): returns global HyperFrames CLI environment diagnostics (`available`, `version`, `doctor_ok`, `doctor_output`; pass `refresh=True` to bypass the process cache).
     """
+    if not project_id or not str(project_id).strip():
+        return check_hyperframes_env(refresh=bool(refresh))
     proj = require_project(project_id)
     return _check_hyperframes_project(proj["id"])
 
@@ -1438,8 +1635,15 @@ def hyperframes_snapshot(
     hero_timestamps: Optional[List[float]] = None,
 ) -> Dict[str, Any]:
     """
-    Captures HyperFrames verification snapshots (grid contact sheet, transition burst, or hero frames)
-    from `projects/<id>/hyperframes/`.
+    Captures v6 HyperFrames verification PNG snapshots from `projects/<id>/hyperframes/` into
+    `projects/<id>/previews/` (`hf_contact_sheet_v<N>.png`, `hf_transition_v<N>.png`, and `hf_hero_<i_vN>.png`):
+      - `project_id`: AutoCaption project ID with an initialized HyperFrames workspace.
+      - `mode`: `'grid'` (even or custom timestamps across `cols x rows`) or `'transition'` (8-frame `4x2` burst centered on `around_t`).
+      - `timestamps`: Optional list of explicit seconds for `'grid'` mode (defaults to evenly spaced timestamps across duration).
+      - `around_t`: Center timestamp in seconds for `'transition'` mode (defaults to mid-duration).
+      - `step_frames`: Frame interval between consecutive cells in `'transition'` mode (default `1`).
+      - `cols` / `rows`: Grid dimensions for `'grid'` mode (default `4 x 3`).
+      - `hero_timestamps`: Optional list of seconds to also save as full-resolution individual PNG hero frames.
     """
     proj = require_project(project_id)
     return snapshot_hyperframes_project(
@@ -1454,125 +1658,174 @@ def hyperframes_snapshot(
     )
 
 
+# ---------------------------------------------------------------------------
+# 11. Remotion Motion Studio (Opt-In Sidecar & Stitcher)
+# ---------------------------------------------------------------------------
+
 @mcp.tool()
-def quick_caption_and_render(
-    video_path: str,
-    preset_id_or_name: str = "default",
-    style_overrides: Optional[Dict[str, Any]] = None,
-    model: str = "base",
-    language: Optional[str] = None,
-    max_words_per_segment: int = 3,
-    remove_punctuation: bool = False,
-    apply_saved_cleanup_rules: bool = True,
-    remove_keywords: Optional[List[str]] = None,
-    remove_end_words_count: Optional[int] = None,
-    remove_end_matching_word: Optional[str] = None,
-    remove_first_words_count: Optional[int] = None,
-    remove_first_matching_word: Optional[str] = None,
-    replacements: Optional[List[Dict[str, Any]]] = None,
-    trim_start_seconds: Optional[float] = None,
-    trim_end_seconds: Optional[float] = None,
-    cut_ranges: Optional[List[Dict[str, float]]] = None,
-    engine: str = "hybrid",
-    output_path: Optional[str] = None,
-    encoder_mode: str = "gpu_nvenc",
-    video_quality: str = "crf18",
-    ai_upscale: bool = False,
-    upscale_scale: int = 2,
-    export_srt: bool = False,
-    export_vtt: bool = False,
-    title: Optional[str] = None,
+def remotion_doctor(
+    bootstrap: bool = False,
+    preset: str = "full",
+    force_reinstall: bool = False,
 ) -> Dict[str, Any]:
     """
-    One-shot AutoCaption Studio automation pipeline:
-    1. Creates & saves a project in `backend/storage/projects/` (synced to Web UI Hub)
-    2. Transcribes the local video with Faster-Whisper
-    3. Applies saved cleanup rules + any requested keyword/end-word/first-word/replacement edits
-    4. Applies any requested start/end trims or middle cuts (with caption ripple)
-    5. Applies the requested built-in or custom preset + optional style overrides
-    6. Optionally exports `.srt` and/or `.vtt` subtitles next to the video
-    7. Renders the final captioned MP4 (default `hybrid` engine) next to the source video (`_captioned.mp4`)
+    Diagnoses (and optionally bootstraps/upgrades) opt-in Remotion 4 sidecar readiness:
+    Node/npm paths & versions, shared sidecar location outside OneDrive, active preset
+    (`lean` or `full`), exact installed Remotion/R3F/Lottie/Tailwind package versions,
+    cached Chromium executable, FFmpeg/NVENC availability, upstream `remotion-best-practices`
+    skill path, and Remotion dual-license notice.
+    Pass `bootstrap=True` (with `preset='full'|'lean'`, optional `force_reinstall=True`)
+    to install or refresh the shared sidecar in one call before returning diagnostics.
     """
-    created = create_project_from_video(
-        video_path=video_path,
+    bootstrap_res = None
+    if bootstrap:
+        bootstrap_res = bootstrap_remotion_sidecar(preset=preset, force_reinstall=bool(force_reinstall))
+    env = check_remotion_env()
+    if bootstrap_res is not None:
+        env["bootstrap"] = bootstrap_res
+    return env
+
+
+@mcp.tool()
+def init_remotion_scene(
+    project_id: Optional[str] = None,
+    scene_name: Optional[str] = None,
+    scene_dir: Optional[str] = None,
+    preset: str = "full",
+    auto_bootstrap: bool = False,
+    fonts: Optional[List[str]] = None,
+    include_source_video: bool = True,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    fps: Optional[float] = None,
+    duration_seconds: Optional[float] = None,
+    title: Optional[str] = None,
+    subtitle: Optional[str] = None,
+    accent_color: str = "#64F4AC",
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """
+    Initializes a lightweight Remotion 4 scene folder (zero per-project `node_modules`)
+    either standalone (intros/outros/promos; defaults 1920x1080 @ 60fps for 10.0s) or linked
+    to an AutoCaption `project_id` (auto-exporting Faster-Whisper captions as `@remotion/captions`
+    `Caption[]`, RMS word energies, staged local Adobe/PC fonts, synced `public/media/` assets,
+    trimmed `source_video.mp4` or audio-only `source_audio.<ext>`, `director_context.json`,
+    and `props.json`, and persisting `project.remotionScene`).
+    When `project_id` is passed, explicit `width`/`height`/`fps`/`duration_seconds` overrides
+    take precedence over project defaults. Set `auto_bootstrap=True` to install the sidecar if missing.
+    """
+    return _init_remotion_scene(
+        project_id=project_id,
+        scene_name=scene_name,
+        scene_dir=scene_dir,
+        preset=preset,
+        auto_bootstrap=bool(auto_bootstrap),
+        fonts=fonts,
+        include_source_video=bool(include_source_video),
+        width=int(width) if width is not None else None,
+        height=int(height) if height is not None else None,
+        fps=float(fps) if fps is not None else None,
+        duration_seconds=float(duration_seconds) if duration_seconds is not None else None,
         title=title,
-        preset_id=preset_id_or_name,
-        style_overrides=style_overrides,
-        auto_transcribe=True,
-        model=model,
-        language=language,
-        max_words_per_segment=max_words_per_segment,
-        remove_punctuation=remove_punctuation,
-        apply_saved_cleanup_rules=apply_saved_cleanup_rules,
+        subtitle=subtitle,
+        accent_color=accent_color,
+        overwrite=bool(overwrite),
     )
-    pid = created["project_id"]
 
-    edit_summary = None
-    if any([
-        remove_keywords,
-        remove_end_words_count is not None,
-        remove_end_matching_word,
-        remove_first_words_count is not None,
-        remove_first_matching_word,
-        replacements,
-    ]):
-        edit_summary = edit_captions(
-            project_id=pid,
-            remove_keywords=remove_keywords,
-            remove_end_words_count=remove_end_words_count,
-            remove_end_matching_word=remove_end_matching_word,
-            remove_first_words_count=remove_first_words_count,
-            remove_first_matching_word=remove_first_matching_word,
-            replacements=replacements,
-        )
 
-    trim_summary = None
-    if any([trim_start_seconds is not None, trim_end_seconds is not None, cut_ranges]):
-        trim_summary = trim_or_cut_video(
-            project_id=pid,
-            trim_start_seconds=trim_start_seconds,
-            trim_end_seconds=trim_end_seconds,
-            cut_ranges=cut_ranges,
-            link_captions=True,
-        )
-
-    subtitle_paths: Dict[str, Optional[str]] = {}
-    if export_srt:
-        srt_res = export_subtitles(project_id=pid, format="srt", save_to_disk=True)
-        subtitle_paths["srt"] = srt_res.get("output_path")
-    if export_vtt:
-        vtt_res = export_subtitles(project_id=pid, format="vtt", save_to_disk=True)
-        subtitle_paths["vtt"] = vtt_res.get("output_path")
-
-    render_res = render_project(
-        project_id=pid,
-        engine=engine,
+@mcp.tool()
+def render_remotion_scene(
+    scene_dir: Optional[str] = None,
+    composition_id: str = "MainScene",
+    mode: str = "video",
+    output_path: Optional[str] = None,
+    frame: int = 0,
+    props_path: Optional[str] = None,
+    codec: str = "h264",
+    hardware_acceleration: str = "if-possible",
+    video_bitrate: str = "14M",
+    crf: int = 16,
+    auto_bootstrap: bool = False,
+    preset: str = "full",
+    project_id: Optional[str] = None,
+    frames: Optional[List[int]] = None,
+    contact_sheet: bool = False,
+    transparent: bool = False,
+    color_space: str = "bt709",
+    prores_profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Renders a Remotion composition to single/batch PNG pre-flight stills (`mode='still'`)
+    or a full MP4/WebM/MOV video (`mode='video'`) using the shared Remotion sidecar
+    (auto-syncing `render_scene.mjs`/`remotion.config.ts`), HyperFrames' cached Chromium,
+    and GPU NVENC (`hardware_acceleration='if-possible'`).
+    - Pass `scene_dir` or `project_id` (resolves `project.remotionScene.sceneDir` and records `lastRenderPath`).
+    - Batch QA stills: pass `mode='still'`, `frames=[0, 60, 150]`, and `contact_sheet=True` to bundle once and emit `<out_dir>/contact_sheet.png`.
+    - Transparent alpha overlays (for compositing inside HyperFrames): pass `transparent=True` (auto-switches `h264` -> `vp9` `.webm` with `yuva420p`, or use `codec='prores'` + `prores_profile='4444'`).
+    - `color_space`: `'bt709'` (default, matches AutoCaption/stitcher), `'default'`, `'bt2020-ncl'`, or `'bt2020-cl'`.
+    """
+    return _render_remotion_scene(
+        scene_dir=scene_dir,
+        composition_id=composition_id,
+        mode=mode,
         output_path=output_path,
-        encoder_mode=encoder_mode,
-        video_quality=video_quality,
-        ai_upscale=ai_upscale,
-        upscale_scale=upscale_scale,
+        frame=int(frame),
+        props_path=props_path,
+        codec=codec,
+        hardware_acceleration=hardware_acceleration,
+        video_bitrate=video_bitrate,
+        crf=int(crf),
+        auto_bootstrap=bool(auto_bootstrap),
+        preset=preset,
+        project_id=project_id,
+        frames=[int(f) for f in frames] if frames is not None else None,
+        contact_sheet=bool(contact_sheet),
+        transparent=bool(transparent),
+        color_space=color_space,
+        prores_profile=prores_profile,
     )
 
-    proj_final = require_project(pid)
-    return {
-        "status": "completed",
-        "project_id": pid,
-        "title": proj_final["title"],
-        "output_path": render_res["output_path"],
-        "engine": render_res["engine"],
-        "duration": render_res["duration"],
-        "width": render_res["width"],
-        "height": render_res["height"],
-        "file_size_bytes": render_res["file_size_bytes"],
-        "elapsed_seconds": render_res["elapsed_seconds"],
-        "linesCount": proj_final["linesCount"],
-        "wordsCount": proj_final["wordsCount"],
-        "transcript_preview": _format_transcript_preview(proj_final.get("segments") or []),
-        "subtitle_paths": subtitle_paths,
-        "edits_applied": edit_summary.get("operations") if edit_summary else [],
-        "trim_applied": trim_summary is not None,
-    }
+
+@mcp.tool()
+def stitch_video_clips(
+    clip_paths: List[str],
+    output_path: Optional[str] = None,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    fps: float = 60.0,
+    transition: str = "cut",
+    transition_duration: float = 0.4,
+    encoder_mode: str = "gpu_nvenc",
+    video_bitrate: str = "14M",
+    crf: int = 18,
+    project_id: Optional[str] = None,
+    fit_mode: str = "contain",
+    transitions: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Stitches 2+ video clips (e.g., Remotion intro + AutoCaption captioned video + Remotion outro)
+    into a single Rec.709 H.264 / 48 kHz stereo AAC MP4. Normalizes mixed resolutions, anamorphic SAR,
+    framerates, non-zero stream start PTS, and silent clips (`anullsrc`), guards against overwriting
+    any input clip, supports `fit_mode` (`'contain'` letterbox/pillarbox or `'cover'` center-crop),
+    uniform `transition` or per-seam `transitions` list (`cut`, `fade`, `dissolve`, `wipeleft`,
+    `wiperight`, `fadeblack`), optional `project_id` (defaults output to `<stem>_stitched.mp4` next
+    to project source), and encodes via `h264_nvenc` with automatic `libx264` fallback.
+    """
+    return _stitch_video_clips(
+        clip_paths=clip_paths,
+        output_path=output_path,
+        width=width,
+        height=height,
+        fps=float(fps),
+        transition=transition,
+        transition_duration=float(transition_duration),
+        encoder_mode=encoder_mode,
+        video_bitrate=video_bitrate,
+        crf=int(crf),
+        project_id=project_id,
+        fit_mode=fit_mode,
+        transitions=transitions,
+    )
 
 
 def main() -> None:

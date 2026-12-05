@@ -65,6 +65,8 @@ opencut_autocaption_ai_and_effects_report.md
 # User Projects, Local Secrets & External Binaries
 data/
 backend/node_modules/
+backend/remotion_sidecar/node_modules/
+backend/remotion_sidecar/out/
 backend/storage/ai_settings.json
 backend/storage/projects/*
 !backend/storage/projects/.gitkeep

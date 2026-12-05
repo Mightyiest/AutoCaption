@@ -947,8 +947,12 @@ def register_scene_asset_file(
 ) -> Dict[str, Any]:
     """
     Validates, converts/downscales (max(w, h) <= 2048px) via FFmpeg into
-    `projects/<pid>/assets/<asset_id>.png`, and persists the asset entry into
-    `project["generativeScene"]["assets"]`.
+    `projects/<pid>/assets/<asset_id>.png`. When a HyperFrames workspace or
+    `hyperframesScene` exists, also copies directly into
+    `projects/<pid>/hyperframes/assets/media/<asset_id>.png`, updates
+    `project["hyperframesScene"]["assets"]`, and returns `hyperframes_url`
+    alongside `url`. Updates `project["generativeScene"]["assets"]` when
+    already present or when no HyperFrames scene/workspace is active.
     """
     proj = require_project(project_id)
     src = os.path.abspath(os.path.normpath(os.path.expanduser(str(file_path or "").strip())))
@@ -999,19 +1003,56 @@ def register_scene_asset_file(
         "description": str(description or "").strip(),
     }
 
-    gs = dict(proj.get("generativeScene") or {})
-    gs.setdefault("schemaVersion", "autocaption.generative_scene.v5")
-    gs.setdefault("enabled", False)
-    gs.setdefault("entryFile", "scene.html")
-    gs.setdefault("version", 1)
-    assets_list = [a for a in (gs.get("assets") or []) if isinstance(a, dict) and a.get("asset_id") != clean_id]
-    assets_list.append(asset_record)
-    gs["assets"] = assets_list
-    gs["updatedAt"] = datetime.datetime.now().isoformat()
-    proj["generativeScene"] = gs
+    now_iso = datetime.datetime.now().isoformat()
+    hf_dir = os.path.join(pdir, "hyperframes")
+    has_hf_scene = isinstance(proj.get("hyperframesScene"), dict)
+    has_hf_workspace = os.path.isdir(hf_dir)
+    hf_active = has_hf_scene or has_hf_workspace
+
+    result_record = dict(asset_record)
+
+    if hf_active:
+        hf_media_dir = os.path.join(hf_dir, "assets", "media")
+        os.makedirs(hf_media_dir, exist_ok=True)
+        hf_dest_path = os.path.join(hf_media_dir, f"{clean_id}.png")
+        if os.path.abspath(dest_path) != os.path.abspath(hf_dest_path):
+            shutil.copy2(dest_path, hf_dest_path)
+
+        hf_url = f"./assets/media/{clean_id}.png"
+        hf_record = {
+            **asset_record,
+            "url": hf_url,
+            "file": f"assets/media/{clean_id}.png",
+        }
+        hf = dict(proj.get("hyperframesScene") or {}) if has_hf_scene else {}
+        hf.setdefault("schemaVersion", "autocaption.hyperframes.v1")
+        hf.setdefault("enabled", False)
+        hf.setdefault("workspaceDir", os.path.abspath(hf_dir))
+        hf.setdefault("entryFile", "index.html")
+        hf.setdefault("version", 0)
+        hf_assets = [a for a in (hf.get("assets") or []) if isinstance(a, dict) and a.get("asset_id") != clean_id]
+        hf_assets.append(hf_record)
+        hf["assets"] = hf_assets
+        hf["updatedAt"] = now_iso
+        proj["hyperframesScene"] = hf
+        result_record["hyperframes_url"] = hf_url
+
+    has_existing_gs = isinstance(proj.get("generativeScene"), dict)
+    if has_existing_gs or not hf_active:
+        gs = dict(proj.get("generativeScene") or {})
+        gs.setdefault("schemaVersion", "autocaption.generative_scene.v5")
+        gs.setdefault("enabled", False)
+        gs.setdefault("entryFile", "scene.html")
+        gs.setdefault("version", 1)
+        assets_list = [a for a in (gs.get("assets") or []) if isinstance(a, dict) and a.get("asset_id") != clean_id]
+        assets_list.append(asset_record)
+        gs["assets"] = assets_list
+        gs["updatedAt"] = now_iso
+        proj["generativeScene"] = gs
+
     save_project(proj)
 
-    return asset_record
+    return result_record
 
 
 def _default_sample_timestamps(proj: Dict[str, Any], count: int = 5) -> List[float]:
