@@ -10,12 +10,35 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUNDLED_SKILLS_DIR = REPO_ROOT / "skills"
+# Superseded skill folder names replaced by broader skills; cleaned on install to avoid stale duplicates.
+LEGACY_SKILL_NAMES = ("fluid-launch-presentation",)
+
+
+def _force_remove_readonly(func, path, _exc_info) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        func(path)
+    except OSError:
+        pass
+
+
+def safe_rmtree(path: Path, retries: int = 3) -> bool:
+    for attempt in range(retries):
+        try:
+            shutil.rmtree(path, onerror=_force_remove_readonly)
+            return True
+        except OSError:
+            if attempt + 1 < retries:
+                time.sleep(0.15 * (attempt + 1))
+    return not path.exists()
 
 
 def copy_skill_tree(src: Path, dst: Path, dry_run: bool = False) -> None:
@@ -23,10 +46,11 @@ def copy_skill_tree(src: Path, dst: Path, dry_run: bool = False) -> None:
         print(f"  [dry-run] {src.name} -> {dst}")
         return
     if dst.exists():
-        shutil.rmtree(dst)
+        safe_rmtree(dst)
     shutil.copytree(
         src,
         dst,
+        dirs_exist_ok=True,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store"),
     )
     print(f"  [ok] {src.name} -> {dst}")
@@ -80,6 +104,15 @@ def main() -> None:
         print(f"\nInstalling AutoCaption skills to: {target_root}")
         if not ns.dry_run:
             target_root.mkdir(parents=True, exist_ok=True)
+        for legacy_name in LEGACY_SKILL_NAMES:
+            legacy_dst = target_root / legacy_name
+            if legacy_dst.exists():
+                if ns.dry_run:
+                    print(f"  [dry-run] remove superseded skill: {legacy_dst}")
+                elif safe_rmtree(legacy_dst):
+                    print(f"  [cleanup] removed superseded skill: {legacy_dst}")
+                else:
+                    print(f"  [warn] could not remove locked legacy folder (safe to delete manually): {legacy_dst}")
         for skill_dir in skill_dirs:
             copy_skill_tree(skill_dir, target_root / skill_dir.name, dry_run=ns.dry_run)
 
@@ -89,8 +122,8 @@ def main() -> None:
 
     print("\nDone! Optional environment variables:")
     print(f"  AUTOCAPTION_REPO={REPO_ROOT}")
-    print("  GEMINI_API_KEY=<for Gemini 3.8 / 2.5 TTS launch narration>")
-    print("  ELEVENLABS_API_KEY=<optional custom ElevenLabs voiceover>")
+    print("  GEMINI_API_KEY=<optional: for Gemini 3.8 / 2.5 TTS narration>")
+    print("  ELEVENLABS_API_KEY=<optional: for custom ElevenLabs voiceover>")
 
 
 if __name__ == "__main__":

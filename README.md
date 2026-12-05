@@ -18,10 +18,10 @@ Built with **Faster-Whisper AI**, **HyperFrames (`v0.10.15`)**, **Canvas 2D / Ch
 - **Adobe CC & Windows PC System Font Sync**: Automatically discovers Built-in, **Adobe Creative Cloud**, and **Windows System** fonts and stages them automatically for headless Chromium, `libass`, and HyperFrames compositions.
 - **Pacing & Cleanup Controls**: Adjustable words per line (1 to 8), punctuation stripping, and persistent Transcript Cleanup Rules (`backend/storage/cleanup_rules.json`).
 
-### 🎬 3. v6 HyperFrames Motion Graphics & Fluid Launch Studio
-- **v6 HyperFrames Engine (`engine="hyperframes"`)**: Unifies source `<video>` and `<audio>` tracks with deterministic HTML/CSS/SVG/Canvas/GSAP/`acMotion` scenes at **60fps**, unlocking speaker PiP reframing, split-screen kinetic typography, energy punch zooms, multi-track audio ducking, and 1-frame-accurate QA snapshots.
+### 🎬 3. v6 HyperFrames Motion Graphics & Multi-Style Animation Studio
+- **v6 HyperFrames Engine (`engine="hyperframes"`)**: Unifies source `<video>` and `<audio>` tracks with deterministic HTML/CSS/SVG/Canvas/GSAP/`acMotion` scenes at **60fps**, unlocking speaker PiP reframing, split-screen kinetic typography, variable-axis vocal waves, morphing Dynamic Island UI caption capsules, energy punch zooms, multi-track audio ducking, and 1-frame-accurate QA snapshots.
 - **v5 Generative Scene Engine (`engine="generative"`)**: Headless Chromium transparent PNG overlay pipe over source footage (`scene.html`).
-- **Google-Style Fluid Launch Presentations (`fluid-launch-presentation` skill)**: Multi-scene 1080p60 launch films with overlapping cross-lane transitions, live UI/data proofs, and pluggable **Gemini TTS** (`gemini-3.8-flash-tts` / `gemini-2.5-flash-preview-tts`) or **ElevenLabs** (`xi-api-key`) voiceovers.
+- **Multi-Style Fluid Motion Graphics (`fluid-motion-graphics` skill)**: Standalone 60fps HyperFrames videos across **any** motion design style — kinetic typography & variable-font reels, single-object UI & shape morphing loops, geometric/Truchet/3D point-cloud animations, showreels, and multi-scene presentations (Google Keynote, Apple/Linear craft, Swiss/Brutalist, editorial) — with music/SFX-only (no narration), tactile UI foley, seamless loops, OR **Gemini TTS** / **ElevenLabs** (`xi-api-key`) voiceovers.
 
 ### 🎛️ 4. Pro Multi-Track NLE Timeline & Batch Export
 - **Real-Time Audio Waveform, Minimap & Non-Destructive Trimmer (`Video V1`)**: Split, trim, ripple-sync captions, and export `.srt` / `.vtt`.
@@ -77,13 +77,13 @@ run_dev.bat
 
 ## 🤖 Installing Global & Repo Agent Skills (Antigravity / Claude Code / Codex / Cursor)
 
-AutoCaption ships with **three portable AI Agent Skills** inside [`skills/`](skills/) so any coding agent can operate the full AutoCaption MCP + HyperFrames + Google-style motion launch pipeline:
+AutoCaption ships with **three portable AI Agent Skills** inside [`skills/`](skills/) so any coding agent can operate the full AutoCaption MCP + HyperFrames + multi-style motion graphics pipeline:
 
 | Skill | Folder | Purpose |
 | :--- | :--- | :--- |
 | **`autocaption-mcp`** | [`skills/autocaption-mcp/`](skills/autocaption-mcp/SKILL.md) | Transcribe, edit end-words/fillers, apply custom Adobe CC/PC presets, trim video, export SRT/VTT, and render 1:1 MP4s via MCP. |
-| **`autocaption-motion-studio`** | [`skills/autocaption-motion-studio/`](skills/autocaption-motion-studio/SKILL.md) | Orchestrate bespoke 60fps v6 HyperFrames + v5 Generative scenes, speaker PiP/split-screen, Nano Banana plates, audio ducking, and 2-round visual QA. |
-| **`fluid-launch-presentation`** | [`skills/fluid-launch-presentation/`](skills/fluid-launch-presentation/SKILL.md) | Build fast, Google-launch-style multi-scene 1080p60 presentations with overlapping cross-lane transitions and Gemini TTS or ElevenLabs voiceovers. |
+| **`autocaption-motion-studio`** | [`skills/autocaption-motion-studio/`](skills/autocaption-motion-studio/SKILL.md) | Orchestrate out-of-this-world 60fps v6 HyperFrames + v5 Generative video captions: speaker PiP/split-screen, variable-axis vocal waves, morphing UI caption pills, velocity-blur carries, procedural/3D cutaways, Nano Banana plates, and 2-round visual QA. |
+| **`fluid-motion-graphics`** | [`skills/fluid-motion-graphics/`](skills/fluid-motion-graphics/SKILL.md) | Build standalone 60fps motion graphics in any style — kinetic typography reels, single-object UI/shape morphing loops, geometric/Truchet/3D point-cloud studies, showreels, and multi-scene presentations (Google, Apple/Linear, Brutalist, editorial) — music/SFX-only (no narration) OR Gemini/ElevenLabs voiced. |
 
 ### Option A — One-Click Windows Skill Installer
 Installs all bundled AutoCaption skills to `~/.gemini/config/skills/` **and** syncs the official HyperFrames skills (`hyperframes`, `hyperframes-cli`, `hyperframes-registry`, `media-use`):
@@ -114,7 +114,7 @@ npx hyperframes skills
 ```
 
 ### Optional Environment Variables (Voice Providers & Repo Auto-Discovery)
-The helper scripts inside `autocaption-motion-studio` auto-detect the repo when invoked from the repo directory; when invoking from another directory, set `AUTOCAPTION_REPO`. For standalone narrated launch films (`fluid-launch-presentation`), configure whichever TTS provider you prefer:
+The helper scripts inside `autocaption-motion-studio` auto-detect the repo when invoked from the repo directory; when invoking from another directory, set `AUTOCAPTION_REPO`. Standalone motion graphics (`fluid-motion-graphics`) work out of the box with music/SFX only (zero API keys needed); configure a TTS provider only when you want synthesized narration:
 
 ```powershell
 # Optional: only needed when running skill scripts outside the repo folder
@@ -206,7 +206,7 @@ AutoCaption/
 ├── skills/                           # Portable bundled Agent Skills (installed via install_skills.py)
 │   ├── autocaption-mcp/
 │   ├── autocaption-motion-studio/
-│   └── fluid-launch-presentation/    # Multi-scene Google launch skill (Gemini TTS + ElevenLabs)
+│   └── fluid-motion-graphics/        # Multi-style 60fps motion graphics (type, UI morph, 3D, launches)
 ├── scripts/
 │   └── install_skills.py             # Cross-platform global/workspace skill installer
 ├── install_requirements.bat          # Full Windows installer (Python, Frontend, HyperFrames, Fonts, Whisper)

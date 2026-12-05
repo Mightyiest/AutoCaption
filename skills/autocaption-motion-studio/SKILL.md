@@ -4,15 +4,18 @@ description: >-
   Autonomous Claude-Motion-caliber studio pipeline for AutoCaption MCP (v6 HyperFrames +
   v5 Generative): orchestrates bespoke, data-bound HTML/CSS/SVG/Canvas/GSAP/acMotion scenes
   at 60fps with live `<video>`/`<audio>` choreography (speaker PiP framing, split-screen
-  kinetic typography, physical transition carriers, per-character springs, variable-axis
-  breathing, velocity ghosts, and audio ducking), optionally art-directs Nano Banana images
-  as tactile surfaces/plates, verifies mechanical QA + 2-round isolated Creative Director
-  review, and renders the final MP4/WebM. Activate whenever the user asks for dynamic motion
-  graphic captions, captions-as-motion-graphics, bespoke kinetic typography, footage
-  transforms, "go all out", "show what you're capable of", "Claude motion" style,
-  showreel-grade overlays, editorial visuals, or Nano Banana / AI-illustrated captions on a
-  local or attached video. Do NOT activate for simple preset captioning, plain SRT export,
-  or trim-only jobs (use autocaption-mcp).
+  kinetic typography, variable-axis `wdth`/`wght` vocal waves, morphing Dynamic Island /
+  UI caption capsules with Gaussian-blur crossfades, directional velocity-blur carries,
+  onion-skin shape morphs, beat-cut polarity slams, procedural Truchet & 3D point-cloud
+  cutaways, and audio ducking), optionally art-directs Nano Banana images as tactile
+  surfaces/plates, verifies mechanical QA + 2-round isolated Creative Director review,
+  and renders the final MP4/WebM. Activate whenever the user asks for dynamic motion
+  graphic captions, out-of-this-world animated captions, captions-as-motion-graphics,
+  bespoke kinetic typography, morphing UI captions, footage transforms, "go all out",
+  "show what you're capable of", "Claude motion" style, showreel-grade overlays,
+  editorial visuals, or Nano Banana / AI-illustrated captions on a local or attached video.
+  Do NOT activate for simple preset captioning, plain SRT export, or trim-only jobs
+  (use autocaption-mcp), or standalone no-source motion videos (use fluid-motion-graphics).
 ---
 
 # AutoCaption Motion Studio (v6)
@@ -37,9 +40,10 @@ them in the final report, and only stop to ask if the source file is missing or 
 **Load references as you reach each stage** (progressive disclosure):
 - `references/hyperframes-orchestration.md`: v6 AutoCaption Brain + HyperFrames Engine architecture, synchronous `director_context.js` + `acHF.bindRenderLoop`, talking-head PiP/split-screen choreography, `<audio>` mixing, live preview, and QA (Stages 1, 2, 4, 5).
 - `references/craft-and-anti-slop.md`: determinism rules, numeric & motion floors, ban list (Stage 2 onward).
-- `references/motion-grammar.md`: per-act compositor isolation, physical transition carriers (`wipe`, `iris`), kinetic text & `window.acMotion` cookbook (Stages 2 and 4).
+- `references/motion-grammar.md`: per-act compositor isolation, fluid continuity grammars, out-of-this-world caption systems (morphing UI capsules, variable-axis vocal waves, velocity-blur carries, beat-cut slams, 3D point-clouds), and `window.acMotion` cookbook (Stages 2 and 4).
 - `references/nanobanana-art-direction.md`: Stage 3.
 - `references/critic-rubric.md`: Stages 2 and 5 (mechanical QA + isolated Creative Director briefs).
+- **Companion standalone craft recipes (cross-usable directly inside video captions & cutaways):** `~/.gemini/config/skills/fluid-motion-graphics/references/kinetic-type-and-procedural.md` and `~/.gemini/config/skills/fluid-motion-graphics/references/ui-shape-morphing.md`.
 
 **Official HyperFrames skills (installed globally — leverage before reinventing boilerplate):**
 - `~/.gemini/config/skills/hyperframes/SKILL.md` — Core composition & `<video>`/`<audio>` contract (`references/format.md`, `references/captions.md`, `references/overlays.md`, `references/motion.md`).
@@ -133,7 +137,11 @@ Follow `references/hyperframes-orchestration.md`, `references/craft-and-anti-slo
 - **Fluid Continuity & Zero-Bleed Reliability:**
   - Design one continuous motion world (spatial 2.5D/3D camera travel, shared-element morphing where shapes become the next chart/table/frame, optical/typographic masking, or procedural Canvas 2D/SVG physics) so momentum flows smoothly across beats instead of wiping away flat slide boxes.
   - Ensure zero cross-layer bleed (unified stage or isolated per-act `<svg class="act-svg">` / `<canvas class="act-cv">` with clean `display:none` gating on inactive layers), frame-0 hook readability (`<0.6s` hooks kept unclipped at full cap height), and seek-safe state resets on any pool/ghost/overlay outside its active window.
-- **Kinetic Typography & Motion Toolbox:** Treat `window.acMotion`, GSAP `timeline`, Canvas 2D shaders/particles, CSS 3D `perspective`, SVG `<mask>` / `<textPath>`, and variable font axes as a flexible toolbox — choose only the drivers your concept wants. When using per-character springs (`acMotion.splitChars`), split once at boot with `.acm-space` `min-width`, favor agile `1/90` staggers (`dur: 0.16–0.20s`, `damping: 0.78–0.85`), and add subtle overlapping follow-through so frames breathe organically at 60fps.
+- **Kinetic Typography, Morphing UI Capsules & Procedural Toolbox:** Treat `window.acMotion`, GSAP `timeline`, Canvas 2D shaders/particles, CSS 3D `perspective`, SVG `<mask>` / `<textPath>`, and variable font axes as an unrestricted motion-design toolbox — push beyond floating subtitle lines whenever the story wants it:
+  - **Variable-axis vocal waves:** ripple `wdth`/`wght` across spoken letters synced to Faster-Whisper `w.energy`.
+  - **Morphing UI / Dynamic Island caption capsules:** dock live captions inside a tactile squircle (with real `backdrop-filter` glass over HyperFrames `<video>`) that seamlessly morphs with Gaussian-blur crossfades into live stat cards, progress bars, spline tooltips, or `⌘K` callouts when the speaker hits numbers, tools, or UI actions.
+  - **Velocity-blur carries, onion-skin echoes & procedural cutaways:** collapse hero words into directional velocity-blurred dots that launch diagrams, echo key phrases with lag-delayed wireframe shapes, or fire rapid beat-cut color-polarity slams / counter-scrolling marquees / Canvas 2D Truchet or 3D point-cloud cutaways while retaining continuous voice underneath.
+  - When using per-character springs (`acMotion.splitChars`), split once at boot with `.acm-space` `min-width`, favor agile `1/90` staggers (`dur: 0.16–0.20s`, `damping: 0.78–0.85`), and add subtle overlapping follow-through so frames breathe organically at 60fps.
 - Structure: **one original caption system** **plus 3–6 bespoke kinetic set-pieces** at story pivots. **Spend about 50% of your design effort on the first 2 seconds.**
 - Audio originality: for standalone pieces, vary cadence/instrumentation/soundscape per topic (or pair TTS narration via `gemini-api-cli` / `media-use`) rather than repeating the same synth loop every project.
 - Keep faces clear: nothing opaque over a `subjectZones` box during passthrough beats; during PiP/split cards, keep the speaker's eyes and mouth framed cleanly.

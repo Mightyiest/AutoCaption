@@ -41,11 +41,19 @@ Bespoke Canvas 2D or animated SVG systems flowing continuously with frame-locked
 ### E. Mechanical / Editorial Cut Carrier (Optional Only)
 Use directional `wipe()`, `iris()`, or physical shutters **only** when the specific concept genuinely demands mechanical, print, or hardware shutter grammar — never as a default house habit, and never cloning `#outer-border` + `#grid-svg` bar + `//` telemetry headers from previous projects.
 
-### F. Overlapping Multi-Scene Seams & `immediateRender: false` (Product-Launch Slides)
-For standalone multi-slide product-launch or benchmark presentations (zero header/caption chrome), activate the `fluid-launch-presentation` skill and avoid `0.0s`-gap hard cuts between static scenes:
+### F. Overlapping Multi-Scene Seams & `immediateRender: false` (Multi-Scene Presentations)
+For standalone multi-scene launch or editorial presentations (zero header/caption chrome), activate the `fluid-motion-graphics` skill and avoid `0.0s`-gap hard cuts between static scenes:
 - Mount sub-compositions on alternating tracks (`track 1`/`2`) with `0.45–0.55s` overlap and deliberate `z-index` (e.g., transparent `#root` split-door outgoing scene placed *above* the incoming scene so doors physically unveil it).
 - Sync exits dynamically via a synchronous `window.__SCENE_TIMINGS__` map loaded before GSAP; fade outgoing text over the first `0.16s` of the overlap so text never collides.
 - Always pass `immediateRender: false` on repeated `tl.fromTo` tweens and late-triggered FX (click rings, exits), gate static bar tracks (`opacity: 0 -> 1`), and inspect mid-transition seam snapshots (`nextStart + 0.24s`) before rendering.
+
+### G. Out-of-This-World Caption & Cutaway Craft (Morphing UI · Velocity Blur · 3D Math)
+Pull freely from `fluid-motion-graphics/references/kinetic-type-and-procedural.md` and `ui-shape-morphing.md` to elevate spoken captions far beyond standard text overlays:
+- **Morphing Dynamic Island / UI Caption Capsules:** Live spoken phrases inhabit a single tactile squircle/pill (`backdrop-filter: blur(18px)` over `<video>`) whose `width`, `height`, and `border-radius` spring-morph smoothly — using **Gaussian-blur optical crossfades (`blur(0 → 6px → 0)`)** — into stat counters (vertical-blur odometers), mini spline charts with magnetic tooltips, waveform bars, or live-filtering `⌘K` callouts right on the spoken keyword.
+- **Variable-Axis Vocal Energy Waves:** Drive traveling per-glyph `'wdth'`/`'wght'` ripples directly from Faster-Whisper `word.energy` (0–1) so emphatic syllables physically expand and compress across the line.
+- **Directional Velocity Blur & Letter-to-Dot Carries:** Collapse a spoken headline's letters into Canvas 2D velocity-stretched motion-blurred dots (`atan2(vy, vx)` + 3-pass alpha smear) that fly directly into chart nodes, bullet markers, or a PiP accent frame.
+- **Onion-Skin Shape Morphs & Procedural Cutaways:** Pair high-energy voice pivots with `0.8–2.5s` full-bleed cutaways (keeping continuous speaker audio active underneath): equal-vertex polygon/star morphs with lag-delayed wireframe echoes, sweeping Truchet tile waves, fast Canvas 2D 576-vertex 3D parametric point-clouds (`wave → sphere → torus`, `< 4ms/frame`), or `0.25s` beat-cut polarity slams + opposing-direction stroked/filled marquees.
+- **Anti-Subtitle Pure-Type Spatial Camera (Lyric & Minimalist Cuts):** When the user asks for pure typography with zero extra props, never lock phrases to a static centered horizontal subtitle box that clears to blank black between lines. Drive a continuous virtual camera (`camX, camY, camScale, camRot`) across a 2.5D typographic world with dramatic scale contrast (`50px` whispers vs `220–300px` chorus anchors), camera fly-through bokeh exits (`scale 1 → 2.4`, `blur 0 → 26px`), physical slit/tracking/proximity morphs, and vocal-onset + BPM tightening on sung music tracks (see `fluid-motion-graphics/references/kinetic-type-and-procedural.md` Section 8).
 
 ---
 
